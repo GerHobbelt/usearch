@@ -1,6 +1,9 @@
 # USearch for Rust
 
-Detailed symbol list and documentation for USearch Rust SDK can be found on [docs.rs](https://docs.rs/usearch/latest/usearch/struct.Index.html).
+The crate links the pre-instantiated C library and calls the stable C ABI in `c/usearch/` through `extern "C"` declarations, so no index template is instantiated in your build.
+It needs Rust 1.100 or newer, CMake 3.28 and a C++20 compiler.
+It exposes dense indexes; sequence, matrix and geospatial indexes follow as the C library ships them.
+Detailed symbol documentation lives on [docs.rs](https://docs.rs/usearch).
 
 ## Installation
 
@@ -8,242 +11,538 @@ Detailed symbol list and documentation for USearch Rust SDK can be found on [doc
 cargo add usearch
 ```
 
-This will add a USearch dependency to your `Cargo.toml` file.
+CMake builds the engine from the crate's sources and links it as a static archive.
+That build compiles the four most common dense storage types, `bf16`, `u1x8`, `i8` and `e4m3`, and an index over any other is refused as `Unsupported`.
+[NumKong](https://github.com/ashvardanian/NumKong) is a hard dependency rather than a feature: its matrices, scalar types, and traits _are_ this crate's vocabulary, and it supplies the SIMD kernels.
 
-```toml
-[dependencies]
-usearch = "..."
-```
+Two features swap the implementation of the C interface the crate links, and naming both is refused:
 
-By default, [NumKong](https://github.com/ashvardanian/numkong) is used to provide dynamic dispatch for SIMD operations.
-You can, however, override that by specifying custom features in your `Cargo.toml` file.
-To disable all features, use the following configuration:
+- `cuda` compiles the CUDA backends in and needs a toolkit at build time, with `USEARCH_CUDA_ARCH` choosing the GPU code, the release set `all` by default.
+- `stub` links a brute-force stand-in that answers the same verbs over the standard library alone, with exact search, seconds to build and no submodules, for testing a caller and never for shipping.
 
-```toml
-[dependencies]
-usearch = { version = "...", default-features = false }
-```
-
-To enable specific features, use the following configuration:
-
-```toml
-[dependencies]
-usearch = { version = "...", features = ["numkong", "openmp", "fp16lib"] }
-```
-
-OpenMP (`openmp`) will use the OpenMP runtime for parallelism.
-It may not be available on all platforms, but on Linux it will lead to better performance and lower latency of small-batch operations on multi-core CPUs.
-The `fp16lib` flag will bring in the C-layer `fp16` library to emulate half-precision floating point operations on older CPUs, where it may not be natively supported.
+A WASI build reads the SDK from `WASI_SDK_PATH` and needs `-C target-feature=+simd128`.
+`USEARCH_LIBRARY_DIR` names a directory already holding `libusearch_static.a`, such as the `lib/` of a prefix `cmake --install build_release --component static` filled, and skips the CMake build.
 
 ## Quickstart
 
+Every batch input is a NumKong matrix of a base pointer, a row count and a byte stride, so a memory-mapped dataset feeds the index with no reshape and no copy.
+An index owns entries, an `Executor` owns the threads or streams a call runs on, and an `Arena` holds what a call writes back.
+
 ```rust
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind, new_index};
+use usearch::*;
 
-let options = IndexOptions {
-    dimensions: 3, // necessary for most metric kinds
-    metric: MetricKind::IP, // or ::L2sq, ::Cos ...
-    quantization: ScalarKind::BF16, // or ::F32, ::F16, ::E5M2, ::E4M3, ::E3M2, ::E2M3, ::U8, ::I8, ::B1 ...
-    connectivity: 0, // zero for auto
-    expansion_add: 0, // zero for auto
-    expansion_search: 0, // zero for auto
+let options = DenseOptions {
+    dimensions: 4,
+    metric: DenseMetric::Angular,
+    quantization: Scalar::I8,
+    ..DenseOptions::default()
 };
+let index = DenseIndex::init_ram(&options, &[])?;
+index.reserve(1_000)?; // Optional capacity hint; inserts grow on demand
 
-let index: Index = new_index(&options).unwrap();
+let keys = [Key::from(42u64), Key::from(43u64)];
+let slab: [f32; 8] = [0.2, 0.1, 0.2, 0.1, 0.1, 0.2, 0.1, 0.2];
+index.insert(&keys, &rows(&slab, 4)?)?;
 
-assert!(index.reserve(10).is_ok());
-assert!(index.capacity() >= 10);
-assert!(index.connectivity() != 0);
-assert_eq!(index.dimensions(), 3);
-assert_eq!(index.size(), 0);
-
-let first: [f32; 3] = [0.2, 0.1, 0.2];
-let second: [f32; 3] = [0.2, 0.1, 0.2];
-
-assert!(index.add(42, &first).is_ok());
-assert!(index.add(43, &second).is_ok());
-assert_eq!(index.size(), 2);
-
-// Read back the tags
-let results = index.search(&first, 10).unwrap();
-assert_eq!(results.keys.len(), 2);
+let executor = Executor::for_ram(&[], None, 0)?;
+let mut arena = Arena::new_in(&executor)?;
+let query: [f32; 4] = [0.2, 0.1, 0.2, 0.1];
+let matches = index.on(&executor).search(&rows(&query, 4)?, 10, &mut arena)?;   // on an executor, into its arena
+let mut local_arena = Arena::new()?;
+let local = index.search(&rows(&query, 4)?, 10, &mut local_arena)?;             // the calling thread, into host pages
 ```
+
+Every verb but `clear` comes from the `DenseVerbs` trait, which `use usearch::*` brings into scope.
+`clear` takes `&mut DenseIndex`, since no other call on the handle may overlap it.
+
+## Receivers & Deferred Calls
+
+The receiver decides where a verb runs and how it completes, while the verb and its arguments stay the same:
+
+- `index.search(..)` runs on the calling thread, through `&DenseIndex`.
+- `index.on(&executor).search(..)` blocks on the executor.
+- `index.deferred(&executor).search(..)` submits the call and answers a `Deferred`.
+
+`DenseVerbs` writes every verb once for all three.
+A blocking verb returns its `Result` directly, so nothing about asynchrony reaches a caller who never asks for it.
+An `On` borrows the index and the executor, so neither it nor a `Deferred` it submits can outlive them.
+
+```rust
+use numkong::Matrix;
+
+let queries = Matrix::<f32>::from_slice(&slab, &[2, 4]).expect("8 values fill 2 × 4");
+let call = index.deferred(&executor).search(queries, 10, &mut arena)?;   // Deferred<'_, DenseSearch<..>>
+if call.status() == Err(Status::Deferred) {
+    // other work
+}
+let matches = call.await?;                                               // or: call.wait()?
+```
+
+A `Deferred` owns the inputs the library reads until the call is final, and borrows the index and the arena, as a blocking call does.
+The waited result is the `Matches` a blocking search answers, borrowing the same arena.
+`status` answers `Ok(())` once the call succeeded, `Err(Status::Deferred)` while it is not final, and its failure otherwise.
+Inside an `async` block, `.await` polls the call's status until it is final, so other tasks run meanwhile, while `wait` blocks the thread without spinning.
+The crate starts no thread, so waiting off-thread goes through a scoped thread, as `std::thread::scope(|scope| scope.spawn(move || call.wait()).join())` does.
+Dropping an unfinished `Deferred` waits for the call, and a panic a handler raised resurfaces from `wait`, `.await`, or a drop outside unwinding.
+
+The library reads a deferred call's inputs after the verb returns, so a deferred receiver takes owned inputs: keys in a `Vec` or an array, rows in a NumKong `Matrix` or a `'static` `MatrixView`, a `PathBuf`, `String` or `'static` path, and `'static` configs, handlers and value lookups.
+Lending `&[Key]` or `&MatrixView` fails to compile with "a deferred receiver needs owned inputs", and a config or view borrowing a local fails as "does not live long enough".
+A deferred call allocates one box holding its outcome, argument struct and inputs until it is final.
+The box is the crate's rather than yours, since a `Deferred` leaked without a wait would leave the library writing into storage you had reused.
+
+One call holds an executor at a time, so a second call finding it held finishes at once with `Status::Contended`, and nothing queues.
+A deferred call on a caller-exclusive pool runs on the pool's thread 0, so polling alone finishes it, and its progress handler and predicate run on the pool's threads; an inclusive pool, a single thread, WebAssembly and a VRAM executor run it at submission.
+Calls depending on each other are ordered by waiting on the first before submitting the second, since no call carries an ordering field.
+
+## Executors
+
+An executor owns host threads or device streams, and the traversal scratch each of them walks with, grown to a high-water mark.
+One executor serves any number of indexes, and its residency must match the one their handles were built for.
+There is a constructor per residency, each taking only what its own hardware has, and the placement lists are the ones the indexes were built with, which keeps compute and memory domains in agreement.
+
+```rust
+let threads = Executor::for_ram(&[], None, 8)?;                        // eight workers, where zero takes 7/8 of the cores
+let domains = Executor::for_ram(&[0, 1], None, 0)?;                    // threads interleaved across two NUMA nodes
+let pinned = Executor::for_ram(&[], Some(CPUClass::IntelHaswell), 0)?; // waiters and atomics of one class
+let rings = Executor::for_nvme(&["/mnt/nvme0"], None, 4)?;             // one submission ring apiece
+let streams = unsafe { Executor::for_vram(&[0, 1], None, &[], 0)? };   // one stream per device, scratch grown as asked
+let shared = unsafe { Executor::on_pool(&[], None, pool)? };           // shares the threads another library spawned
+let local = Executor::default();                                       // owns nothing, runs on the calling thread
+
+threads.drain(Mood::Spinning)?;                                        // waits out the holding call, then keeps spinning
+```
+
+`for_ram` and `for_nvme` take a thread count, where zero derives one.
+`for_vram` takes none, since one host thread drives one stream per device, and may borrow your CUDA streams, one per device.
+`for_vram` and `on_pool` are `unsafe`, since the streams or the pool they borrow must outlive the executor; the engine wires neither borrowing yet and answers `Status::Unsupported`.
+`Executor::default()` owns nothing and runs every call handed to it on the calling thread.
+One call holds an executor at a time, so two threads that genuinely overlap take one apiece; an executor is `Send` but not `Sync`, while index handles stay freely shared.
+`drain` waits until no call holds the executor and sets the `Mood` idle workers adopt, and dropping an executor drains it, unless a GPU arena it made still holds it, which then does so on its own drop.
+
+## Arenas
+
+Every output whose length only the call knows, such as matches, rows, products, monoliths and cursor or stream batches, lands in an `Arena` you pass, and the verb answers a view over it without copying.
+`Arena::new_in(&executor)` places it where that executor computes, decided once, and `Arena::new()` makes host pages for the calling thread.
+Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
+To keep a result past the next call, or to read one while making the next, pass that call another arena.
+An arena serves one call at a time, so each deferred call needs its own.
+Every call, blocking or deferred, borrows the arena as `&mut Arena` and its result borrows it in turn, so the borrow checker refuses a stale view at compile time and keeps a call's inputs out of the arena it rewinds.
+An arena from a VRAM executor holds device memory, which host accessors refuse with `Status::Device`.
+It grows, fills and frees on that executor's first stream, so it serves only calls on that executor, any other refused with `Status::Device`, and holds the executor until it drops.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;                           // Arena::new() is host pages for the calling thread
+for batch in &batches {
+    let matches = index.on(&executor).search(batch, 10, &mut arena)?; // rewinds: the last batch's matches are gone
+    total += matches.query(0)?.distances.iter().sum::<f64>();
+}
+
+let (mut found, mut fetched) = (Arena::new()?, Arena::new()?);       // two live results, two arenas
+for &key in index.search(&query, 10, &mut found)?.query(0)?.keys {
+    rerank(key, index.get::<f32>(key, &mut fetched)?.view()?);       // rewinds fetched, never found
+}
+
+let (mut executors, mut arenas) = (Vec::new(), Vec::new());          // one executor and one arena per submitted call
+for _ in &shards {
+    executors.push(Executor::for_ram(&[], None, 8)?);
+}
+for executor in &executors {
+    arenas.push(Arena::new_in(executor)?);
+}
+let mut calls = Vec::new();
+for ((shard, executor), arena) in shards.iter().zip(&executors).zip(&mut arenas) {
+    calls.push(shard.deferred(executor).search(queries.clone().expect("room for a copy"), 10, arena)?);
+}
+for call in calls {
+    consume(call.await?);                                            // or: call.wait()?
+}
+```
+
+The library never frees an arena under a call: dropping one waits for the calls writing into it, and a call naming an arena that serves another call finishes with `Status::Contended` and rewinds nothing, so even a leaked `Deferred` leaves it safe.
+An arena's `describe()` says where it lives, and on which device.
+Fixed-size reports, such as stats, descriptions and `required`, stay plain values, and so does state you carry between calls, like the attention `carry`.
+
+## Keys
+
+A `Key` is a 128-bit identity, rendered as a lowercase dashed UUID.
+Integer identities park in the low eight bytes, so `Key::from(42u64)` prints as `00000000-0000-0000-0000-00000000002a`.
+
+```rust
+let key = Key::from(42u64);
+let wide = Key::from(0x0123_4567_89ab_cdef_0123_4567_89ab_cdefu128);
+let parsed: Key = "00000000-0000-0000-0000-00000000002a".parse()?;
+assert_eq!(u64::try_from(parsed), Ok(42));                // refused when the high eight bytes are set
+assert_eq!(u128::from(wide), 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+```
+
+Keys need not be unique: an index admits up to `values_per_key` entries under one, `count` reports how many it holds, and `get` returns them all.
+`Key::NIL` is the all-zero key.
+
+## Errors
+
+Every fallible call returns `usearch::Result`, whose `Error` carries a `Status` and a static `message`, so nothing allocates on the failure path.
+A failure the binding catches before the call crosses the boundary reports the status the engine would have used.
+
+```rust
+match index.on(&executor).search(&rows(&query, 4)?, 10, &mut arena) {
+    Ok(matches) => println!("{} queries", matches.queries()),
+    Err(Error { status: Status::Contended, .. }) => println!("the arena serves another call"),
+    Err(error) => println!("{}: {}", error.status, error.message),
+}
+```
+
+`Status` carries the C enumerators' values and leaves success to `Result`, so an `Error` never carries `Status::Deferred`, which only `Deferred::status` reports.
+`Status`, `Mood`, `Residency`, `Traversal`, `DenseMetric` and `Scalar` print through `Display` and parse through `FromStr` the names the C tables own, such as `"out-of-memory"` or `"angular"`, so nothing is compared as a string.
+A panic inside a predicate, progress handler or value lookup is caught at the C frame, since unwinding out of one is an abort, and resurfaces once the call is final.
+
+## Residency
+
+Where the payload lives is the constructor's name, as in the C lifecycle verbs, so a residency an index lacks has no constructor to call.
+Each takes only the placement its own hardware has, as memory domains, devices or paths with one shard per entry, and an empty list derives the placement: every NUMA node, one free device, or wherever the manifest points.
+
+```rust
+use std::path::Path;
+
+let in_ram = DenseIndex::init_ram(&options, &[0, 1])?;               // one graph per socket
+let in_vram = DenseIndex::init_vram(&options, &[0, 1, 2, 3])?;       // sharded, never replicated
+let on_nvme = DenseIndex::view_nvme(DenseViewNvmeConfig {
+    paths: &[Path::new("/mnt/nvme0")],                               // striped across the drives named
+    ..DenseViewNvmeConfig::from("index.safegraphs")
+})?;
+```
+
+An NVMe handle serves a checkpoint in place and is read-only, so every mutating verb fails on it with `Status::ReadOnly`.
+Bigger indexes come from merging, never mutating: shards build in RAM, serialize, and join a manifest.
 
 ## Serialization
 
-To save and load the index from disk, use the following methods:
+The path extension picks the layout: a `.safegraphs` path is one monolith, and a `.safegraphs.json` path is a manifest cataloging many.
 
 ```rust
-assert!(index.save("index.usearch").is_ok());
-assert!(index.load("index.usearch").is_ok());
-assert!(index.view("index.usearch").is_ok());
+index.on(&executor).save("index.safegraphs")?;
+let loaded = DenseIndex::load_ram("index.safegraphs")?;
+let gpu = unsafe { Executor::for_vram(&[0], None, &[], 0)? };
+let placed = DenseIndex::load_vram(DenseLoadVramConfig {
+    executor: Some(&gpu),
+    devices: &[0],
+    ..DenseLoadVramConfig::from("index.safegraphs")
+})?;
+let viewed = DenseIndex::view_ram("index.safegraphs")?;          // read-only, served from the mapping
+let metadata = DenseIndex::metadata("index.safegraphs")?;        // geometry without loading a shard
 ```
 
-Viewing the index does not load the data into memory, but allows you to inspect and traverse the index structure from external memory using memory-mapping.
-Similarly, serializing to/from in-memory buffers is supported.
-So you can memory-map the index file manually, and later call `view_from_buffer` or one of its siblings.
+Checkpoints are residency-portable: one file materializes into RAM, uploads to a device, or opens in place on disk, decided by the constructor that reads it.
+The metadata carries only the four fields a checkpoint froze, so `values_per_key` and the placement stay yours to set in the load config.
+`view_ram` answers `Status::Unsupported` until RAM shards can serve a mapping in place.
+A stopped `save` leaves leftovers every reader rejects, which are yours to remove.
+
+In-memory buffers hold single monoliths only, through `save_buffer`, `load_ram_buffer` or `load_vram_buffer`, and `metadata_buffer`.
 
 ```rust
-assert!(index.save_to_buffer(&mut serialization_buffer).is_ok());
-assert!(index.load_from_buffer(&serialization_buffer).is_ok());
-assert!(unsafe { index.view_from_buffer(&serialization_buffer) }.is_ok());
+let mut arena = Arena::new_in(&executor)?;
+let monolith = index.on(&executor).save_buffer(&mut arena)?;
+let restored = DenseIndex::load_ram_buffer(monolith.view()?)?;
 ```
 
-To reopen an index without already knowing how it was built, read its header with `Index::metadata` or use the one-shot `Index::restore`:
+## Dense Indexes
+
+A `DenseIndex` holds equidimensional dense vectors, built from `DenseOptions`: `dimensions`, `metric`, the stored `quantization`, and the `connectivity` and `values_per_key` bounds, where zero derives.
+Every metric derives from a single inner-product kernel with pre-computed magnitudes; arbitrary metrics belong to the C++ baseline tier, forfeiting the SIMD kernel chains and the magnitude cache both.
+
+- `DenseMetric::Inner` - inner product.
+- `DenseMetric::Angular` - cosine distance, over pre-computed magnitudes.
+- `DenseMetric::Euclidean` - L2 distance.
+- `DenseMetric::Hamming` - bit-level, over `u1x8` vectors alone.
+- `DenseMetric::Jaccard` - bit-level, over `u1x8` vectors alone.
+
+### Rows & Scalars
+
+`rows` borrows a packed slab; a dataset whose rows are padded to a wider pitch passes `MatrixView::from_raw_parts` instead, which takes the byte stride directly.
+The scalar type of the input is independent of the stored quantization, so the `f32` slab of the Quickstart lands in an `i8` index with nothing converted beforehand.
+The scalar types are NumKong's, so nothing needs re-wrapping to move between the two crates, `f16` and `bf16` included, emulated where the CPU has no native support.
+
+| Rust type                      | `Scalar`                       |
+| :----------------------------- | :----------------------------- |
+| `f64`, `f32`                   | `F64`, `F32`                   |
+| `bf16`, `f16`                  | `BF16`, `F16`                  |
+| `e5m2`, `e4m3`, `e3m2`, `e2m3` | `E5M2`, `E4M3`, `E3M2`, `E2M3` |
+| `i8`, `i4x2`                   | `I8`, `I4x2`                   |
+| `u8`, `u4x2`, `u1x8`           | `U8`, `U4x2`, `U1x8`           |
+
+Initializing an index with a packed quantization and inserting floating-point vectors quantizes on ingest; the `u1x8` type also lets you pass packed bit-vectors directly.
 
 ```rust
-let meta = Index::metadata("index.usearch").unwrap();
-println!("dim={}, metric={:?}, dtype={:?}", meta.dimensions, meta.metric, meta.quantization);
+use numkong::u1x8;
 
-let index = Index::restore("index.usearch").unwrap();
-assert_eq!(index.metric_kind(), meta.metric);
-assert_eq!(index.scalar_kind(), meta.quantization);
-```
-
-`Index::restore_view` and `Index::restore_from_buffer` are the memory-mapping and in-memory counterparts.
-
-## Metrics
-
-USearch comes pre-packaged with NumKong, bringing over 100 SIMD-accelerated distance kernels for x86 and ARM architectures.
-That includes:
-
-- `MetricKind::IP` - Inner Product metric, defined as `IP = 1 - sum(a[i] * b[i])`.
-- `MetricKind::L2sq` - Squared Euclidean Distance metric, defined as `L2 = sum((a[i] - b[i])^2)`.
-- `MetricKind::Cos` - Cosine Distance metric, defined as `Cos = 1 - sum(a[i] * b[i]) / (sqrt(sum(a[i]^2)) * sqrt(sum(b[i]^2)))`.
-- `MetricKind::Pearson` - Pearson Correlation metric.
-- `MetricKind::Haversine` - Haversine (Great Circle) Distance metric.
-- `MetricKind::Divergence` - Jensen Shannon Divergence metric.
-- `MetricKind::Hamming` - Bit-level Hamming Distance metric, defined as the number of differing bits.
-- `MetricKind::Tanimoto` - Bit-level Tanimoto (Jaccard) metric, defined as the number of intersecting bits divided by the number of union bits.
-- `MetricKind::Sorensen` - Bit-level Sorensen metric.
-
-### User-Defined Metrics
-
-Custom metrics allow for the implementation of specific algorithms to measure the distance or similarity between vectors in the index.
-To use a custom metric with USearch, define a function that matches the expected signature and pass it to your index on creation, or later with `change_metric`.
-Let's say you are implementing a weighted distance function to search through joint embeddings of images and textual descriptions of some products in a catalog, taking some [UForm](https://github.com/unum-cloud/uform) or CLIP-like models.
-
-```rust
-use numkong::SpatialSimilarity;
-
-let image_dimensions: usize = 768;
-let text_dimensions: usize = 512;
-let image_weights: f32 = 0.7;
-let text_weights: f32 = 0.9;
-
-let weighted_distance = Box::new(move |a: *const f32, b: *const f32| unsafe {
-    let a_slice = std::slice::from_raw_parts(a, image_dimensions + text_dimensions);
-    let b_slice = std::slice::from_raw_parts(b, image_dimensions + text_dimensions);
-
-    let image_similarity = f32::cosine(a_slice[0..image_dimensions], b_slice[0..image_dimensions]);
-    let text_similarity = f32::cosine(a_slice[image_dimensions..], b_slice[image_dimensions..]);
-    let similarity = image_weights * image_similarity + text_weights * text_similarity / (image_weights + text_weights);
-    
-    1.0 - similarity
-});
-index.change_metric(weighted_distance);
-```
-
-You can always revert back to one of the native metrics by calling:
-    
-```rust
-index.change_metric_kind(MetricKind::Cos);
-```
-
-## Filtering with Predicates
-
-Sometimes you may want to cross-reference search-results against some external database or filter them based on some criteria.
-In most engines, you'd have to manually perform paging requests, successively filtering the results.
-In USearch you can simply pass a predicate function to the search method, which will be applied directly during graph traversal.
-
-```rust
-let is_odd = |key: Key| key % 2 == 1;
-let query = vec![0.2, 0.1, 0.2, 0.1, 0.3];
-let results = index.filtered_search(&query, 10, is_odd).unwrap();
-assert!(
-    results.keys.iter().all(|&key| key % 2 == 1),
-    "All keys must be odd"
-);
-```
-
-## Quantization and Custom Scalar Types
-
-USearch supports the Rust-native `f32` and `f64` scalar types, as well as the `i8` for quantized 8-bit scalars.
-Going beyond that, USearch supports non-native `f16` and `b1x8` for half-precision floating point and binary vectors, respectively.
-
-### Half Precision Floating Point
-
-Rust has no native support for half-precision floating-point numbers, but USearch provides a `f16` type.
-It has no advanced functionality - it is a transparent wrapper around `i16` and can be used with `half` or any other half-precision library.
-Assuming USearch uses the IEEE 754 no conversion is needed, you can `unsafe`-cast the outputs of other IEEE-compliant libraries to `usearch::f16`.
-
-```rust
-use usearch::f16 as USearchF16;
-use half::f16 as HalfF16;
-
-let vector_a: Vec<HalfF16> = ...
-let vector_b: Vec<HalfF16> = ...
-
-let buffer_a: &[USearchF16] = unsafe { std::slice::from_raw_parts(a_half.as_ptr() as *const USearchF16, a_half.len()) };
-let buffer_b: &[USearchF16] = unsafe { std::slice::from_raw_parts(b_half.as_ptr() as *const USearchF16, b_half.len()) };
-
-index.add(42, buffer_a);
-index.add(43, buffer_b);
-```
-
-### Binary Vectors
-
-USearch also implements binary distance functions and natively supports bit-vectors.
-If you initialize the index with `quantization: ScalarKind::B1`, you can add floating-point vectors and they will be quantized mapping positive values to `1` and negative and zero values to `0`.
-Alternatively, you can use the `b1x8` type to represent packed binary vectors directly.
-
-```rs
-let index = Index::new(&IndexOptions {
+let options = DenseOptions {
     dimensions: 8,
-    metric: MetricKind::Hamming,
-    quantization: ScalarKind::B1,
-    ..Default::default()
-})
-.unwrap();
-
-// Binary vectors represented as `b1x8` slices
-let vector42: Vec<b1x8> = vec![b1x8(0b00001111)];
-let vector43: Vec<b1x8> = vec![b1x8(0b11110000)];
-let query: Vec<b1x8> = vec![b1x8(0b01111000)];
-
-// Adding binary vectors to the index
-index.reserve(10).unwrap();
-index.add(42, &vector42).unwrap();
-index.add(43, &vector43).unwrap();
-
-let results = index.search(&query, 5).unwrap();
-
-// Validate the search results based on Hamming distance
-assert_eq!(results.keys.len(), 2);
-assert_eq!(results.keys[0], 43);
-assert_eq!(results.distances[0], 2.0); // 2 bits differ between query and vector43
-assert_eq!(results.keys[1], 42);
-assert_eq!(results.distances[1], 6.0); // 6 bits differ between query and vector42
+    metric: DenseMetric::Hamming,
+    quantization: Scalar::U1x8,
+    ..DenseOptions::default()
+};
+let index = DenseIndex::init_ram(&options, &[])?;
+let slab = [u1x8(0b0000_1111), u1x8(0b1111_0000)];
+index.insert(&keys, &rows(&slab, 8)?)?;
 ```
 
-## Performance Tuning
+An `insert` batch is all-or-nothing and becomes visible at once, and it overlaps safely with concurrent searches on the same handle.
 
-To optimize the performance of the index, you can adjust the expansion values used during index creation and search operations.
-Higher expansion values will lead to better search accuracy at the cost of slightly increased memory usage, but potentially much higher search times.
-Following methods are available to adjust the expansion values:
+### Search
 
-```rs
-println!("Add expansion: {}", index.expansion_add());
-println!("Search expansion: {}", index.expansion_search());
-index.change_expansion_add(32);
-index.change_expansion_search(32);
+Each configurable verb's config converts into its `Dense*Config` struct, whose other fields are named and default to what the C interface derives.
+So the bare value is the whole call, as in `search(&queries, 10, &mut arena)`, `insert(&keys, &vectors)` or `save(path)`, and `..DenseSearchConfig::from(10)` reaches every knob.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let mut stats = DenseTraversalStats::default();
+let matches = index.on(&executor).search(&rows(&queries, 768)?, DenseSearchConfig {
+    expansion_factor: 128,
+    stats: Some(&mut stats),
+    ..DenseSearchConfig::from(10)
+}, &mut arena)?;
+println!("{} distances computed", stats.computed_distances);
 ```
 
-Optimizing hardware utilization, you may want to check the SIMD hardware acceleration capabilities of the index and memory consumption.
-The first will print the codename of the most advanced SIMD instruction set supported by the CPU and used by the index.
-The second will print the memory usage of the index in bytes.
+`query` pairs one query's keys with its distances, nearest first and trimmed to the cells the call wrote, and `iter` walks every query in order.
 
-```rs
-println!("Hardware acceleration: {}", index.hardware_acceleration());
-println!("Memory usage: {}", index.memory_usage());
+```rust
+for query in matches.iter()? {
+    for (key, distance) in query.keys.iter().zip(query.distances) {
+        println!("{key} at {distance}");
+}
+}
 ```
+
+The breadth of the candidates rides the call rather than the handle, as `expansion_factor` on every config that walks the graph, so a recall sweep is a loop over `ef` values against one immutable index, with no mutation and no synchronization between points.
+`traversal: Traversal::Scan` scores every entry instead of walking, on RAM and NVMe handles, which gives that sweep its exact ground truth; a VRAM handle refuses it with `Status::Unsupported`.
+`DenseTraversalStats` reports the members visited, the distances computed and the starvation `restarts`, a graph-connectivity signal rather than a cost, overwritten by every call it is passed to.
+
+### Filtered Search
+
+Cross-referencing an external database during traversal beats paging through results and filtering afterwards.
+Non-matching entries still route the traversal, so recall does not collapse at low selectivity.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let is_odd = |key: Key| u64::try_from(key).is_ok_and(|value| value % 2 == 1);
+let matches = index.on(&executor).search(&rows(&query, 768)?, DenseSearchConfig {
+    predicate: Some(&is_odd),
+    ..DenseSearchConfig::from(10)
+}, &mut arena)?;
+```
+
+A predicate is `Fn` and `Sync`, since the executor's threads call it together, and a panic inside it rejects the key.
+A VRAM handle refuses a host predicate with `Status::Device`.
+
+Every long verb's config takes a `progress` handler, called with the units finished so far and the units the call finishes if it runs to the end.
+Answering `ControlFlow::Break(())` stops the call at the next increment boundary.
+
+```rust
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
+let deadline = Instant::now() + Duration::from_secs(30);
+let mut before_the_deadline = move |_finished: usize, _total: usize| match Instant::now() < deadline {
+    true => ControlFlow::Continue(()),
+    false => ControlFlow::Break(()),
+};
+let refined = index.on(&executor).refine(DenseRefineConfig {
+    expansion_factor: 128,
+    progress: Some(&mut before_the_deadline),
+    ..DenseRefineConfig::default()
+});
+if let Err(failure) = refined {
+    assert_eq!(failure.status, Status::Cancelled, "only the deadline stops it");
+}
+```
+
+The handler is `FnMut` and `Send` where a predicate is `Fn` and `Sync`: it arrives on whichever thread advanced the work and never on two at once, which is what lets it carry a counter or a deadline without a lock of its own.
+A panic inside it is read as a stop.
+Reports are denominated in whatever the verb consumes: entries for an insertion, queries for a search, re-selected nodes for a refine, an absorb or a split, draws for a sample, shards for a checkpoint, and bytes for a buffer.
+How often they arrive is the increment's size rather than a guarantee, so read the counts and never the number of calls.
+
+What a stop leaves behind is each verb's own contract.
+An `insert` cannot be stopped: it claims every entry before its first report, ignores a `Break`, and publishes the whole batch at once.
+A stopped search reports `Status::Cancelled` and leaves no matches.
+A stopped `refine` is the time budget a whole-graph sweep is meant to run under: re-selection claims no identity, and the call still re-links its islands, so the graph stays correct and merely less improved, and it reports `Status::Cancelled`.
+A stopped load creates no index, and a stopped `save_buffer` leaves no monolith.
+
+### Retrieval and Streaming
+
+`get` lands every vector stored under a key in an arena, converted to the scalar type you name, one row per entry in insertion order; an absent key yields no rows.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let vectors = index.on(&executor).get::<f32>(key, &mut arena)?;
+println!("{:?}", vectors.view()?.shape());
+let vectors = index.on(&executor).get::<f32>(key, &mut arena)?;    // rewinds it, so the vectors above are gone
+```
+
+A cursor walks the index contents, reading each shard's publication watermark as it enters that shard, so an entry once passed is never revisited.
+Without start keys it yields every entry as stored; with them, the starts' own entries first, then the entries those link to breadth-first, each once.
+`next_keys` walks the key column alone, and `next_links` copies the keys each entry links to beside it, both into an arena; the vectors themselves come from `get`.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let mut cursor = index.on(&executor).cursor(&[])?;
+loop {
+    let batch = cursor.next_links(1024, &mut arena)?;
+    if batch.written() == 0 { break; }
+    println!("{} keys, the first linking to {:?}", batch.keys()?.len(), batch.links(0)?);
+}
+```
+
+A search stream is a resumable best-first traversal, so callers that post-filter aggressively pull until satisfied instead of guessing "k" upfront.
+It walks exactly one query row, and each pull lands up to `wanted` more matches in an arena as the one query of `Matches`, empty once the walk is drained.
+No residency implements the stream yet, so the engine answers `Status::Unsupported`.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let mut stream = index.on(&executor).search_stream(rows(&query, 768)?)?;
+'pulls: loop {
+    let pulled = stream.next(64, &mut arena)?;
+    let found = pulled.query(0)?;
+    if found.keys.is_empty() { break; }
+    for (key, distance) in found.keys.iter().zip(found.distances) {
+        if *distance > 0.3 { break 'pulls; }
+        println!("{key} at {distance}");
+}
+}
+```
+
+### Refinement
+
+`refine` re-runs the neighbor selection over entries already in the graph and returns a `RefineReport` of the nodes re-selected, those whose neighbors `changed`, the islands found and reconnected, and the `reachability` audit closing the heal, so a batch built at a low expansion factor reaches the quality of a slower build afterwards.
+`changed` reaching zero is what settled looks like.
+On a RAM handle searches may run throughout, on a VRAM one they may not, and insertions never may.
+
+```rust
+let receiver = index.on(&executor);
+while receiver.refine(DenseRefineConfig { expansion_factor: 128, ..DenseRefineConfig::default() })?.changed != 0 {}
+```
+
+### Absorbing & Splitting
+
+`absorb` takes donor indexes, handed over by value, one after another, keeping their graphs rather than re-inserting their entries and linking each in by walks across the appended part.
+Readers of a RAM index may keep searching throughout, while a VRAM one admits no overlapping search.
+
+```rust
+index.on(&executor).absorb([first_shard, second_shard])?;
+index.on(&executor).split(&[&left, &right][..])?; // two empty receivers take a part each
+```
+
+A stopped `absorb` cuts only its closing refinement, every donor already moved, and reports `Status::Cancelled`.
+`split` is its inverse, leaving the source empty and live; both answer a `RefineReport`.
+
+### Sampling
+
+`sample` draws keys around a focus, each hanging from a shown or earlier draw, and places them in three dimensions beside the keys already shown, so a view grows one connected sample as it zooms.
+
+```rust
+let drawn = index.on(&executor).sample(
+    256,
+    &mut arena,
+    DenseSampleConfig { shown: &shown, shown_coordinates: &xyz, focus: &near, seed: 42, ..Default::default() },
+)?;
+let (keys, places) = (drawn.keys()?, drawn.coordinates()?);
+```
+
+### Sparse Multiplication
+
+`multiply`, `maxsim` and `attend` treat the index as a sparse operand rather than as a kNN store, and each folds its arithmetic into the graph walk instead of materializing a match list.
+All three need logits rather than distances, so they run on an inner-product index alone.
+
+`multiply` is a sparse matrix product: every left row is walked against the index, and every pair the walk scored lands in an arena as one ragged run, in traversal order.
+`wanted` keeps the first pairs of each row, where zero keeps every pair, and `required` counts how many there were.
+The run's Apache Arrow offsets land in the arena beside the keys and products.
+
+```rust
+let mut arena = Arena::new_in(&executor)?;
+let products = index.on(&executor).multiply(&rows(&left, 768)?, 32, &mut arena)?;
+for row in products.iter()? {
+    println!("{} pairs", row.keys.len());
+}
+```
+
+### Late Interaction
+
+`maxsim` is late interaction - every query row takes its best match within a key, and those maxima sum to that key's score.
+A document is one key holding its token rows, which is what a `values_per_key` above one exists for, and the wanted count is over documents rather than rows.
+Each query lands its best documents, largest score first, in the same ragged `DenseProducts` run `multiply` returns, and a `wanted` of zero keeps every document the query scored.
+
+```rust
+let documents = index.on(&executor).maxsim(&rows(&tokens, 768)?, tokens_per_query, 10, &mut arena)?;
+for query in documents.iter()? {
+    println!("best {:?} of {} documents", query.keys.first(), query.keys.len());
+}
+```
+
+### Attention
+
+`attend` is Flash Attention folded into the walk: every key it scores folds into each head's running maximum, partition and weighted value sum, with no top-k cut, and the outputs land in an arena already divided by the partition, as rows of the queries' own scalar type.
+The index stores no values, so a `ValueLookup` closure resolves every scored key to its value row, as wide as the keys, stored in the index's own quantization, and borrowed from storage outliving the call.
+A `None` row, or rows of another scalar type or width than the library reads, refuses the call with `Status::ShapeMismatch`.
+It runs on the executor's threads together, hence `Sync`, and a panic inside it refuses the call.
+A VRAM walk resolves values on the device, where no Rust closure runs, so an arena from a VRAM executor is refused with `Status::Device`.
+With a `head_count` of 8, row `t * 8 + h` of the queries is head `h` of token `t`, and the heads of one token share its walk.
+A `carry` of one `DenseSoftmaxState` per query row, lent by you, folds this branch into another over the same queries, such as a recent window kept out of the index.
+`score_scale` is conventionally the inverse square root of the head width, and zero derives it from the frozen geometry.
+
+```rust
+let value_lookup: &ValueLookup<bf16> = &|key| cache.get(&key).map(Vec::as_slice);
+let mut carry = vec![DenseSoftmaxState::default(); queries_count];
+let context = index.on(&executor).attend(&rows(&queries, 128)?, value_lookup, DenseAttendConfig {
+    carry: Some(&mut carry),
+    ..DenseAttendConfig::from(8)
+}, &mut arena)?;
+println!("{:?}", context.view()?.shape());
+```
+
+### Introspection
+
+```rust
+let description = index.describe()?;
+println!("{} entries in {} bytes", description.size, description.memory_usage);
+println!("dispatched to {} and {}", description.cpu_class, description.gpu_class);
+println!("compiled for {}", usearch::capabilities_compiled());
+println!("available here {}", usearch::capabilities_available());
+
+let reachability = index.health()?;
+println!("{} of {} entries reachable", reachability.reachable, reachability.audited);
+
+println!("{} entries under {key}, contained: {}", index.count(key)?, index.contains(key)?);
+```
+
+`describe` reads the frozen metadata and the counters once each, so under concurrent insertions they may come from slightly different moments, and `memory_usage` excludes the executor's scratch.
+`health` audits how much of the graph a search reaches from its landmarks; entries it misses stay unfound until a `refine` re-links them.
+`contains` is the blocking shorthand for a nonzero `count`.
+
+## What This Binding Does Not Expose
+
+These C entry points also take a deferred completion, but the crate calls them blocking, whatever receiver you hold:
+
+- The `load_*` family, `view_nvme`, `metadata` and `metadata_buffer`, with each load config's `executor` choosing where it fans out.
+- `clear`, which runs on the calling thread under `&mut DenseIndex`.
+- Cursor and search-stream pulls, which run on the executor of the receiver that opened them, and open only from a blocking one.
+
+`init_ram`, `init_vram` and `view_ram` block in C as well.
+
+## Design
+
+- __A thin layer over the C ABI.__
+  Every name follows `c/usearch/`: a C verb `usearch_dense_<verb>` is a `<verb>` here, each module mirrors one header, a verb's argument struct becomes its `Dense*Config`, and every wrapper's documentation names the C symbol it calls.
+  Enums mirror C enums, never strings.
+- __The receiver chooses, the verb stays.__
+  `&DenseIndex` runs a verb on the calling thread, `on(&executor)` blocks on an executor, and `deferred(&executor)` submits it, all with the same arguments.
+- __Deferred calls use the language's own idioms.__
+  `status` polls through `usearch_outcome_status`, `wait` blocks through `usearch_outcome_wait`, and a `Deferred` is `IntoFuture`, so `.await` polls the status word, since the library has no wake-up.
+- __No life of its own.__
+  The binding starts no threads and keeps no queues; releasing a `Deferred` rides `Drop`, which waits for the call first.
+- __Arenas are lent and reused, never shared.__
+  Every output whose length scales with the call lands in an arena the caller passes; the result borrows it, so the borrow checker retires stale views at compile time.
+- __Nothing costs anything until it is used.__
+  Blocking calls allocate no box, and an arena allocates only when a call writes into it.
+- __Callers lend memory, never an allocator.__
+  No allocation callback crosses into the library: payload belongs to the index, placed by its constructor's residency, and scratch belongs to the executor.
+- __A deferred receiver refuses borrowed inputs at compile time.__
+  The `Accepts` bound admits only owned inputs, so a borrow the library would read after the verb returns never compiles.

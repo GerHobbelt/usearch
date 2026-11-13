@@ -1,20 +1,18 @@
-# This CMake file is heavily inspired by following `usearch` CMake:
-# https://github.com/nlohmann/json/blob/develop/CMakeLists.txt
-cmake_minimum_required(VERSION 3.11 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.28)
 project(
     usearch
-    VERSION 2.26.6
+    VERSION 3.0.0
     LANGUAGES C CXX
-    DESCRIPTION "Smaller & Faster Single-File Vector Search Engine from Unum"
+    DESCRIPTION "One Proximity Graph for Search, Sparse Products & Attention, across RAM, VRAM & NVMe"
     HOMEPAGE_URL "https://github.com/unum-cloud/USearch"
 )
 
-# Determine if USearch is built as a subproject (using `add_subdirectory`) or if it is the main project
-set(USEARCH_IS_MAIN_PROJECT OFF)
+# No target uses C++20 modules, and a Clang installed without `clang-scan-deps` would fail every C++ unit.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-    set(USEARCH_IS_MAIN_PROJECT ON)
-endif ()
+# The file runs top to bottom: the options and the settings they validate, the defaults every target is created under,
+# the header-only targets, the siblings and the other dependencies, the wiring every compiled target shares, the
+# subdirectories, and the install and export rules.
 
 # Allow CMake 3.13+ to override options when using FetchContent / add_subdirectory
 if (POLICY CMP0077)
@@ -24,170 +22,144 @@ endif ()
 # Options
 option(USEARCH_INSTALL "Install CMake targets" OFF)
 
-option(USEARCH_USE_OPENMP "Use OpenMP for a thread pool" OFF)
-option(USEARCH_USE_NUMKONG "Use NumKong hardware-accelerated metrics" OFF)
-option(USEARCH_USE_JEMALLOC "Use JeMalloc for faster memory allocations" OFF)
+option(USEARCH_WITH_JEMALLOC "Use JeMalloc for faster memory allocations" OFF)
 
-option(USEARCH_BUILD_TEST_CPP "Compile a native unit test in C++" ${USEARCH_IS_MAIN_PROJECT})
-option(USEARCH_BUILD_BENCH_CPP "Compile a native benchmark in C++" ${USEARCH_IS_MAIN_PROJECT})
-option(USEARCH_BUILD_LIB_C "Compile a native library for the C 99 interface" OFF)
-option(USEARCH_BUILD_TEST_C "Compile a test for the C 99 interface" OFF)
-option(USEARCH_BUILD_JNI "Compile JNI library for Java bindings" OFF)
-option(USEARCH_BUILD_WOLFRAM "Compile Wolfram Language bindings" OFF)
-option(USEARCH_BUILD_SQLITE "Compile separate SQLite extension" OFF)
-
-# Includes
-set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake ${CMAKE_MODULE_PATH})
-include(ExternalProject)
-
-# Configuration
-include(GNUInstallDirs)
-set(USEARCH_TARGET_NAME ${PROJECT_NAME})
-set(USEARCH_CONFIG_INSTALL_DIR
-    "${CMAKE_INSTALL_DATADIR}/cmake/${PROJECT_NAME}"
-    CACHE INTERNAL ""
+option(USEARCH_BUILD_TEST "Compile test/, and c/test.c alongside USEARCH_BUILD_SHARED" OFF)
+option(USEARCH_BUILD_BENCH "Compile the benchmarks in bench/" OFF)
+option(USEARCH_BUILD_SHARED "Build and install the shared and static C 99 libraries by default" OFF)
+option(USEARCH_BUILD_STUB "Compile a brute-force stand-in for the C 99 interface" OFF)
+option(USEARCH_BUILD_WOLFRAM "Compile a native library for the Wolfram Language bindings" OFF)
+option(USEARCH_BUILD_PYTHON "Compile the CPython extension; `scikit-build-core` switches it on" OFF)
+option(USEARCH_BUILD_NODE "Compile the Node addon; `cmake-js` switches it on" OFF)
+option(USEARCH_BUILD_SWIFT "Package the static library for SwiftPM, as an XCFramework or an artifact bundle" OFF)
+option(USEARCH_BUILD_TOOLS "Compile the command-line tools in tools/, and their MPI build where MPI is found" OFF)
+set(USEARCH_CUDA_ARCH
+    ""
+    CACHE STRING "NVIDIA code the index variants, tests and benchmarks build for: empty, all, native or one like 100f"
 )
-set(USEARCH_INCLUDE_INSTALL_DIR "${CMAKE_INSTALL_INCLUDEDIR}")
-set(USEARCH_TARGETS_EXPORT_NAME "${PROJECT_NAME}Targets")
-set(USEARCH_CMAKE_CONFIG_TEMPLATE "cmake/config.cmake.in")
-set(USEARCH_CMAKE_CONFIG_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(USEARCH_CMAKE_VERSION_CONFIG_FILE "${USEARCH_CMAKE_CONFIG_DIR}/${PROJECT_NAME}ConfigVersion.cmake")
-set(USEARCH_CMAKE_PROJECT_CONFIG_FILE "${USEARCH_CMAKE_CONFIG_DIR}/${PROJECT_NAME}Config.cmake")
-set(USEARCH_CMAKE_PROJECT_TARGETS_FILE "${USEARCH_CMAKE_CONFIG_DIR}/${PROJECT_NAME}Targets.cmake")
-set(USEARCH_PKGCONFIG_INSTALL_DIR "${CMAKE_INSTALL_DATADIR}/pkgconfig")
+set(USEARCH_ROCM_ARCH
+    ""
+    CACHE STRING "AMD processor the index variants and tests build for: empty, all, native or one like gfx942"
+)
+set(USEARCH_METAL_ARCH
+    ""
+    CACHE STRING "Apple GPU family the index variants and tests serve: empty, all or one like apple9"
+)
+option(USEARCH_WITH_LINUX_SPDK "Compile the SPDK engine into every target, finding SPDK through pkg-config" OFF)
+option(USEARCH_WERROR "Treat compiler warnings as errors" OFF)
 
-include(CheckCSourceCompiles)
-# Check for `__fp16` support
-check_c_source_compiles(
-    [=[
-int
-main(int argc, char *argv)
-{
-  __fp16 a = 1.0;
-  __fp16 b = a + a;
-  return 0;
-}
-]=]
-    USEARCH_CAN_COMPILE_FP16
+# Seeded from the environment at the first configure, so `cargo`, `cmake-js` and `scikit-build-core` honour
+# `USEARCH_MARCH=native` and `USEARCH_MULTIVERSIONED=OFF`.
+set(USEARCH_MARCH
+    "$ENV{USEARCH_MARCH}"
+    CACHE STRING
+          "The `-march` floor: empty for the architecture floor, an ISA level, native, or a CPU like graniterapids"
+)
+set(usearch_multiversioned_ ON)
+if (DEFINED ENV{USEARCH_MULTIVERSIONED})
+    set(usearch_multiversioned_ "$ENV{USEARCH_MULTIVERSIONED}")
+endif ()
+option(USEARCH_MULTIVERSIONED "Compile every CPU class above the floor, or one monoversioned class for USEARCH_MARCH"
+       ${usearch_multiversioned_}
 )
 
-# Check for `_Float16` support
-check_c_source_compiles(
-    [=[
-int
-main(int argc, char *argv)
-{
-  _Float16 a = 1.0;
-  _Float16 b = a + a;
-  return 0;
-}
-]=]
-    USEARCH_CAN_COMPILE_FLOAT16
+# The library, its tests and benchmarks compile the first N storage dtypes of the ladder bf16, u1, i8, e4m3, f16, u8,
+# e5m2, i4, u4, e3m2, e2m3, and the C interface refuses the rest with `usearch_status_unsupported_k`. The default four
+# cover the common embeddings at a fraction of the build; the prebuilt packages compile all eleven.
+set(USEARCH_DENSE_DTYPES
+    "4"
+    CACHE STRING "How many dense storage dtypes to compile, from 1 to 11"
 )
-
-# Check for `__bf16` support
-check_c_source_compiles(
-    [=[
-int
-main(int argc, char *argv)
-{
-  __bf16 a = 1.0;
-  __bf16 b = a + a;
-  return 0;
-}
-]=]
-    USEARCH_CAN_COMPILE_BF16
-)
-
-# Check for `_Bfloat16` support
-check_c_source_compiles(
-    [=[
-int
-main(int argc, char *argv)
-{
-  _Bfloat16 a = 1.0;
-  _Bfloat16 b = a + a;
-  return 0;
-}
-]=]
-    USEARCH_CAN_COMPILE_BFLOAT16
-)
-
-# Define our header-only library
-add_library(${USEARCH_TARGET_NAME} INTERFACE)
-add_library(${PROJECT_NAME}::${USEARCH_TARGET_NAME} ALIAS ${USEARCH_TARGET_NAME})
-set(USEARCH_INCLUDE_BUILD_DIR "${PROJECT_SOURCE_DIR}/include/")
-
-if (${CMAKE_VERSION} VERSION_LESS "3.8.0")
-    target_compile_features(${USEARCH_TARGET_NAME} INTERFACE cxx_range_for)
-else ()
-    target_compile_features(${USEARCH_TARGET_NAME} INTERFACE cxx_std_11)
+if (NOT USEARCH_DENSE_DTYPES MATCHES "^([1-9]|1[01])$")
+    message(FATAL_ERROR "USEARCH_DENSE_DTYPES must be an integer from 1 to 11, found \"${USEARCH_DENSE_DTYPES}\"")
 endif ()
 
-# Core compilation settings affecting "index.hpp"
-target_compile_definitions(${USEARCH_TARGET_NAME} INTERFACE "USEARCH_USE_OPENMP=$<BOOL:${USEARCH_USE_OPENMP}>")
+# One diagnostic is what an iteration wants; surveying a tree that has drifted wants the whole list at once.
+set(USEARCH_MAX_ERRORS
+    "1"
+    CACHE STRING "Diagnostics a compiler emits before giving up on a translation unit"
+)
 
-# Supplementary compilation settings affecting "index_plugins.hpp"
-target_compile_definitions(${USEARCH_TARGET_NAME} INTERFACE "USEARCH_USE_NUMKONG=$<BOOL:${USEARCH_USE_NUMKONG}>")
+# Enable the in-repo Git hooks. Git will not auto-run hooks shipped inside a clone (that would let any cloned repo
+# execute code), so point `core.hooksPath` at `.githooks` here - configuring the build arms the `pre-commit` checks.
+# Skipped when built as a subproject or without `.git` (tarball / export builds).
+if (PROJECT_IS_TOP_LEVEL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND git config core.hooksPath .githooks
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        RESULT_VARIABLE usearch_hooks_status_
+        OUTPUT_QUIET ERROR_QUIET
+    )
+    if (usearch_hooks_status_ EQUAL 0)
+        message(STATUS "usearch: Git hooks enabled (core.hooksPath -> .githooks)")
+    endif ()
+endif ()
 
-# Define which types can be compiled
-target_compile_definitions(
-    ${USEARCH_TARGET_NAME} INTERFACE "USEARCH_CAN_COMPILE_FP16=$<BOOL:${USEARCH_CAN_COMPILE_FP16}>"
+# The build type when the caller names none.
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif ()
+
+# Every artifact lands at the top of the build tree, however deep the directory that declares it - one `-L`, one path to
+# a binary, no guessing which subdirectory a target chose. Multi-configuration generators would nest a second level,
+# `build_debug\Debug` on Windows, so each configuration is pinned to the same place as the default. Set before any
+# target exists, since these seed a target's properties at creation.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+foreach (configuration_ DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${configuration_} "${CMAKE_BINARY_DIR}")
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_${configuration_} "${CMAKE_BINARY_DIR}")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${configuration_} "${CMAKE_BINARY_DIR}")
+endforeach ()
+
+# The compiled siblings land as archives inside our shared objects, so every one is position-independent.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Include roots that add no path component: the C interface in `c/`, the templates in `include/`, and the C++ wrappers
+# over the C interface in `cpp/`, which only the compiled libraries carry.
+set(usearch_include_build_dirs_ "${PROJECT_SOURCE_DIR}/c/" "${PROJECT_SOURCE_DIR}/include/")
+
+# The core: the basic graph index and the utilities it stands on - six headers on the standard library alone, no sibling
+# library in sight. Concepts are the main reason C++20 is the base language level, with `std::atomic_ref` and the
+# `<bit>` helpers close behind - and the interface target must say so, or external consumers get an unbuildable
+# contract.
+add_library(usearch_core INTERFACE)
+add_library(${PROJECT_NAME}::core ALIAS usearch_core)
+set_target_properties(usearch_core PROPERTIES EXPORT_NAME core)
+target_sources(
+    usearch_core
+    INTERFACE FILE_SET
+              HEADERS
+              BASE_DIRS
+              ${usearch_include_build_dirs_}
+              FILES
+              c/usearch/types.h
+              include/usearch/utilities/types.hpp
+              include/usearch/utilities/sanitizers.hpp
+              include/usearch/utilities/ram_buffers.hpp
+              include/usearch/utilities/ram_sorts.hpp
+              include/usearch/utilities/ram_tables.hpp
+              include/usearch/basic/ram_index.hpp
 )
-target_compile_definitions(
-    ${USEARCH_TARGET_NAME} INTERFACE "USEARCH_CAN_COMPILE_FLOAT16=$<BOOL:${USEARCH_CAN_COMPILE_FLOAT16}>"
-)
-target_compile_definitions(
-    ${USEARCH_TARGET_NAME} INTERFACE "USEARCH_CAN_COMPILE_BF16=$<BOOL:${USEARCH_CAN_COMPILE_BF16}>"
-)
-target_compile_definitions(
-    ${USEARCH_TARGET_NAME} INTERFACE "USEARCH_CAN_COMPILE_BFLOAT16=$<BOOL:${USEARCH_CAN_COMPILE_BFLOAT16}>"
-)
+target_compile_features(usearch_core INTERFACE cxx_std_20)
+
+# The whole header-only library: every header, the siblings it reaches into, and the type verdicts below.
+add_library(usearch_header INTERFACE)
+add_library(${PROJECT_NAME}::header ALIAS usearch_header)
+set_target_properties(usearch_header PROPERTIES EXPORT_NAME header)
+target_link_libraries(usearch_header INTERFACE usearch_core)
+include(GNUInstallDirs)
 
 target_include_directories(
-    ${USEARCH_TARGET_NAME} ${USEARCH_SYSTEM_INCLUDE} INTERFACE $<BUILD_INTERFACE:${USEARCH_INCLUDE_BUILD_DIR}>
-                                                               $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    usearch_header INTERFACE "$<BUILD_INTERFACE:${usearch_include_build_dirs_}>"
+                             "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
-if (USEARCH_USE_NUMKONG)
-    target_include_directories(
-        ${USEARCH_TARGET_NAME} ${USEARCH_SYSTEM_INCLUDE}
-        INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/numkong/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/numkong>
-    )
-endif ()
-# Install a pkg-config file, so other tools can find this
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/pkg-config.pc.in" "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.pc" @ONLY)
 
-# Install a custom package version config file instead of write_basic_package_version_file to ensure that it's
-# architecture-independent https://github.com/nlohmann/json/issues/1697
-include(CMakePackageConfigHelpers)
-configure_file("cmake/usearchConfigVersion.cmake.in" ${USEARCH_CMAKE_VERSION_CONFIG_FILE} @ONLY)
-configure_file(${USEARCH_CMAKE_CONFIG_TEMPLATE} ${USEARCH_CMAKE_PROJECT_CONFIG_FILE} @ONLY)
+# Dependencies: the siblings through `usearch_sibling`, the rest each acquired by its own `cmake/<dependency>.cmake`,
+# and each only for the builds that compile against it.
+include(FetchContent)
 
-if (USEARCH_INSTALL)
-    install(DIRECTORY ${USEARCH_INCLUDE_BUILD_DIR} DESTINATION ${USEARCH_INCLUDE_INSTALL_DIR})
-    install(FILES ${USEARCH_CMAKE_PROJECT_CONFIG_FILE} ${USEARCH_CMAKE_VERSION_CONFIG_FILE}
-            DESTINATION ${USEARCH_CONFIG_INSTALL_DIR}
-    )
-    export(
-        TARGETS ${USEARCH_TARGET_NAME}
-        NAMESPACE ${PROJECT_NAME}::
-        FILE ${USEARCH_CMAKE_PROJECT_TARGETS_FILE}
-    )
-    install(
-        TARGETS ${USEARCH_TARGET_NAME}
-        EXPORT ${USEARCH_TARGETS_EXPORT_NAME}
-        INCLUDES
-        DESTINATION ${USEARCH_INCLUDE_INSTALL_DIR}
-    )
-    install(
-        EXPORT ${USEARCH_TARGETS_EXPORT_NAME}
-        NAMESPACE ${PROJECT_NAME}::
-        DESTINATION ${USEARCH_CONFIG_INSTALL_DIR}
-    )
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.pc" DESTINATION ${USEARCH_PKGCONFIG_INSTALL_DIR})
-endif ()
-
-# Find required packages
 if (CMAKE_HOST_SYSTEM_NAME MATCHES "Darwin")
     set(CMAKE_THREAD_LIBS_INIT "-lpthread")
     set(CMAKE_HAVE_THREADS_LIBRARY 1)
@@ -195,273 +167,199 @@ if (CMAKE_HOST_SYSTEM_NAME MATCHES "Darwin")
     set(CMAKE_USE_PTHREADS_INIT 1)
     set(THREADS_PREFER_PTHREAD_FLAG ON)
 endif ()
-
 find_package(Threads REQUIRED)
 
-if (USEARCH_USE_OPENMP)
-    find_package(OpenMP REQUIRED)
+include(cmake/usearch_siblings.cmake)
+include(cmake/yyjson.cmake)
+if (USEARCH_BUILD_TEST
+    OR USEARCH_BUILD_BENCH
+    OR USEARCH_BUILD_TOOLS
+)
+    include(cmake/fmt.cmake)
+endif ()
+if (USEARCH_WITH_JEMALLOC)
+    include(cmake/jemalloc.cmake)
+endif ()
+if (USEARCH_WITH_LINUX_SPDK)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(usearch_spdk REQUIRED spdk_nvme spdk_env_dpdk)
+    pkg_check_modules(usearch_spdk_system REQUIRED spdk_syslibs)
 endif ()
 
-if (USEARCH_USE_JEMALLOC)
-    include(jemalloc)
-endif ()
+include(cmake/usearch_gpu.cmake)
 
-# Set default build type to Release
-if (NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE RelWithDebInfo)
-endif ()
+include(cmake/usearch_platform.cmake)
 
-# Include directories
-set(USEARCH_HEADER_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/numkong/include")
+include(cmake/usearch_flags.cmake)
 
-# Host tuning for the tests & benchmarks only, never the distributable libraries, and only where the host is the target.
-if (MSVC OR CMAKE_CROSSCOMPILING OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
-    set(USEARCH_HOST_TUNING "")
-elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    set(USEARCH_HOST_TUNING -mcpu=native)
-elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    set(USEARCH_HOST_TUNING -march=native)
-else ()
-    set(USEARCH_HOST_TUNING "")
-endif ()
-
-# Function to setup target
-function (setup_target TARGET_NAME)
+# Shared wiring for every target this project builds. Optimization and debug level are deliberately absent: they live in
+# `CMAKE_<LANG>_FLAGS_<CONFIG>`, where a preset or a command-line switch can move them. Only what the code actually
+# depends on - fast math, the diagnostics, the sanitizers - is pinned here, and only for the host languages, so a unit
+# the CUDA driver compiles is not handed flags it rejects. `HOST` tunes for the machine at hand and takes no probe
+# verdict, since the compiler's own feature macros then say exactly what the host has.
+function (usearch_setup_target target_)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "HOST" "" "")
     # Compiler-specific options List of all possible compiler IDs:
     # https://cmake.org/cmake/help/latest/variable/CMAKE_LANG_COMPILER_ID.html
     if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(
-            ${TARGET_NAME}
-            PRIVATE $<$<CONFIG:RELEASE>:-O3>
-                    $<$<CONFIG:RELWITHDEBINFO>:-O3
-                    -g>
-                    $<$<CONFIG:DEBUG>:-O0
-                    -g
-                    -fsanitize=address
-                    -fsanitize=leak
-                    -fsanitize=alignment
-                    -fsanitize=undefined
-                    >
-                    -ffast-math
-                    -fPIC
-                    -Wall
-                    -Wextra
-                    -Wno-conversion
-                    -Wno-unknown-pragmas
-                    -fmax-errors=1
-                    -pedantic
-                    -fdiagnostics-color=always
+            ${target_}
+            PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:$<$<CONFIG:DEBUG>:${usearch_sanitizers_}> -ffast-math
+                    -fno-finite-math-only -fPIC -fmax-errors=${USEARCH_MAX_ERRORS} -fdiagnostics-color=always>
         )
-        target_link_options(
-            ${TARGET_NAME}
-            PRIVATE
-            $<$<CONFIG:DEBUG>:-g
-            -fsanitize=address
-            -fsanitize=leak
-            -fsanitize=alignment
-            -fsanitize=undefined
-            >
-            -fPIC
-        )
+        target_link_options(${target_} PRIVATE $<$<CONFIG:DEBUG>:-g ${usearch_sanitizers_}> -fPIC)
 
-        if (USEARCH_USE_OPENMP)
-            target_link_libraries(${TARGET_NAME} PRIVATE OpenMP::OpenMP_CXX)
-        endif ()
-
-        target_link_libraries(${TARGET_NAME} PRIVATE Threads::Threads)
+        target_link_libraries(${target_} PRIVATE Threads::Threads)
 
     elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(
-            ${TARGET_NAME}
-            PRIVATE $<$<CONFIG:RELEASE>:-O3>
-                    $<$<CONFIG:RELWITHDEBINFO>:-O3
-                    -g>
-                    $<$<CONFIG:DEBUG>:-O0
-                    -g
-                    -fsanitize=address
-                    -fsanitize=alignment
-                    -fsanitize=undefined
-                    >
-                    -ffast-math
-                    -fPIC
-                    -pedantic
-                    -Wfatal-errors
-                    -fcolor-diagnostics
+            ${target_} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:$<$<CONFIG:DEBUG>:${usearch_sanitizers_}> -ffast-math
+                               -fno-finite-math-only -fPIC -Wfatal-errors -fcolor-diagnostics>
         )
-        target_link_options(
-            ${TARGET_NAME}
-            PRIVATE
-            $<$<CONFIG:DEBUG>:-g
-            -fsanitize=address
-            -fsanitize=alignment
-            -fsanitize=undefined
-            >
-            -fPIC
-        )
-
-        # Check if the compiler is AppleClang, and if not, add the leak sanitizer
-        if (CMAKE_HOST_SYSTEM_NAME MATCHES "Darwin")
-            # It's likely AppleClang Adjust options as needed for AppleClang
-        else ()
-            # It's likely LLVM Clang
-            target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:DEBUG>:-fsanitize=leak>)
-            target_link_options(${TARGET_NAME} PRIVATE $<$<CONFIG:DEBUG>:-fsanitize=leak>)
-        endif ()
-
-        if (USEARCH_USE_OPENMP)
-            target_link_libraries(${TARGET_NAME} PRIVATE OpenMP::OpenMP_CXX)
-        endif ()
+        target_link_options(${target_} PRIVATE $<$<CONFIG:DEBUG>:-g ${usearch_sanitizers_}> -fPIC)
 
         if (CMAKE_HOST_SYSTEM_NAME MATCHES "Darwin")
-            target_link_libraries(
-                ${TARGET_NAME} PRIVATE "-framework CoreFoundation" "-framework Security" Threads::Threads
-            )
+            target_link_libraries(${target_} PRIVATE "-framework CoreFoundation" "-framework Security" Threads::Threads)
         else ()
-            target_link_libraries(${TARGET_NAME} PRIVATE Threads::Threads)
+            target_link_libraries(${target_} PRIVATE Threads::Threads)
         endif ()
-
-    elseif (CMAKE_CXX_COMPILER_ID STREQUAL "NVIDIA" OR CMAKE_CXX_COMPILER_ID STREQUAL "NVHPC")
-        target_compile_options(${TARGET_NAME} PRIVATE $<$<CONFIG:RELEASE>:-O3>)
-        target_compile_definitions(${TARGET_NAME} PRIVATE --expt-relaxed-constexpr --extended-lambda)
-        set_property(SOURCE bench.cpp PROPERTY LANGUAGE CUDA)
-        set_target_properties(${TARGET_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-        set_target_properties(${TARGET_NAME} PROPERTIES CUDA_ARCHITECTURES "86")
 
     elseif (CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-        target_compile_options(${TARGET_NAME} PRIVATE -w -ferror-limit=1)
+        target_compile_options(${target_} PRIVATE -w -ferror-limit=${USEARCH_MAX_ERRORS})
 
     elseif (CMAKE_CXX_COMPILER_ID MATCHES "MSVC")
         # MSVC has no O3 optimization level
-        target_compile_options(${TARGET_NAME} PRIVATE /wd4068 /wd4996)
         target_compile_options(
-            ${TARGET_NAME} PRIVATE $<$<CONFIG:DEBUG>:/DEBUG> $<$<CONFIG:RELEASE>:/O2> $<$<CONFIG:RELWITHDEBINFO>:/O2
-                                   /DEBUG>
+            ${target_} PRIVATE $<$<CONFIG:DEBUG>:/DEBUG> $<$<CONFIG:RELEASE>:/O2> $<$<CONFIG:RELWITHDEBINFO>:/O2
+                               /DEBUG>
         )
     endif ()
+    target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:usearch_warnings>)
 
-    target_include_directories(${TARGET_NAME} PRIVATE ${USEARCH_HEADER_INCLUDES})
-    set_target_properties(${TARGET_NAME} PROPERTIES CXX_STANDARD 17)
-
-    # On Windows, when using multi-configuration CMake builds, the paths will be nested, resulting in
-    # "build_debug\Debug" on Windows instead of "build_debug". That's why we override all the configs to use the same
-    # output directory.
-    set_target_properties(
-        ${TARGET_NAME}
-        PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-                   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-                   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    # One source of truth for header paths: whatever the interface target advertises, including what the dependencies
+    # carry, without inheriting its compile features onto pure-C targets.
+    target_include_directories(${target_} PRIVATE $<TARGET_PROPERTY:usearch_header,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_include_directories(
+        ${target_} SYSTEM PRIVATE $<TARGET_PROPERTY:usearch_header,INTERFACE_SYSTEM_INCLUDE_DIRECTORIES>
     )
-    set_target_properties(
-        ${TARGET_NAME}
-        PROPERTIES RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
-                   ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
-                   LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
-    )
-    set_target_properties(
-        ${TARGET_NAME}
-        PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
-                   ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
-                   LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
-    )
-    set_target_properties(
-        ${TARGET_NAME}
-        PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
-                   ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
-                   LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
-    )
-
-    # On Linux and MacOS our primary shared libraries for C are called `libusearch_c.so` and `libusearch_c.dylib`, while
-    # on Windows the "lib" prefix might be missing by default, so let's ensure it's always there
-    get_target_property(TARGET_TYPE ${TARGET_NAME} TYPE)
-
-    if (TARGET_TYPE STREQUAL "SHARED_LIBRARY" OR TARGET_TYPE STREQUAL "STATIC_LIBRARY")
-        set_target_properties(${TARGET_NAME} PROPERTIES PREFIX "lib")
+    # Host-tuned units read the compiler; every other unit takes each sibling's compiled capabilities and instantiates
+    # its kits per CPU class, never by a template's default capability, so the class units and the dispatch unit name
+    # the same rungs.
+    if (arg_HOST AND usearch_host_tuning_)
+        target_compile_options(${target_} PRIVATE ${usearch_host_tuning_})
+    else ()
+        target_compile_options(${target_} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${usearch_target_arch_flags_}>")
     endif ()
-    if (TARGET_TYPE STREQUAL "EXECUTABLE")
-        target_compile_options(${TARGET_NAME} PRIVATE ${USEARCH_HOST_TUNING})
+    if (NOT arg_HOST)
+        target_link_libraries(
+            ${target_}
+            PRIVATE $<BUILD_INTERFACE:numkong::cpu_capabilities_compiled>
+                    $<BUILD_INTERFACE:stringzilla::cpu_capabilities_compiled>
+                    $<BUILD_INTERFACE:forkunion::cpu_capabilities_compiled>
+        )
+    endif ()
+    set_target_properties(${target_} PROPERTIES CXX_STANDARD 20)
+
+    # Every library carries the `lib` prefix, Windows included, so one file name serves every platform.
+    get_target_property(target_type_ ${target_} TYPE)
+    if (target_type_ STREQUAL "SHARED_LIBRARY" OR target_type_ STREQUAL "STATIC_LIBRARY")
+        set_target_properties(${target_} PROPERTIES PREFIX "lib")
     endif ()
 
-    # Core compilation settings affecting "index.hpp"
-    target_compile_definitions(${TARGET_NAME} PRIVATE "USEARCH_USE_OPENMP=$<BOOL:${USEARCH_USE_OPENMP}>")
+    # Header-only NumKong: each unit inlines the kernels its CPU class runs, and USearch dispatches by CPU class, so no
+    # artifact needs NumKong's library or its dispatch points.
+    target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:numkong::header>)
 
-    # Supplementary compilation settings affecting "index_plugins.hpp"
-    target_compile_definitions(${TARGET_NAME} PRIVATE "USEARCH_USE_NUMKONG=$<BOOL:${USEARCH_USE_NUMKONG}>")
-
-    # Link NumKong: the `nk_shared` target from `add_subdirectory(numkong)` carries its own include paths, compile
-    # definitions (NK_DYNAMIC_DISPATCH, NK_TARGET_*), and ISA probes.
-    if (USEARCH_USE_NUMKONG AND TARGET nk_shared)
-        target_compile_definitions(${TARGET_NAME} PRIVATE "NK_DYNAMIC_DISPATCH=1")
-        target_link_libraries(${TARGET_NAME} PRIVATE nk_shared)
-
-        # Keep NumKong discoverable both in the build tree (`build/numkong`) and
-        # after packaging it next to `libusearch_c` in language bindings.
-        if (APPLE)
-            set(_USEARCH_NUMKONG_RPATH "@loader_path;@loader_path/numkong")
-        elseif (UNIX AND NOT CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
-            set(_USEARCH_NUMKONG_RPATH "$ORIGIN;$ORIGIN/numkong")
-        endif ()
-
-        if (DEFINED _USEARCH_NUMKONG_RPATH)
-            set_target_properties(
-                ${TARGET_NAME} PROPERTIES BUILD_RPATH "${_USEARCH_NUMKONG_RPATH}"
-                                          INSTALL_RPATH "${_USEARCH_NUMKONG_RPATH}"
+    # SPDK's transports, socket layers and DPDK drivers register from static constructors, so their archives link whole.
+    if (USEARCH_WITH_LINUX_SPDK)
+        target_compile_definitions(${target_} PRIVATE USEARCH_WITH_LINUX_SPDK=1)
+        target_include_directories(${target_} SYSTEM PRIVATE ${usearch_spdk_INCLUDE_DIRS})
+        # An object library hands its link items to every consumer, which links the archives whole once already.
+        if (NOT target_type_ STREQUAL "OBJECT_LIBRARY")
+            target_link_libraries(
+                ${target_} PRIVATE "-Wl,--whole-archive" "-Wl,-Bstatic" ${usearch_spdk_LDFLAGS} "-Wl,-Bdynamic"
+                                   "-Wl,--no-whole-archive" ${usearch_spdk_system_STATIC_LDFLAGS}
             )
         endif ()
     endif ()
 
+    # JeMalloc serves the processes this project starts, its executables; the C library links it in `c/`.
+    if (USEARCH_WITH_JEMALLOC AND target_type_ STREQUAL "EXECUTABLE")
+        target_link_libraries(${target_} PRIVATE ${USEARCH_JEMALLOC_LIBRARY})
+    endif ()
 endfunction ()
 
-# Delegate NumKong compilation to its own CMakeLists.txt — it handles ISA detection, NK_TARGET_* flags, and SIMD
-# dispatch backends internally.
-if (USEARCH_USE_NUMKONG)
-    set(NK_BUILD_SHARED
-        ON
-        CACHE BOOL "" FORCE
-    )
-    add_subdirectory(numkong)
-
-    if (TARGET nk_shared)
-        set_target_properties(nk_shared PROPERTIES ENABLE_EXPORTS ON)
-
-        # Windows has no RPATH equivalent, so the dynamic loader only finds
-        # NumKong reliably when it sits next to the binaries that link it.
-        if (WIN32)
-            set_target_properties(
-                nk_shared
-                PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-                           RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
-                           RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
-                           RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
-                           RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}"
-            )
+# Adds to @p target the per-dtype units listed after each dtype's keyword, for the dtypes the ladder compiles:
+# `usearch_dense_dtype_sources(target BF16 a_bf16.cpp F16 a_f16.cpp ...)`. The f32 and f64 units are the suites' own
+# references, outside the ladder, so their targets list them directly.
+set(usearch_dense_dtypes_ladder_
+    BF16
+    U1
+    I8
+    E4M3
+    F16
+    U8
+    E5M2
+    I4
+    U4
+    E3M2
+    E2M3
+)
+function (usearch_dense_dtype_sources target_)
+    set(dtype_)
+    foreach (argument_ IN LISTS ARGN)
+        if (argument_ IN_LIST usearch_dense_dtypes_ladder_)
+            set(dtype_ ${argument_})
+        elseif (dtype_)
+            list(APPEND sources_${dtype_}_ ${argument_})
+        else ()
+            message(FATAL_ERROR "${target_} lists \"${argument_}\" under no dense dtype of the ladder")
         endif ()
-    endif ()
+    endforeach ()
+    set(position_ 0)
+    foreach (dtype_ IN LISTS usearch_dense_dtypes_ladder_)
+        if (position_ LESS USEARCH_DENSE_DTYPES)
+            target_sources(${target_} PRIVATE ${sources_${dtype_}_})
+        endif ()
+        math(EXPR position_ "${position_} + 1")
+    endforeach ()
+endfunction ()
+
+# Must be called before "add_subdirectory()", and only when USearch runs the show - a parent project decides its own
+# testing story. See https://stackoverflow.com/questions/30250494/ctest-not-detecting-tests.
+if (PROJECT_IS_TOP_LEVEL)
+    enable_testing()
 endif ()
 
-# Must be called before "add_subdirectory()". See
-# https://stackoverflow.com/questions/30250494/ctest-not-detecting-tests.
-enable_testing()
+# The variants, their dispatch and the suites below all read one ladder length.
+add_compile_definitions(USEARCH_DENSE_DTYPES=${USEARCH_DENSE_DTYPES})
 
-if (${USEARCH_BUILD_TEST_CPP} OR ${USEARCH_BUILD_BENCH_CPP})
+# The punned objects are the C interface's implementation, built only for the targets that link them.
+add_subdirectory(src EXCLUDE_FROM_ALL)
+if (USEARCH_BUILD_STUB)
+    add_subdirectory(src_stub)
+endif ()
+if (USEARCH_BUILD_TEST)
+    add_subdirectory(test)
+endif ()
+if (USEARCH_BUILD_BENCH)
+    add_subdirectory(bench)
+endif ()
+add_subdirectory(c)
+if (USEARCH_BUILD_SHARED)
     add_subdirectory(cpp)
 endif ()
-
-if (${USEARCH_BUILD_WOLFRAM})
+if (USEARCH_BUILD_WOLFRAM)
     add_subdirectory(wolfram)
 endif ()
-
-if (${USEARCH_BUILD_WASM})
-    add_subdirectory(wasm)
+if (USEARCH_BUILD_TOOLS)
+    add_subdirectory(tools)
+endif ()
+if (USEARCH_BUILD_PYTHON)
+    add_subdirectory(python)
+endif ()
+if (USEARCH_BUILD_NODE)
+    add_subdirectory(javascript)
 endif ()
 
-if (${USEARCH_BUILD_LIB_C} OR ${USEARCH_BUILD_TEST_C})
-    add_subdirectory(c)
-endif ()
-
-if (${USEARCH_BUILD_JNI})
-    add_subdirectory(java)
-endif ()
-
-if (${USEARCH_BUILD_SQLITE})
-    add_subdirectory(sqlite)
-endif ()
+include(cmake/usearch_install.cmake)

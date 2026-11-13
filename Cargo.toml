@@ -1,40 +1,56 @@
 [package]
-authors = ["Ash Vardanian <1983160+ashvardanian@users.noreply.github.com>"]
-description = "Smaller & Faster Single-File Vector Search Engine from Unum"
-documentation = "https://unum-cloud.github.io/USearch"
-edition = "2024"
+authors = ["Ash Vardanian <info@unum.cloud>"]
+description = "One Proximity Graph for Search, Sparse Products & Attention, across RAM, VRAM & NVMe"
+keywords = ["vector-search", "vector-database", "similarity-search", "embeddings", "nearest-neighbor"]
+documentation = "https://docs.rs/usearch"
+edition = "2021"
+rust-version = "1.100"
 include = [
   "/rust/**",
   "/include/**",
+  "/src/**",
+  "/c/**",
+  "/cpp/**",
+  "/cmake/**",
+  "/CMakeLists.txt",
   "/build.rs",
 ]
 license = "Apache-2.0"
 name = "usearch"
+links = "usearch"
 publish = true
 repository = "https://github.com/unum-cloud/USearch"
-version = "2.26.6"
-
-[features]
-default = ["numkong"]
-numkong = ["dep:numkong"]
-openmp = []
-simsimd = ["numkong"]
+version = "3.0.0-rc.1"
 
 [lib]
 name = "usearch"
 path = "rust/lib.rs"
 
 [dependencies]
-cxx = "1.0.194"
-# For local NumKong development, add a `[patch.crates-io]` override in your
-# personal `.cargo/config.toml` rather than editing this file.
-numkong = {version = ">=7.8.6, <8", optional = true}
+# CMake builds each crate's tree in place of downloading the revision the submodule pins.
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", default-features = false }
+numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong" }
+smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable" }
+stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", default-features = false }
+
+# Which implementation of the C interface gets linked. Each is a whole implementation rather than
+# a knob on one, so they are mutually exclusive and `build.rs` refuses a pair rather than choosing.
+#
+# Naming neither links the engine as a self-contained archive. That default is deliberately not a
+# feature: Cargo unions features across the dependency graph and never subtracts, so a `static`
+# name could only be turned off by every consumer at once, and one no code reads would do nothing.
+[features]
+# The engine with its CUDA backends compiled in; needs a toolkit at build time.
+cuda = []
+# The brute-force stand-in, which answers the same verbs over the standard library alone -
+# seconds to build, exact search, and no submodules. For testing a caller, never for shipping.
+stub = []
 
 [build-dependencies]
-cxx-build = "1.0.194"
+# The engine is CMake's to build - `build.rs` drives it rather than restating the instantiation
+# grid and the per-target flags in Rust.
+cmake = "0.1"
 
 [dev-dependencies]
-fork_union = "2.1.1" # for concurrency tests
-rand = "0.10.0" 
-rand_chacha = "0.10.0" # random number generator
-rand_distr = "0.6.0" # uniform floats distribution
+rand = "0.10"
+rand_chacha = "0.10" # reproducible across platforms, unlike the thread generator

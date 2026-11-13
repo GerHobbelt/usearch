@@ -1,25 +1,48 @@
 {
-  "[go]": {
-    "editor.defaultFormatter": "golang.go",
-    "editor.formatOnSave": true
+  "[c]": {
+    "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
   },
-  "[java]": {
-    "editor.codeActionsOnSave": {
-      "source.organizeImports": "never"
-    },
-    "editor.defaultFormatter": "Oracle.oracle-java",
+  "[cpp]": {
+    "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
+  },
+  "[cuda-cpp]": {
+    "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
+  },
+  "[json]": {
+    "editor.defaultFormatter": "dprint.dprint",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
+  },
+  "[jsonc]": {
+    "editor.defaultFormatter": "dprint.dprint",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
+  },
+  "[markdown]": {
+    "editor.defaultFormatter": "yzhang.markdown-all-in-one",
     "editor.formatOnSave": false,
-    "editor.insertSpaces": true,
-    "editor.tabSize": 4
+    "editor.rulers": [120]
   },
   "[python]": {
     "editor.defaultFormatter": "charliermarsh.ruff",
-    "editor.formatOnSave": true
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
   },
   "[yaml]": {
-    "editor.defaultFormatter": "redhat.vscode-yaml"
+    "editor.defaultFormatter": "dprint.dprint",
+    "editor.formatOnSave": true,
+    "editor.rulers": [120]
   },
-  "autoDocstring.docstringFormat": "sphinx",
+  "clangd.arguments": [
+    "--background-index",
+    "--header-insertion=never"
+  ],
   "cSpell.words": [
     "allclose",
     "arange",
@@ -27,6 +50,7 @@
     "ashvardanian",
     "astype",
     "autovec",
+    "Availible",
     "BFLOAT",
     "bidict",
     "BLAS",
@@ -72,6 +96,7 @@
     "ndarray",
     "NDCG",
     "ndim",
+    "Needleman",
     "nlevels",
     "Numba",
     "numkong",
@@ -92,11 +117,11 @@
     "SLOC",
     "Sonatype",
     "sorensen",
-    "Sørensen",
     "sqeuclidean",
     "stringzilla",
     "Struct",
     "swar",
+    "Sørensen",
     "tanimoto",
     "tparam",
     "tqdm",
@@ -109,18 +134,16 @@
     "vectorize",
     "Vincenty",
     "Wasmer",
+    "Wunsch",
     "Xunit",
     "Yuga"
   ],
-  "dotnet.defaultSolution": "csharp/Cloud.Unum.USearch.sln",
-  "editor.insertSpaces": true,
-  "editor.tabSize": 4,
-  "extensions.experimental.affinity": {
-    "ms-python.vscode-pylance": 3,
-    "ms-vscode.cpptools": 2,
-    "rust-lang.rust-analyzer": 1
-  },
   "files.associations": {
+    "*.cu": "cuda-cpp",
+    "*.cuh": "cuda-cpp",
+    "*.hip": "cuda-cpp",
+    "*.metal": "cpp",
+    "*.tcc": "cpp",
     "__availability": "cpp",
     "__bit_reference": "cpp",
     "__bits": "cpp",
@@ -140,7 +163,6 @@
     "__tree": "cpp",
     "__tuple": "cpp",
     "__verbose_abort": "cpp",
-    "*.tcc": "cpp",
     "algorithm": "cpp",
     "any": "cpp",
     "array": "cpp",
@@ -248,37 +270,50 @@
     "xutility": "cpp"
   },
   "files.watcherExclude": {
-    "**/build_*/**": true,
-    "**/datasets/**": true,
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/build*/**": true,
+    "**/dist*/**": true,
     "**/node_modules/**": true,
-    "**/numkong/**": true,
-    "**/stringzilla/**": true,
-    "**/target/**": true
+    "**/target/**": true,
+    "data/**": true,
+    "datasets/**": true,
+    "forkunion/**": true,
+    "numkong/**": true,
+    "smashtable/**": true,
+    "stringzilla/**": true
   },
-  "java.configuration.updateBuildConfiguration": "automatic",
-  "java.format.enabled": false,
-  "prettier.bracketSpacing": false,
-  "prettier.printWidth": 120,
-  "prettier.singleQuote": true,
-  "prettier.useTabs": false,
-  "python.analysis.diagnosticSeverityOverrides": {
-    "reportMissingImports": "none"
-  },
+  "python.analysis.exclude": [
+    "**/.venv/**",
+    "**/__pycache__/**",
+    "**/build*/**",
+    "**/dist*/**",
+    "**/node_modules/**",
+    "**/target/**",
+    "data/**",
+    "datasets/**",
+    "forkunion/**",
+    "numkong/**",
+    "smashtable/**",
+    "stringzilla/**"
+  ],
   "python.testing.pytestArgs": [
     "python"
   ],
   "python.testing.pytestEnabled": true,
   "python.testing.unittestEnabled": false,
-  "rust-analyzer.cargo.features": [],
   "search.exclude": {
-    "**/build_*/**": true,
-    "**/datasets/**": true,
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/build*/**": true,
+    "**/dist*/**": true,
     "**/node_modules/**": true,
-    "**/numkong/**": true,
-    "**/stringzilla/**": true,
-    "**/target/**": true
-  },
-  "yaml.format.bracketSpacing": false,
-  "yaml.format.printWidth": 120,
-  "yaml.format.singleQuote": false
+    "**/target/**": true,
+    "data/**": true,
+    "datasets/**": true,
+    "forkunion/**": true,
+    "numkong/**": true,
+    "smashtable/**": true,
+    "stringzilla/**": true
+  }
 }

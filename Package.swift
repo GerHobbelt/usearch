@@ -1,91 +1,83 @@
-// swift-tools-version:6.0
+// swift-tools-version:6.4
 
 import PackageDescription
 
-let cxxSettings: [CXXSetting] = [
-    .headerSearchPath("../include/"),
-    .define("USEARCH_USE_NUMKONG", to: "1"),
-    .define("NK_DYNAMIC_DISPATCH", to: "1"),
-    .define("NK_NATIVE_F16", to: "0"),
-    .define("NK_NATIVE_BF16", to: "0"),
-]
+// The C surface is consumed as a library, not as sources: `src/dense_index.cpp` pulls the whole
+// NumKong, ForkUnion, and StringZilla stack, has a CUDA sibling SwiftPM cannot drive, and is
+// built by CMake into `libusearch_static` for every other binding already. SwiftPM links what
+// CMake produced: an XCFramework on Apple platforms and an artifact bundle elsewhere. A checkout
+// points `USEARCH_SWIFT_ARTIFACT` at the one `cmake --build --preset swift` wrote, relative to
+// this directory; everyone else downloads the release's, whose checksums the release workflow
+// writes.
+//
+// NumKong is a source dependency rather than a header one: its matrix views are the batch
+// currency of every verb here, and its low-precision types are how a caller builds an `E4M3` row
+// in the first place.
+let release = "https://github.com/unum-cloud/USearch/releases/download/v3.0.0-rc.1"
+let appleChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
+let portableChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
 
-var targets: [Target] = []
-
-// Conditionally build the Objective-C target only on non-Linux platforms.
-#if !os(Linux)
-    targets.append(
+let library: [Target]
+let libraryDependencies: [Target.Dependency]
+if let artifact = Context.environment["USEARCH_SWIFT_ARTIFACT"] {
+    library = [.binaryTarget(name: "USearchC", path: artifact)]
+    libraryDependencies = ["USearchC"]
+}
+else {
+    library = [
+        .binaryTarget(name: "USearchCApple", url: "\(release)/USearchC.xcframework.zip", checksum: appleChecksum),
+        .binaryTarget(
+            name: "USearchCPortable",
+            url: "\(release)/USearchC.artifactbundle.zip",
+            checksum: portableChecksum
+        ),
+    ]
+    libraryDependencies = [
         .target(
-            name: "USearchObjectiveC",
-            dependencies: [
-                .product(name: "CNumKongDispatch", package: "NumKong"),
-            ],
-            path: "objc",
-            sources: ["USearchObjective.mm"],
-            cxxSettings: cxxSettings
-        )
-    )
-#endif
-
-// Always build the C and Swift targets.
-targets += [
-    .target(
-        name: "USearchC",
-        dependencies: [
-            .product(name: "CNumKongDispatch", package: "NumKong"),
-        ],
-        path: "c",
-        sources: ["usearch.h", "lib.cpp"],
-        publicHeadersPath: ".",
-        cxxSettings: cxxSettings
-    ),
-    .target(
-        name: "USearch",
-        dependencies: ["USearchC"],
-        path: "swift",
-        exclude: ["README.md", "Test.swift"],
-        sources: ["USearchIndex.swift", "USearchIndex+Sugar.swift", "Util.swift"],
-        cxxSettings: cxxSettings
-    ),
-    .testTarget(
-        name: "USearchTestsSwift",
-        dependencies: ["USearch"],
-        path: "swift",
-        sources: ["Test.swift"]
-    ),
-]
-
-// Configure products similarly.
-var products: [Product] = []
-
-#if !os(Linux)
-    products.append(
-        .library(
-            name: "USearchObjectiveC",
-            targets: ["USearchObjectiveC"]
-        )
-    )
-#endif
-
-products.append(
-    .library(
-        name: "USearch",
-        targets: ["USearch"]
-    )
-)
+            name: "USearchCApple",
+            condition: .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])
+        ),
+        .target(name: "USearchCPortable", condition: .when(platforms: [.linux, .android, .windows, .wasi])),
+    ]
+}
 
 let package = Package(
     name: "USearch",
     platforms: [
-        .macOS(.v12),
-        .iOS(.v15),
-        .watchOS(.v8),
-        .tvOS(.v15),
+        .macOS(.v15),
+        .iOS(.v18),
+        .tvOS(.v18),
+        .watchOS(.v11),
+        .visionOS(.v2),
     ],
-    products: products,
+    products: [
+        .library(
+            name: "USearch",
+            targets: ["USearch"]
+        )
+    ],
     dependencies: [
-        .package(url: "https://github.com/ashvardanian/NumKong", from: "7.8.6"),
+        .package(path: "numkong")
     ],
-    targets: targets,
-    cxxLanguageStandard: CXXLanguageStandard.cxx11
+    targets: library + [
+        .target(
+            name: "USearch",
+            dependencies: libraryDependencies + [.product(name: "NumKong", package: "numkong")],
+            path: "swift",
+            exclude: ["README.md", "Test.swift"],
+            sources: ["Types.swift", "DenseIndex.swift"],
+            linkerSettings: [
+                // The engine is C++, and Apple SDKs ship only libc++ - there is no libstdc++ to name.
+                .linkedLibrary("c++", .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .visionOS])),
+                .linkedLibrary("stdc++", .when(platforms: [.linux])),
+            ]
+        ),
+        .testTarget(
+            name: "USearchTestsSwift",
+            dependencies: ["USearch", .product(name: "NumKong", package: "numkong")],
+            path: "swift",
+            exclude: ["README.md", "Types.swift", "DenseIndex.swift"],
+            sources: ["Test.swift"]
+        ),
+    ]
 )

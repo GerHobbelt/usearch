@@ -1,86 +1,95 @@
-# USearch File Format Specification
+# USearch File Format
 
-> ⚠️ __Important Note__: The file format is slated for updates in the upcoming 3.0 release. These changes aim to support sparse indexes and enhance startup performance when loading large indexes from disk using the `view` command.
+USearch v3 checkpoints are SafeGraphs files, the interchange format specified at [safegraphs/SafeGraphs](https://github.com/safegraphs/SafeGraphs), and that specification is the authoritative description of every byte.
+This page records only how USearch maps its indexes onto it.
 
-## Upcoming Version: v3
+## Monolith
 
-The v3 file format is designed for compatibility with Apache Arrow arrays and consists of an array of variable-length binary strings. The structure for a file with `N` entries is as follows:
+A `.safegraphs` file holds exactly one shard's graph: an 8-byte magic, a little-endian header length, a JSON header, and a data segment of Arrow-layout buffers, each starting on the header's `alignment` boundary.
+A dense index writes three regular columns.
+The `key` column holds one identity per node, `u32`, `u64` or `uuid` by the key's width.
+The `value` column holds one fixed-width vector per node, its dtype the stored scalar's own token, `u1x8`, `i4x2` and `u4x2` naming the packed ones, and its shape the logical width.
+The `neighbors` column holds one fixed-degree row of node indices per node, where any index at or past the node count is a sentinel.
+Producer columns may follow, such as the dense `norms` column.
+The header carries `alignment`, the `metric` token, and any provenance the caller adds.
 
-### File Structure
+## Producer Columns
 
-1. __File Header__: Metadata and other essential information.
-2. __Offset Array__: An array of `N+1` eight-byte unsigned integers (`uint64_t`).
-    - The entry at index `0 <= i < N` indicates the byte-level offset of the `i-th` vector in the file.
-    - The entry at index `N` specifies the total length of the binary file.
-3. __Data Chunks__: `N` binary data chunks, each starting with the vector itself, followed by index system data.
+Beside `key`, `value` and `neighbors`, a header may carry producer columns, each an object of the same form under its own name.
+Each one starts on the `alignment` boundary past the columns before it, and the file's length counts it.
+A reader takes the names it knows, after checking their dtype, shape and row count, and skips the rest.
 
-### Data Retrieval
+| Name    | Writer      | Dtype                   | Shape | Row                                   |
+| ------- | ----------- | ----------------------- | ----- | ------------------------------------- |
+| `norms` | dense index | the dot product's dtype | 2     | a node's sum, then its sum of squares |
 
-To retrieve the Binary Large Object (BLOB) corresponding to a specific vector, subtract the consecutive offsets indicated in the Offset Array.
+A dense index writes `norms` where it keeps norms, and a dense load that finds none, or one it does not take, derives them from the vectors.
 
-### Advantages of the v3 Format
+## Shard Layout
 
-The v3 format offers several benefits, making it more future-proof:
+The number of live shards picks the layout, whatever the path's extension says.
 
-- __Flexibility__: Easily accommodates variable-length strings.
-- __Performance__: Co-locates vectors with proximity graph entries for optimized data access.
-- __Compatibility__: Simplifies memory-mapping and casting to an Apache Arrow array of vectors or strings.
-- __Extensibility__: Enables external storage systems to reuse the underlying `index_gt` more extensively, particularly in database systems.
+| Live shards | Saved to a path        | Saved to a buffer      |
+| ----------- | ---------------------- | ---------------------- |
+| one         | a monolith             | a monolith             |
+| several     | parts, then a manifest | a manifest, then parts |
 
----
+Each part is a monolith of one shard's graph with that shard's own node IDs, so no edge crosses parts.
+A path's parts are named `<stem>-0000k-of-0000N.safegraphs`, and its manifest lists them by `path`, `bytes` and `nodes`, written last as the commit record.
+A buffer's manifest lists them by `offset` from the buffer's start instead, ends at the first zero byte, and every part follows on the header's `alignment` boundary.
+Several shards never pack into one monolith: only compaction merges graphs.
 
-## Current: v2
+## Loading Checkpoints
 
-### Dense Indexes
+A loader tells the two apart by content, never by the extension: the magic makes a monolith, anything else a manifest.
 
-Dense index files consist of two main parts: [a binary matrix of all vectors](#matrix-blob) and the [index](#index-blob) itself.
+| Checkpoint | Shards opened   |
+| ---------- | --------------- |
+| a monolith | one             |
+| N parts    | N, one per part |
 
-#### Matrix BLOB
+Placed shards the parts leave empty stay empty, and shards past the placed ones open over the call's memory domains or devices in turn.
 
-The matrix BLOB is optionally prepended to the index file. It starts with the number of `rows` and `columns`, which can be either 32-bit or 64-bit unsigned integers.
+## Residencies
 
-- The number of `rows` corresponds to the number of vectors in the index.
-- The number of `columns` corresponds to the number of bytes in a single vector.
+| Index           | Saves to     | Loads from   | Views on NVMe |
+| --------------- | ------------ | ------------ | ------------- |
+| Dense on RAM    | path, buffer | path, buffer | path          |
+| Dense on GPUs   | path, buffer | path, buffer | path          |
+| Basic on RAM    | path, buffer | path, buffer | path          |
+| Basic on NVIDIA | path         | path, buffer | path          |
 
-#### Index BLOB
+Dense GPUs are NVIDIA, AMD and Apple devices; the basic modalities are sequence, shapes and geospatial.
+Any residency loads what any other saved.
 
-The index BLOB is composed of three main sections:
+## Key Columns
 
-1. __Metadata__: Occupies 64 bytes and contains the following fields:
-    1. 7-byte magic string `usearch` to infer the MIME type of the file.
-    2. 3-byte version number, containing the `major`, `minor`, and `patch` release numbers.
-    3. 1-byte enums for `metric`, `scalar`, `key`, and `compressed_slot` types.
-    4. 8-byte integers for the number of present vectors, number of deleted vectors, and number of dimensions.
-    5. 1-byte flags for multi-vector support.
+An index writes its keys at its own width: `u32`, `u64` or `uuid`.
+A reader takes a column as wide as its keys or narrower, and refuses a wider one.
 
-2. __Levels__: Contains 1-byte integers representing the level each node occupies. This information is used to estimate memory requirements and to enable memory-mapping of the entire file.
+| Stored keys | `u32` reader | `u64` reader | `uuid` reader |
+| ----------- | ------------ | ------------ | ------------- |
+| `u32`       | as stored    | widened      | widened       |
+| `u64`       | refused      | as stored    | widened       |
+| `uuid`      | refused      | refused      | as stored     |
 
-3. __Core__: Detailed in the [Core section](#core). This format is consistent across all types of indexes.
+An integer widens into a wider integer by zero-extension, and into a `uuid` big-endian in its trailing 8 bytes, the identity the bindings render.
+The C interface keys every index by `uuid`, so it loads all three.
 
-### Fragmented Storage
+## Neighbor Columns
 
-The matrix BLOB can be stored separately and is not required to successfully open the file.
+The format describes `u32` and `u64` node IDs alike, and a reader takes only its own width.
 
-### Core
+| Reader                 | `u32` IDs | `u64` IDs |
+| ---------------------- | --------- | --------- |
+| Compiled library       | loads     | refused   |
+| Dense templates        | loads     | refused   |
+| Basic with `u32` nodes | loads     | refused   |
+| Basic with `u64` nodes | refused   | loads     |
 
-The core section of the index is serialized as a sequence of nodes, each representing a point in the index. This section immediately follows the `levels` block in the serialized format.
+The compiled library's refusal names the 64-bit IDs, since its shards hold 32-bit ones.
 
-#### Header
+## Basic Tier
 
-The core section begins with a header containing the following fields:
-
-- `uint64_t size`: Number of nodes in the index.
-- `uint64_t connectivity`: Maximum number of edges for a node.
-- `uint64_t connectivity_base`: Base connectivity value.
-- `uint64_t max_level`: Maximum level in the multi-level graph.
-- `uint64_t entry_slot`: Entry slot for the graph.
-
-These fields are serialized in a contiguous block of bytes, in the order listed.
-
-#### Levels
-
-Following the header, the `levels` block contains a sequence of 1-byte integers. Each integer represents the level of a node in the index. The number of levels is equal to the `size` field in the header.
-
-#### Nodes
-
-After the `levels` block, the nodes are serialized. Each node is represented as a contiguous block of bytes. The size and format of these blocks are implementation-specific. Nodes are serialized in the same order as their corresponding levels in the `levels` block.
+Indexes over arbitrary payloads, such as sequences, write the same three columns with `value` and `neighbors` irregular.
+Prefix sums of `u64` delimit each node's codec bytes and neighbor IDs, and the codec names the element dtype the header records.

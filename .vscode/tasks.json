@@ -1,82 +1,62 @@
 {
-    "version": "2.0.0",
-    "tasks": [
-        {
-            "label": "Linux Build Debug",
-            "command": "cmake -DCMAKE_CXX_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12 -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=1 -DCMAKE_BUILD_TYPE=Debug -B ./build_debug && cmake --build ./build_debug --config Debug",
-            "args": [],
-            "type": "shell",
-            "problemMatcher": [
-                "$gcc"
-            ]
-        },
-        {
-            "label": "Linux Build Release",
-            "command": "cmake -DCMAKE_CXX_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12 -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=1 -DCMAKE_BUILD_TYPE=Release -B ./build_release && cmake --build ./build_release --config RelWithDebInfo",
-            "args": [],
-            "type": "shell",
-            "problemMatcher": [
-                "$gcc"
-            ]
-        },
-        {
-            "label": "MacOS Build Debug",
-            "command": "cmake -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=0 -DCMAKE_BUILD_TYPE=Debug -B ./build_debug && cmake --build ./build_debug --config Debug",
-            "args": [],
-            "type": "shell"
-        },
-        {
-            "label": "MacOS Build Release",
-            "command": "cmake -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++ -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=0 -DCMAKE_BUILD_TYPE=Release -B ./build_release && cmake --build ./build_release --config RelWithDebInfo",
-            "args": [],
-            "type": "shell"
-        },
-        {
-            "label": "Windows Build Debug",
-            "command": "cmake -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=0 -DCMAKE_BUILD_TYPE=Debug -B ./build_debug && cmake --build ./build_debug --config Debug",
-            "args": [],
-            "type": "shell",
-            "problemMatcher": [
-                "$msCompile"
-            ],
-            "options": {
-                "shell": {
-                    "executable": "cmd.exe",
-                    "args": [
-                        "/d",
-                        "/c"
-                    ]
-                }
-            }
-        },
-        {
-            "label": "Windows Build Release",
-            "command": "cmake -DUSEARCH_BUILD_TEST_CPP=1 -DUSEARCH_BUILD_TEST_C=1 -DUSEARCH_BUILD_LIB_C=1 -DUSEARCH_USE_OPENMP=1 -DUSEARCH_USE_NUMKONG=1 -DUSEARCH_USE_JEMALLOC=0 -DCMAKE_BUILD_TYPE=Release -B ./build_release && cmake --build ./build_release --config RelWithDebInfo",
-            "args": [],
-            "type": "shell",
-            "problemMatcher": [
-                "$msCompile"
-            ],
-            "options": {
-                "shell": {
-                    "executable": "cmd.exe",
-                    "args": [
-                        "/d",
-                        "/c"
-                    ]
-                }
-            }
-        },
-        {
-            "label": "Swift Build",
-            "type": "swift",
-            "args": [
-                "build",
-                "--build-tests"
-            ],
-            "env": {},
-            "cwd": "${workspaceFolder}",
-            "group": "build"
-        }
-    ]
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build Host Debug",
+      "detail": "Unoptimized C++ and C suites, sanitizers armed",
+      "command": "cmake --preset debug && cmake --build --preset debug",
+      "args": [],
+      "type": "shell",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Build Host Release",
+      "detail": "Every CPU target, optimized",
+      "command": "cmake --preset release && cmake --build --preset release",
+      "args": [],
+      "type": "shell",
+      "group": "build",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Build Host Profile",
+      "detail": "The profiling configuration bench/README.md measures with",
+      "command": "cmake --preset profile && cmake --build --preset profile",
+      "args": [],
+      "type": "shell",
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "Build CUDA RelWithDebInfo",
+      "detail": "Everything including CUDA, narrowed to the host GPU - the tree the language server reads",
+      "command": "cmake --preset cuda && cmake --build --preset cuda",
+      "args": [],
+      "type": "shell",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$nvcc", "$gcc"]
+    },
+    {
+      "label": "Test CUDA RelWithDebInfo",
+      "detail": "CTest over the cuda tree",
+      "command": "ctest --preset cuda",
+      "args": [],
+      "type": "shell",
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Swift Build",
+      "type": "swift",
+      "args": ["build", "--build-tests"],
+      "env": {},
+      "cwd": "${workspaceFolder}",
+      "group": "build"
+    }
+  ]
 }

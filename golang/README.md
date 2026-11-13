@@ -1,215 +1,617 @@
 # USearch for Go
 
+The Go package binds the C ABI in `c/usearch/` through cgo, linking the pre-instantiated C library, so nothing but the vocabulary below crosses the boundary.
+It needs Go 1.24 or newer with cgo enabled and a C toolchain, on Linux, macOS or Windows.
+It exposes dense indexes; sequence, matrix and geospatial indexes follow as the C library ships them.
+
 ## Installation
 
-### Linux
-
-Download and install the Debian package from the latest release.
-Substitute `<release_tag>`, `<arch>`, and `<usearch_version>` with your settings.
-
 ```sh
-wget https://github.com/unum-cloud/USearch/releases/download/<release_tag>/usearch_linux_<arch>_<usearch_version>.deb
-dpkg -i usearch_linux_<arch>_<usearch_version>.deb
+go get github.com/unum-cloud/USearch/golang
 ```
 
-### Windows
-
-Run the `winlibinstaller.bat` script from the main repository in the folder where you will run `go run`.
-This will install the USearch library and include it in the same folder where the script was run.
+The package links `libusearch_static` and includes the `usearch/` headers, so both must sit on the compiler's search paths, such as `/usr/local/lib` and `/usr/local/include`, or be named through `CGO_LDFLAGS` and `CGO_CFLAGS`.
+To build them from a checkout of the main repository and point cgo at them for the current shell:
 
 ```sh
-.\usearch\winlibinstaller.bat
+cmake --preset library -B build_release && cmake --build build_release
+export CGO_CFLAGS="-I$PWD/c" CGO_LDFLAGS="-L$PWD/build_release"
 ```
 
-### macOS
+Every release also carries prebuilt libraries and headers, where `<release_tag>`, `<arch>` and `<usearch_version>` name the release and the machine:
 
-Download and unpack the zip archive from the latest release.
-Move the USearch library and the include file to their respective folders.
+- __Linux__: `dpkg -i usearch_linux_<arch>_<usearch_version>.deb` installs into `/usr/local`.
+- __macOS__: unpack `usearch_macos_<arch>_<usearch_version>.zip`, then move the library into `/usr/local/lib` and the `usearch` directory into `/usr/local/include`.
+- __Windows__: `.\usearch\winlibinstaller.bat`, run in the folder where you will `go run`, downloads the latest release's library and headers into that folder.
 
-```sh
-wget https://github.com/unum-cloud/USearch/releases/download/<release_tag>/usearch_macos_<arch>_<usearch_version>.zip
-unzip usearch_macos_<arch>_<usearch_version>.zip
-sudo mv libusearch_c.dylib /usr/local/lib && sudo mv usearch.h /usr/local/include
-```
+Each archive downloads from `https://github.com/unum-cloud/USearch/releases/download/<release_tag>/`.
 
 ## Quickstart
 
-1. Create a `go.mod` file:
+Declare a module in `go.mod`:
 
-```
+```go.mod
 module usearch_example
 
-go <go_version>
+go 1.24
 ```
 
-2. Create an `example.go`:
+Write `example.go`:
 
 ```go
 package main
 
 import (
 	"fmt"
-	"runtime"
-	usearch "github.com/unum-cloud/usearch/golang"
+	"log"
+
+	usearch "github.com/unum-cloud/USearch/golang"
 )
 
 func main() {
+	const dimensions = 3
+	const entries = 100
 
-   	// Create Index
-   	vectorSize := 3
-   	vectorsCount := 100
-   	conf := usearch.DefaultConfig(uint(vectorSize))
-   	conf.Quantization = usearch.F32 // or BF16, F16, E5M2, E4M3, E3M2, E2M3, I8, U8, B1
-   	index, err := usearch.NewIndex(conf)
-   	if err != nil {
-   		panic("Failed to create Index")
-   	}
-   	defer index.Destroy()
+	options := usearch.DefaultDenseOptions()
+	options.Dimensions = dimensions
+	options.Metric = usearch.DenseMetricAngular
+	// Quantization also accepts ScalarF16, ScalarE5M2, ScalarE4M3, ScalarE3M2,
+	// ScalarE2M3, ScalarI8, ScalarU8 and ScalarU1x8.
+	options.Quantization = usearch.ScalarBF16
 
-   	// Reserve capacity and configure internal threading
-   	err = index.Reserve(uint(vectorsCount))
-   	_ = index.ChangeThreadsAdd(uint(runtime.NumCPU()))
-   	_ = index.ChangeThreadsSearch(uint(runtime.NumCPU()))
-   	for i := 0; i < vectorsCount; i++ {
-   		err = index.Add(usearch.Key(i), []float32{float32(i), float32(i + 1), float32(i + 2)})
-      	if err != nil {
-      		panic("Failed to add")
-      	}
-   	}
-
-   	// Search
-   	keys, distances, err := index.Search([]float32{0.0, 1.0, 2.0}, 3)
-   	if err != nil {
-    	panic("Failed to search")
-   	}
-   	fmt.Println(keys, distances)
+	// A nil list of memory domains places a shard on every NUMA node.
+	index, err := usearch.DenseInitRam(options, nil)
+	if err != nil {
+		log.Fatal(err)
 }
+	defer index.Close()
+	if err := index.Reserve(entries); err != nil {
+		log.Fatal(err)
+}
+
+	keys := make([]usearch.Key, entries)
+	vectors := make([]float32, entries*dimensions)
+	for entry := range entries {
+		keys[entry] = usearch.KeyFromUint64(uint64(entry))
+		for dimension := range dimensions {
+			vectors[entry*dimensions+dimension] = float32(entry + dimension)
+}
+}
+	if err := index.Insert(keys, usearch.RowsOf(vectors, dimensions), nil); err != nil {
+		log.Fatal(err)
+}
+
+	arena, err := usearch.NewArena(nil)
+	if err != nil {
+		log.Fatal(err)
+}
+defer arena.Close()
+	query := []float32{0.0, 1.0, 2.0}
+	matches, err := index.Search(usearch.RowsOf(query, dimensions), 3, arena, nil)
+	if err != nil {
+		log.Fatal(err)
+}
+	found, distances, err := matches.Query(0)
+	if err != nil {
+		log.Fatal(err)
+}
+	for rank := range found {
+		fmt.Println(found[rank], distances[rank])
+}
+}
+```
+
+Fetch the package and run it:
+
+```sh
+go get github.com/unum-cloud/USearch/golang
+go run example.go
 ```
 
 Always call `Reserve(capacity)` before the first write.
 
-3. Get USearch:
+## Receivers & Deferred Calls
 
-```sh
-go get github.com/unum-cloud/usearch/golang
+The receiver chooses where a verb runs and how it completes, and the verb stays the same.
+The index runs it on the calling goroutine, `index.On(executor)` blocks on an executor, and `index.Deferred(executor)` submits it there and answers a `*usearch.Deferred`:
+
+```go
+matches, err := index.Search(queries, 10, arena, nil)              // the calling goroutine
+matches, err = index.On(executor).Search(queries, 10, arena, nil) // blocking, holding the executor until it returns
+call := index.Deferred(executor).Search(queries, 10, arena, nil)   // *usearch.Deferred[usearch.MatchesView]
 ```
 
-4. Run:
+`DenseIndexOn` and `DenseIndexDeferredOn` offer the same verbs with the same arguments; only the blocking ones add `Contains`, `Cursor` and `SearchStream`, whose every pull blocks.
 
-```sh
-go run example.go
+A `Deferred` holds what the library reads or writes until its call is final: the outcome and the pinned inputs.
+
+```go
+call := index.Deferred(executor).Search(queries, 10, arena, nil)
+if call.Status() == usearch.StatusDeferred {
+	// other work
+}
+matches, err := call.Wait() // a view borrowing arena, as a blocking call's does
 ```
+
+Go needs nothing more: a goroutine that wants to overlap the wait simply calls `Wait` there, and a `select` waits on a channel that goroutine closes.
+`Status` reads the outcome without blocking, and `Wait` blocks until the call is final and hands back what it produced, as many times as it is asked.
+`Close` waits the same way and frees whatever `Wait` has not handed out, so a call no one reads is closed rather than waited on; it is idempotent and safe after `Wait`.
+A failure this binding catches before the call crosses arrives through the same `Status` and `Wait`, as the engine's own refusals do.
+A `Deferred` dropped without `Wait` or `Close` is released by the collector once its call is final, which checks it again at every later collection rather than blocking on it.
+
+One call holds an executor at a time, so a second call finding it held finishes at once with `StatusContended`, and nothing queues.
+A deferred call on a caller-exclusive pool runs on the pool's thread 0, so polling `Status` alone finishes it, and its progress handler and predicate run on the pool's threads; a single thread or a VRAM executor runs it at submission.
+Calls depending on each other are ordered by waiting on the first before submitting the second.
+The slices a deferred verb is handed must not change until it is final, since the library reads them until then.
+
+## Executors
+
+An index owns entries; an executor owns the threads or device streams a verb runs on, so one executor serves several indexes and the cost of spawning shows at the line that spawns it.
+There is a constructor per C one, each taking every argument its own hardware has:
+
+```go
+usearch.ExecutorForRam(memoryDomains, cpuClass, threads)
+usearch.ExecutorOnPool(memoryDomains, cpuClass, forkUnionPool)    // shares the threads another library spawned
+usearch.ExecutorForVram(devices, gpuClass, streams, scratchLimit) // one host thread, a stream per device
+usearch.ExecutorForNvme(paths, cpuClass, threads)                 // one submission ring per thread
+```
+
+Zero for any count derives it, and zero threads in `ExecutorForRam` takes 7/8 of the logical cores, since full occupancy starves the ordered publication path.
+A placement names hardware and nothing else, and an executor's residency must match that of the indexes it drives, or the engine reports `StatusDevice`.
+A nil `*Executor` owns nothing, and every call handed it runs on the calling goroutine.
+One call holds an executor at a time, so goroutines that genuinely overlap take one apiece.
+`Drain(mood)` waits until no call holds the executor and picks whether the workers park or spin once idle, and `Close` releases them.
+
+Constructors address no index yet, so no receiver offers them; the ones the C interface lets fan out take an `Executor` in their config, and run on the calling goroutine without one.
+
+### Concurrency
+
+A `DenseIndex` may be shared across goroutines with no lock of your own.
+Searches read only entries published behind the visibility watermark and never write to the graph, while insertions synchronize through per-node locks and publish in order, so the two overlap freely.
+
+```go
+var work sync.WaitGroup
+for worker := range workers {
+	work.Add(1)
+	go func() {
+		defer work.Done()
+		if _, err := index.On(executors[worker]).Search(queries, 10, arenas[worker], nil); err != nil {
+			log.Print(err)
+}
+	}()
+}
+work.Wait()
+```
+
+Serialization is the one exception to the free overlap: saving demands a mutation-free window, though concurrent readers keep searching throughout.
+
+## Arenas
+
+Every output whose length only the call knows, such as matches, rows, products, monoliths and cursor or stream batches, lands in an `Arena` you pass, and the verb answers a view over it without copying.
+`NewArena(executor)` places it where that executor computes, decided once, and `NewArena(nil)` makes host pages for the calling goroutine.
+Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
+To keep a result past the next call, or to read one while making the next, pass that call another arena.
+An arena serves one call at a time, so each deferred call needs its own.
+A stale view answers `StatusUninitialized`; slices an accessor already returned are not checked again.
+An arena from a VRAM executor holds device memory, which host accessors refuse with `StatusDevice`.
+It grows and frees on that executor's stream, so it serves only calls on that executor, any other finishing `StatusDevice`, and is closed before it; host pages may outlive theirs.
+
+```go
+arena, err := usearch.NewArena(executor) // NewArena(nil) makes host pages for the calling goroutine
+	if err != nil {
+		log.Fatal(err)
+}
+defer arena.Close()
+for _, batch := range batches {
+	matches, err := index.On(executor).Search(batch, 10, arena, nil) // rewinds: the last batch's matches are gone
+	if err != nil {
+		log.Fatal(err)
+}
+	keys, _, _ := matches.Query(0)
+	kept = append(kept, keys...) // a slice into the arena goes stale unchecked, so copy what outlives the loop
+}
+
+found, _ := usearch.NewArena(nil) // two live results, two arenas
+defer found.Close()
+fetched, _ := usearch.NewArena(nil)
+defer fetched.Close()
+matches, _ := index.Search(query, 10, found, nil)
+neighbors, _, _ := matches.Query(0)
+for _, key := range neighbors {
+	vectors, _ := index.Get(key, usearch.ScalarF32, fetched) // rewinds fetched, never found
+	rerank(key, vectors)
+}
+
+calls := make([]*usearch.Deferred[usearch.MatchesView], len(shards))
+for position, shard := range shards {
+	calls[position] = shard.Deferred(executors[position]).Search(queries, 10, arenas[position], nil) // one executor and one arena per submitted call
+}
+for position, call := range calls {
+	if results[position], err = call.Wait(); err != nil {
+		log.Fatal(err)
+}
+}
+```
+
+A call that finds its arena serving another call finishes with `StatusContended` and rewinds nothing, so the holder's views stay readable.
+`Close` waits for every deferred call naming the arena and retires its views as a rewind does, so a dropped `Deferred` never leaves it unsafe.
+
+## Keys
+
+A key is 128 bits of opaque identity, rendered as a lowercase dashed UUID.
+Keys need not be unique: several entries may share one, and `Count` reports how many.
+
+```go
+key := usearch.KeyFromUint64(42)
+fmt.Println(key)                 // 00000000-0000-0000-0000-00000000002a
+value, integral := key.Uint64()  // 42, true
+
+parsed, err := usearch.ParseKey("00000000-0000-0000-0000-00000000002a")
+```
+
+Keys satisfy `encoding.TextMarshaler` and `encoding.TextUnmarshaler`, so they round-trip through JSON as those same strings.
+
+## Errors
+
+Every failure carries a status shared with the C interface, so a fault this binding catches before the boundary reports the identity the engine would have reported for the same fault.
+A `Status` is itself an `error`, so `errors.Is` matches any failure carrying it, and an `*usearch.Error` adds its message:
+
+```go
+if err := index.Insert(keys, vectors, nil); err != nil {
+	if errors.Is(err, usearch.StatusShapeMismatch) {
+		// the keys and the rows disagree
+}
+
+	var failure *usearch.Error
+	if errors.As(err, &failure) {
+		fmt.Println(failure.Status, failure.Message)
+}
+}
+```
+
+`Status`, like `Mood`, `Residency`, `Traversal`, `DenseMetric` and `Scalar`, carries the C enumerators' values, and its `String` spells the name the C tables own.
+`StatusUnsupported` marks a verb declared for every residency that this one does not implement yet, and `StatusContended` a call refused rather than waited for.
+
+## Residency
+
+Where the payload lives is the constructor's name, as in the C lifecycle verbs, so a residency an index lacks has no constructor to call.
+Each takes only the placement its own hardware has, one shard per entry, and an empty list derives it.
+
+```go
+inRam, err := usearch.DenseInitRam(options, []int32{0, 1})        // one graph per socket
+inVram, err := usearch.DenseInitVram(options, []int32{0, 1, 2, 3}) // sharded, never replicated
+onGpu, err := usearch.DenseLoadVram("index.safegraphs", &usearch.DenseLoadVramConfig{Devices: []int32{0}})
+```
+
+An NVMe index is only ever viewed: external-memory graphs are never modified in place.
 
 ## Serialization
 
-To save and load the index from disk, use the following methods:
+Checkpoints ride the SafeGraphs interchange format, and the path extension picks the layout.
+A `.safegraphs` path is one self-describing monolith; a `.safegraphs.json` path is a manifest cataloging many, with every shard path resolved relative to it.
+In-memory buffers hold single monoliths only.
 
 ```go
-err := index.Save("index.usearch")
-if err != nil {
-    panic("Failed to save index")
+if err := index.On(executor).Save("index.safegraphs", nil); err != nil {
+		log.Fatal(err)
 }
 
-err = index.Load("index.usearch")
-if err != nil {
-    panic("Failed to load index")
+restored, err := usearch.DenseLoadRam("index.safegraphs", &usearch.DenseLoadRamConfig{Executor: executor})
+	if err != nil {
+		log.Fatal(err)
 }
+defer restored.Close()
 
-err = index.View("index.usearch")
-if err != nil {
-    panic("Failed to view index")
+monolith, err := index.SaveBuffer(arena, nil) // sized by the call itself, see Arenas
+serialized, err := monolith.Bytes()
+copied, err := usearch.DenseLoadRamBuffer(serialized, nil)
+```
+
+Loading creates the index, freezing its geometry from the checkpoint's own headers.
+`DenseMetadataRead` reads that geometry without opening a shard:
+
+```go
+metadata, err := usearch.DenseMetadataRead("index.safegraphs", nil) // a nil config reads on the calling goroutine
+fmt.Println(metadata.Dimensions, metadata.Metric, metadata.Quantization)
+```
+
+The result carries only the four fields a checkpoint froze, so `ValuesPerKey` and the placement stay yours to set in the load config.
+Serving a checkpoint in place, rather than copying it, yields a read-only handle whose mutating verbs fail with `StatusReadOnly`, through a memory mapping with `DenseViewRam`, or from drives with `DenseViewNvme`:
+
+```go
+mapped, err := usearch.DenseViewRam("index.safegraphs")
+served, err := usearch.DenseViewNvme("index.safegraphs", &usearch.DenseViewNvmeConfig{
+	Executor: drives,
+	Paths:    []string{"/dev/nvme0n1"},
+})
+```
+
+## Dense Indexes
+
+### Rows & Scalars
+
+Every verb is a batch over strided matrices, so a memory-mapped dataset reaches the index with no reshape and no copy, and a single vector is a one-row matrix.
+A `RowsView` borrows a caller-owned slab as rows of equal width, and it is the shape every batch argument takes.
+`RowsOf` derives the row count and the byte pitch from a packed slice; `StridedRowsOf` takes a pitch wider than the row, which is how a memory-mapped dataset with padded rows arrives.
+
+```go
+vectors := usearch.RowsOf(embeddings, 768)                    // packed
+padded := usearch.StridedRowsOf(mapped, rows, 768, 1024*4)    // pitch of 1024 floats
+```
+
+The element type of the slice names the scalar kind, and it is independent of the index's own quantization, since the library converts on ingest and on export.
+A `[]float32` query searches a `ScalarI8` index without a conversion pass of your own.
+
+Sub-byte kinds count logical dimensions rather than bytes, so 128 dimensions of `U1x8Scalar` occupy sixteen bytes per row:
+
+```go
+packed := make([]usearch.U1x8Scalar, rows*128/8)
+vectors := usearch.RowsOf(packed, 128) // 128 dimensions, 16 bytes per row
+```
+
+### Search
+
+Every verb with optional knobs ends with a pointer to a config named after its C argument structure, such as `DenseInsertConfig`, `DenseSearchConfig` or `DenseMultiplyConfig`, where `nil` and every zero field derive what the C interface derives.
+So `nil` makes the bare call, and naming a field reaches a knob:
+
+```go
+var stats usearch.DenseTraversalStats
+matches, err := index.On(executor).Search(queries, 10, arena, &usearch.DenseSearchConfig{
+	ExpansionFactor: 128,
+	Stats:           &stats,
+})
+fmt.Println(stats.ComputedDistances, "distances computed")
+```
+
+A search returns a `MatchesView` over its arena, holding up to `wanted` keys per query and the distances paired with them.
+`Query` borrows one query's results, trimmed to the count that query reported, and copies nothing:
+
+```go
+for query := range matches.Queries() {
+	found, distances, err := matches.Query(query)
+	if err != nil {
+		log.Fatal(err)
+}
+	for rank := range found {
+		fmt.Println(query, found[rank], distances[rank])
+}
 }
 ```
 
-## Index Introspection
+The breadth of the candidates rides each call as `ExpansionFactor` rather than the handle, so a recall sweep runs against one immutable index with no mutation between points.
+`Traversal: usearch.TraversalScan` skips the walk and scores every entry exactly, on RAM and NVMe handles, which gives such a sweep its ground truth.
 
-Inspect and interact with the index:
-
-```go
-dimensions, _ := index.Dimensions()     // Get the number of dimensions
-size, _ := index.Len()                  // Get the number of vectors
-capacity, _ := index.Capacity()         // Get the capacity
-containsKey, _ := index.Contains(42)    // Check if a key is in the index
-count, _ := index.Count(42)             // Get the count of vectors for a key (multi-vector indexes)
-version := usearch.Version()            // Get the library version string
-```
-
-## Modifying the Index
+Insertion, refinement and every walk report traversal telemetry when asked.
+Each call overwrites the struct rather than accumulating, so a sweep sums them itself:
 
 ```go
-// Remove a vector by key
-err := index.Remove(42)
-
-// Clear all vectors while preserving the index structure
-err = index.Clear()
-
-// Rename a key
-err = index.Rename(oldKey, newKey)
-```
-
-## Filtered Search
-
-Perform searches with custom filtering:
-
-```go
-// Define a filter callback
-handler := &usearch.FilteredSearchHandler{
-    Callback: func(key usearch.Key, handler *usearch.FilteredSearchHandler) int {
-        // Return non-zero to accept, zero to reject
-        if key % 2 == 0 {
-            return 1 // Accept even keys
-        }
-        return 0 // Reject odd keys
-    },
-    Data: nil, // Optional user data
+var stats, total usearch.DenseTraversalStats
+for _, batch := range batches {
+	if err := index.On(executor).Insert(batch.keys, batch.vectors, &usearch.DenseInsertConfig{Stats: &stats}); err != nil {
+		log.Fatal(err)
 }
-
-// Perform filtered search
-keys, distances, err := index.FilteredSearch(queryVector, 10, handler)
-```
-
-## Exact Search
-
-For smaller datasets, perform brute-force exact search without building an index:
-
-```go
-dataset := []float32{...}  // Flattened vectors
-queries := []float32{...}  // Flattened query vectors
-
-keys, distances, err := usearch.ExactSearch(
-    dataset, queries,
-    datasetSize, queryCount,
-    vectorDims*4, vectorDims*4,  // Strides in bytes
-    vectorDims, usearch.Cosine,
-    maxResults, 0,  // 0 threads = auto-detect
-)
-```
-
-## Concurrency
-
-USearch supports concurrent operations from multiple goroutines. Use `ChangeThreadsAdd` and `ChangeThreadsSearch` to configure the number of concurrent operations allowed:
-
-```go
-err := index.ChangeThreadsAdd(8)	// Allow up to 8 concurrent additions
-err = index.ChangeThreadsSearch(16)	// Allow up to 16 concurrent searches
-```
-
-When using multiple goroutines, reserve at least as many threads as the number of concurrent callers:
-
-```go
-const numWorkers = 10
-
-// Reserve threads for concurrent searches
-_ = index.ChangeThreadsSearch(numWorkers)
-
-var wg sync.WaitGroup
-for i := 0; i < numWorkers; i++ {
-    wg.Add(1)
-    go func() {
-        defer wg.Done()
-        keys, distances, err := index.Search(queryVector, 10)
-        // ...
-    }()
+	total.Accumulate(stats)
 }
-wg.Wait()
+fmt.Println(total.VisitedMembers, total.ComputedDistances, total.Restarts)
 ```
+
+### Filtered Search
+
+A `Predicate` in the `DenseSearchConfig` admits only the keys it approves.
+Non-matching entries still route the traversal, so recall does not collapse at low selectivity.
+
+```go
+admits := func(key usearch.Key) bool {
+	value, integral := key.Uint64()
+	return integral && value%2 == 0
+}
+matches, err := index.On(executor).Search(queries, 10, arena, &usearch.DenseSearchConfig{Predicate: admits})
+```
+
+The predicate runs on the library's worker threads, so it must be safe for concurrent use.
+
+Every long verb's config takes a `Progress` handler, called with the units finished so far and the units the call finishes if it runs to the end; answering `false` stops it wherever the verb can stop, which an `Insert` cannot.
+
+```go
+deadline := time.Now().Add(30 * time.Second)
+report, err := index.On(executor).Refine(&usearch.DenseRefineConfig{
+	ExpansionFactor: 128,
+	Progress:        func(completed, total uint) bool { return time.Now().Before(deadline) },
+})
+```
+
+A handler never runs on two threads at once, so it may carry a counter or a deadline without a lock.
+A panic inside a predicate, a handler or a value lookup is recovered where it is raised and read as a rejection, a stop or a missing row, since unwinding it through the library's frames would skip their unlocks.
+The first such panic becomes the call's error once the call is final, the panic itself when it is an `error`.
+
+### Retrieval and Streaming
+
+`Get` exports every entry stored under one key, converted to the scalar kind you name, in one call however many there turn out to be:
+
+```go
+vectors, _ := index.Get(usearch.KeyFromUint64(42), usearch.ScalarF32, arena)
+// vectors.Rows() rows of vectors.Columns(), vectors.Stride() bytes apart
+values, _ := usearch.DenseValues[float32](vectors)
+```
+
+A cursor walks the contents, each pull writing up to `wanted` keys, and the keys each links to for `NextLinks`, into an arena; the vectors themselves come from `Get`.
+`NextKeys` pulls the keys alone, and a batch of none means the walk is exhausted.
+`Cursor()` yields every entry as stored, and `Cursor(starts...)` the starts' own entries first, then the entries those link to breadth-first, each once.
+Cursors answer on RAM and NVMe handles, while VRAM entries are read back by key or by search.
+
+```go
+cursor, _ := index.On(executor).Cursor()
+defer cursor.Close()
+for {
+	batch, err := cursor.NextLinks(1024, arena)
+	if err != nil || batch.Written() == 0 {
+		break
+	}
+	keys, _ := batch.Keys()
+	first, _ := batch.Links(0)
+	consume(keys, first)
+}
+```
+
+A search stream resumes one query's walk, so a caller that post-filters aggressively pulls until satisfied instead of guessing the wanted count upfront.
+Each `Next` writes up to `wanted` next-nearest matches into an arena as the one query of a search, and a query with none means the walk is drained.
+Ordering beyond the expansion horizon is best-effort nearest rather than globally exact.
+No residency streams matches yet, so `SearchStream` answers `StatusUnsupported` today.
+
+```go
+stream, err := index.On(executor).SearchStream(usearch.RowsOf(query, dimensions), nil)
+	if err != nil {
+		log.Fatal(err)
+}
+defer stream.Close()
+for accepted := 0; accepted < 10; {
+	matches, err := stream.Next(64, arena)
+	if err != nil {
+		log.Fatal(err)
+}
+	found, _, _ := matches.Query(0)
+	if len(found) == 0 {
+		break // the walk is drained
+}
+	for _, key := range found {
+		if admits(key) {
+			accepted++
+}
+}
+}
+```
+
+### Refinement
+
+`Refine` re-runs the neighbor selection over entries already in the graph, returning a `DenseRefineReport`: the entries re-selected and changed, the islands found and reconnected, and the closing audit.
+A batch built at a low expansion factor can be brought up to the quality of a slower build afterwards, and `Changed` reaching zero is what settled looks like:
+
+```go
+for {
+	report, err := index.On(executor).Refine(&usearch.DenseRefineConfig{ExpansionFactor: 128})
+	if err != nil {
+		log.Fatal(err)
+}
+	if report.Changed == 0 {
+		break
+}
+}
+```
+
+### Absorbing
+
+`Absorb` moves donor indexes into one, one after another, keeping their graphs rather than re-inserting their vectors, then refines every shard that took one across the appended part.
+A donor must share the index's residency, scalar, metric and geometry, or the call answers `StatusConfigMismatch`.
+Each absorbed donor is consumed, and every later verb on it reports `StatusUninitialized`; a stop between donors, or a failure, leaves the rest live, still yours to close.
+
+```go
+report, err := index.On(executor).Absorb([]*usearch.DenseIndex{first, second}, nil)
+```
+
+`Split` is the inverse: it hands graph-local parts of the index to empty receivers of the same configuration, one part each, keeping their edges and leaving the index empty but live.
+
+```go
+report, err := index.On(executor).Split([]*usearch.DenseIndex{left, right}, &usearch.DenseSplitConfig{Seed: 42})
+```
+
+### Sampling
+
+`Sample` draws keys around `Focus`, or across the whole index, each hanging from a shown or earlier draw and placed in three dimensions beside the `Shown` keys already on screen, so a view grows one connected sample as it zooms.
+Equal seeds, shown keys and focus draw equally, and a larger `wanted` draws a superset.
+
+```go
+draws, err := index.On(executor).Sample(256, arena, &usearch.DenseSampleConfig{
+	Shown: shown, ShownCoordinates: places, Focus: near, Seed: 42,
+})
+keys, _ := draws.Keys()
+entryOrdinals, _ := draws.EntryOrdinals()
+parent, distance, _ := draws.Parents().Query(0) // empty for a root
+points, _ := usearch.DenseValues[float32](draws.Coordinates())
+```
+
+### Sparse Multiplication
+
+`Multiply` reads an approximate sparse product off the graph: every pair the walk scored for each left row, in traversal order, rather than only the nearest.
+It runs on an inner-product index alone, and its keys, products and row offsets land in an arena like `Get`'s rows.
+
+```go
+products, err := index.On(executor).Multiply(usearch.RowsOf(left, dimensions), arena, &usearch.DenseMultiplyConfig{Wanted: 64})
+for row := range products.Queries() {
+	columns, scores, _ := products.Query(row)
+	accumulate(row, columns, scores)
+}
+```
+
+### Late Interaction
+
+`Maxsim` scores multi-row queries against multi-vector documents: every query row takes its best match within a key, and those maxima sum to that key's score.
+A document is one key holding its token rows, which is what a `ValuesPerKey` above one exists for, and the wanted count is over documents rather than rows.
+It runs on an inner-product index alone, since a sum of maxima needs logits rather than distances.
+The keys land as `Multiply`'s pairs do, one `DenseProducts` run per query, largest score first, and a zero wanted count keeps every key a query scored.
+
+```go
+options.Metric = usearch.DenseMetricInner
+options.ValuesPerKey = 512
+
+documents, err := index.On(executor).Maxsim(usearch.RowsOf(tokens, dimensions), tokensPerQuery, 10, arena, nil)
+for query := range documents.Queries() {
+	keys, scores, _ := documents.Query(query)
+	rerank(query, keys, scores)
+}
+```
+
+### Attention
+
+`Attend` is Flash Attention folded into the walk: every key it scores folds into each head's running maximum, partition and weighted value sum, with no top-k cut, and the outputs land in an arena already divided by the partition.
+The index stores no values, so a `ValueLookup` names, for every scored key, its row of a `Values` matrix as wide as the keys and stored in the index's own quantization.
+A key without a row, or values of another width or scalar type, refuses the call with `StatusShapeMismatch`, since a missing row is a wrong softmax rather than a smaller one.
+A VRAM walk resolves its rows through a device function, which no Go function can be, so `Attend` refuses a VRAM index with `StatusDevice`.
+With `HeadCount: 8`, row `t * 8 + h` of the queries is head `h` of token `t`, and the heads of one token share its walk.
+
+```go
+lookup := usearch.ValueLookup{
+	Values: usearch.RowsOf(valueCache, dimensions),
+	Row:    func(key usearch.Key) (uint, bool) { row, ok := rowOf[key]; return row, ok },
+}
+carry := make([]usearch.DenseSoftmaxState, queriesCount)
+attended, err := index.On(executor).Attend(usearch.RowsOf(queries, dimensions), lookup, arena,
+	&usearch.DenseAttendConfig{HeadCount: 8, Carry: carry})
+context, _ := usearch.DenseValues[float32](attended)
+```
+
+The attended rows take the queries' scalar type unless the config's `OutputsScalar` names another.
+A `Carry` of one `DenseSoftmaxState` per query row, lent rather than written into the arena, folds this branch into another over the same queries, such as a recent window kept out of the index.
+
+### Introspection
+
+```go
+description, _ := index.Describe()
+fmt.Println(description.Metadata.Dimensions, description.Size, description.Capacity,
+	description.MemoryUsage, description.Capabilities) // the codename dispatch picked on this machine
+
+found, _ := index.Contains(usearch.KeyFromUint64(42))
+count, _ := index.Count(usearch.KeyFromUint64(42)) // entries sharing one key
+
+reachability, _ := index.Health()
+fmt.Println(reachability.Reachable, "of", reachability.Audited, "entries reachable")
+
+fmt.Println(usearch.Version(), usearch.CapabilitiesCompiled(), usearch.CapabilitiesAvailable())
+```
+
+`Health` audits how much of the graph a search reaches from its landmarks; entries it misses stay unfound until a `Refine` re-links them.
+
+## What This Binding Does Not Expose
+
+- __Deferred cursor and stream pulls.__ The C interface takes a deferred completion on `usearch_dense_cursor_next` and `usearch_dense_search_stream_next`, while every pull here blocks on the receiver's executor.
+- __Name parsers.__ The `usearch_*_from_name` functions are left out, since enums are never read from strings.
+- __Class names and the numeric version.__ `usearch_cpu_class_name`, `usearch_gpu_class_name` and `usearch_version` are unbound; `Version` answers the version's name.
+
+## Design
+
+- __A thin layer over the C ABI.__ Every name follows `c/usearch/`: a C verb `usearch_dense_<verb>` is a `<Verb>` method here, and enums mirror C enums, never strings.
+- __The receiver chooses, the verb stays.__ The index runs a verb on the calling goroutine, `On(executor)` blocks on an executor, and `Deferred(executor)` submits it, all with the same arguments.
+- __Deferred calls use the language's own idioms.__ `Status` polls through `usearch_outcome_status` and `Wait` blocks through `usearch_outcome_wait`; a goroutine calling `Wait` overlaps the wait, and a `select` reaches it through a channel that goroutine closes.
+- __No life of its own.__ The binding starts no goroutines and keeps no queues; releasing a `Deferred` rides `Close`, which waits for the call first, or the collector's cleanup, which frees it only once final.
+- __Arenas are lent and reused, never shared.__ Every output whose length scales with the call lands in an arena the caller passes; each rewind bumps the arena's generation, so a stale view answers `StatusUninitialized`.
+- __Nothing costs anything until it is used.__ Submitting a call allocates nothing, and an arena allocates only when a call writes into it.
+- __Types and configs are the header's.__ Every type is its C name without `usearch_` and `_t`, a verb's argument structure becomes its `Dense*Config`, and every wrapper's documentation names the C symbol it calls or says it is binding-only.

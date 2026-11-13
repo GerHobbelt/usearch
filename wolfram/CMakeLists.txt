@@ -1,58 +1,31 @@
-cmake_minimum_required(VERSION 3.15.0)
+# The LibraryLink boundary lives in `wolfram/lib.c` and instantiates nothing: it links the C interface as an archive, so
+# the shared object the Wolfram Language loads is one file rather than two.
 
-project(usearch)
-
-if (NOT SYSTEMID)
-    # set system id and build platform
-    set(BITNESS 32)
-    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-        set(BITNESS 64)
-    endif ()
-
-    set(SYSTEMID NOTFOUND)
-
-    # Determine the current machine's systemid.
-    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BITNESS EQUAL 64)
-        if (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-            set(SYSTEMID Linux-ARM64)
-        else ()
-            set(SYSTEMID Linux-x86-64)
-        endif ()
-    elseif (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND BITNESS EQUAL 64)
-        if (CMAKE_SYSTEM_PROCESSOR MATCHES "arm*")
-            set(SYSTEMID MacOSX-ARM64)
-        else ()
-            set(SYSTEMID MacOSX-x86-64)
-        endif ()
-    elseif (CMAKE_SYSTEM_NAME STREQUAL "Windows" AND BITNESS EQUAL 64)
-        if (_MSVC_C_ARCHITECTURE_FAMILY STREQUAL "ARM64")
-            set(SYSTEMID Windows-ARM64)
-        else ()
-            set(SYSTEMID Windows-x86-64)
-        endif ()
-    endif ()
-
-    if (NOT SYSTEMID)
-        message(FATAL_ERROR "Unable to determine System ID.")
-    endif ()
-endif ()
-
-if (NOT WOLFRAM_PATH)
-    set(WOLFRAM_PATH "/usr/local/Wolfram/Mathematica")
-endif ()
-
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH}
-                      "${WOLFRAM_PATH}/SystemFiles/Links/WSTP/DeveloperKit/${SYSTEMID}/CompilerAdditions/"
+set(USEARCH_WOLFRAM_PATH
+    "/usr/local/Wolfram/Mathematica"
+    CACHE PATH "Mathematica installation whose LibraryLink headers the Wolfram SDK compiles against"
 )
-include(WSTP)
-include_directories("${WOLFRAM_PATH}/SystemFiles/IncludeFiles/C/")
-link_directories("${WOLFRAM_PATH}/SystemFiles/Libraries/${SYSTEMID}/")
 
-add_library(usearchWFM SHARED lib.cpp)
+if (USEARCH_BUILD_STUB)
+    set(usearch_wolfram_library_ usearch_static_stub)
+else ()
+    set(usearch_wolfram_library_ usearch_static)
+endif ()
 
-# Link against the Wolfram LibraryLink library
-target_link_libraries(usearchWFM WSTP::STATIC_LIBRARY)
+# LibraryLink is a C API declared entirely by one header, so the SDK contributes an include directory and no library to
+# link.
+add_library(usearch_wolfram SHARED lib.c)
+# Probed intrinsics use function target attributes, which Clang's builtin modules cannot represent.
+set_source_files_properties(lib.c PROPERTIES COMPILE_OPTIONS "$<$<C_COMPILER_ID:Clang,AppleClang>:-fno-modules>")
+usearch_setup_target(usearch_wolfram)
+target_include_directories(usearch_wolfram SYSTEM PRIVATE "${USEARCH_WOLFRAM_PATH}/SystemFiles/IncludeFiles/C/")
+target_link_libraries(usearch_wolfram PRIVATE ${usearch_wolfram_library_})
 
-# Set the output name of the library to be compatible with Wolfram Language
-set_target_properties(usearchWFM PROPERTIES PREFIX "" OUTPUT_NAME "usearchWFM")
-set_target_properties(usearchWFM PROPERTIES CXX_STANDARD 11)
+# The one target without a `lib` prefix: Wolfram finds a library in `LibraryResources/$SystemID` by its bare name.
+set_target_properties(
+    usearch_wolfram
+    PROPERTIES PREFIX ""
+               OUTPUT_NAME "usearch_wolfram"
+               C_STANDARD 11
+               C_STANDARD_REQUIRED ON
+)

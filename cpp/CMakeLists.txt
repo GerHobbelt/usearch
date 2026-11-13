@@ -1,24 +1,10 @@
-if (USEARCH_BUILD_TEST_CPP)
-    add_executable(test_cpp test.cpp)
-    setup_target(test_cpp)
-    include(CTest)
-    enable_testing()
-    add_test(NAME test_cpp COMMAND test_cpp)
+# The C++ wrappers over the C interface live in `cpp/usearch/*.hpp`, so this directory holds only the headers and the
+# smoke test that drives them, linked against the same punned objects as the C one.
 
-    target_include_directories(test_cpp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../stringzilla/include)
-
-    # Export the dynamic symbol table so `backtrace_symbols` / `std::stacktrace`
-    # can resolve function names when the in-test crash handler fires.
-    set_target_properties(test_cpp PROPERTIES ENABLE_EXPORTS ON)
-
-    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(test_cpp PRIVATE -Wno-vla -Wno-unused-function -Wno-cast-function-type)
-    endif ()
-endif ()
-
-if (USEARCH_BUILD_BENCH_CPP)
-    include(clipp)
-    add_executable(bench_cpp bench.cpp)
-    setup_target(bench_cpp)
-    target_include_directories(bench_cpp PRIVATE ${clipp_SOURCE_DIR}/include)
+if (USEARCH_BUILD_TEST)
+    add_executable(usearch_test_cpp test.cpp)
+    usearch_setup_target(usearch_test_cpp)
+    target_include_directories(usearch_test_cpp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(usearch_test_cpp PRIVATE fmt::fmt ${USEARCH_PUNNED_LIBRARIES})
+    add_test(NAME usearch_test_cpp COMMAND usearch_test_cpp)
 endif ()

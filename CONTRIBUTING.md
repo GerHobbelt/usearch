@@ -1,4 +1,4 @@
-# Contribution Guide
+# Contributing to USearch
 
 Thank you for coming here!
 It's always nice to have third-party contributors 🤗
@@ -7,11 +7,10 @@ It's always nice to have third-party contributors 🤗
 
 To keep the quality of the code high, please follow the conventions used across [Unum projects](https://github.com/unum-cloud):
 
-- Branch off `main-dev` and open the PR against `main-dev`. The `main` branch follows tagged releases.
-- Each commit subject starts with verbs like `Fix:`, `Make:`, `Improve:`, `Add:`, `Docs:`, `Chore:`.
+- Each commit subject starts with `Add:`, `Break:`, `Chore:`, `Docs:`, `Fix:`, `Improve:` or `Make:`, as [Commits](#commits) details.
 - Reference closed issues with `Closes #N` in the body, and credit collaborators with `Co-Authored-By:` trailers.
 
-## Before you start
+## Before You Start
 
 Before building the first time, please pull `git` submodules.
 That's how we bring in NumKong and other optional dependencies to test all of the available functionality.
@@ -20,92 +19,177 @@ That's how we bring in NumKong and other optional dependencies to test all of th
 git submodule update --init --recursive
 ```
 
-## C++ 11 and C 99
+The repository carries its own hooks, gating each staged file against the formatter its language uses and skipping the rest:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+## C++ 20 & C 99
 
 Our primary C++ implementation uses CMake for builds.
+The headers need C++20, the C interface in `c/usearch/*.h` stays C99, and the Python and JavaScript glue around it compiles as C11.
 If this is your first experience with CMake, use the following commands to get started:
 
 ```sh
 sudo apt-get update && sudo apt-get install cmake build-essential libjemalloc-dev # Ubuntu
-brew install libomp llvm # macOS
+brew install llvm cmake # macOS
 ```
 
 Using modern syntax, this is how you build and run the test suite:
 
 ```sh
-cmake -D USEARCH_BUILD_TEST_CPP=1 -D CMAKE_BUILD_TYPE=Debug -B build_debug
+cmake -D USEARCH_BUILD_TEST=1 -D CMAKE_BUILD_TYPE=Debug -B build_debug
 cmake --build build_debug --config Debug
-build_debug/test_cpp
+build_debug/usearch_test
 ```
 
 If the build mode is not specified, the default is `Release`.
 
 ```sh
-cmake -D USEARCH_BUILD_TEST_CPP=1 -B build_release
+cmake -D USEARCH_BUILD_TEST=1 -B build_release
 cmake --build build_release --config Release
-build_release/test_cpp
+build_release/usearch_test
 ```
 
 For development purposes, you may want to include symbols information in the build:
 
 ```sh
-cmake -D USEARCH_BUILD_TEST_CPP=1 -D CMAKE_BUILD_TYPE=RelWithDebInfo -B build_relwithdebinfo
+cmake -D USEARCH_BUILD_TEST=1 -D CMAKE_BUILD_TYPE=RelWithDebInfo -B build_relwithdebinfo
 cmake --build build_relwithdebinfo --config RelWithDebInfo
-build_relwithdebinfo/test_cpp
+build_relwithdebinfo/usearch_test
 ```
+
+`usearch_test` and `usearch_test_c` open by naming the build and the machine it runs on:
+
+```text
+USearch 3.0.0
+- Compiled for: serial,neon,neonsdot,neonbfdot,neonfhm,neonfp8
+- This machine: serial,neon,neonsdot,neonbfdot,neonfhm
+```
+
+Both lists come from the C interface, the same strings the bindings report.
+"Compiled for" is `usearch_capabilities_compiled()`, the NumKong capability levels this build carries kernels for, and "This machine" is `usearch_capabilities_available()`, those of them this processor can also run.
+`usearch_test_vram` runs on the GPUs `USEARCH_DEVICES` names, comma-separated USearch device ordinals like `0` or `0,2`, positions in the listing `usearch_gpu_devices` reports: NVIDIA devices first, then AMD, then Apple.
+Unset, it takes the first device of every vendor present, and an ordinal past the listing prints the listing and exits 1.
+It links one object library per vendor the build carries, and each device opens with its vendor's line: `- CUDA: <device> nvidia-<class> #<ordinal>, <N> SMs, <M> MiB`, `- ROCm: device #<ordinal> amd-cdna<N>` or `- Metal: device #<ordinal> apple-metal<N>`.
+Without any GPU it prints `- GPU: none listed` and exits 0, skipping every GPU test.
+`USEARCH_NVME_PATHS` names NVMe namespaces the same way, comma-separated in the grammar of `usearch_nvme_options_t::paths`: files, block devices or SPDK transport IDs like `trtype:PCIe traddr:0000:01:00.0`.
+Unset, the SPDK suite saves `usearch-nvme-spdk.safegraphs` under `TMPDIR` for a rig to copy onto a namespace, and the next run, naming that namespace, views the copy.
+`usearch_test_c` reads `USEARCH_SEED` and `USEARCH_FILTER` too, the filter as a substring of its test names.
+
+Those three configurations, and the benchmarking one from [bench/README.md](bench/README.md), are also packaged as CMake presets, so the flag soup below is optional:
+
+```sh
+cmake --list-presets              # the ones this host can build, from `debug` to `wasm32_wasi` and `msvc2026_x64`
+cmake --preset release            # configures into `build_release`
+cmake --build --preset release    # builds it
+ctest --preset release            # runs the suites
+```
+
+Every preset writes into `build_<preset name>` and exports a `compile_commands.json` for the language server.
+The development ones build with LLVM through Ninja and link with `lld`; `tsan` uses GCC, and CI rows override the compiler with `-D CMAKE_CXX_COMPILER`.
+`check` compiles every suite at `-O0` with warnings as errors.
+The rest match CI: `library` for the C library alone, `linux_arm64`, `android_arm64`, `android_armv7`, the three WASM toolchains, and `msvc2026_x64` / `msvc2026_arm64`.
+Three of them are about GPUs: `cuda` compiles the CUDA suites for the host GPU alone, which is the fastest way to iterate and the tree the repo's `.clangd` reads, while `cuda_release` emits a fat binary spanning every architecture through both Blackwell lines; `rocm` and `metal` do the same for AMD and Apple.
+`xeon4_hopper`, `xeon6_blackwell`, `grace_hopper` and `vera_rubin` compile the C library for one machine alone: its CPU through `USEARCH_MARCH` in a monoversioned build, `USEARCH_MULTIVERSIONED=OFF`, and its one GPU code through `USEARCH_CUDA_ARCH`.
+`cuda_trace` adds `-ftime-trace`, dropping a profile beside every object for when a translation unit starts dominating the build.
+Machine-specific overrides - a different compiler, `ccache`, a CUDA toolkit outside the default prefix - belong in an untracked `CMakeUserPresets.json` beside it:
+
+```json
+{
+    "version": 6,
+    "configurePresets": [
+        {
+            "name": "cuda_local",
+            "inherits": "cuda",
+            "binaryDir": "${sourceDir}/build_cuda",
+            "cacheVariables": {
+                "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-14",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+            }
+        }
+    ]
+}
+```
+
+The CUDA presets need CMake 3.31 or newer - the release that learned the Blackwell architectures - while the CPU-only build stays on the 3.28 floor.
+Ubuntu's own package predates the former, so [Kitware's repository](https://apt.kitware.com) is the way to get it.
 
 The CMakeLists.txt file has a number of options you can pass:
 
 - What to build:
-  - `USEARCH_BUILD_TEST_CPP` - build the C++ test suite
-  - `USEARCH_BUILD_BENCH_CPP` - build the C++ benchmark suite
-  - `USEARCH_BUILD_LIB_C` - build the C library
-  - `USEARCH_BUILD_TEST_C` - build the C test suite
-  - `USEARCH_BUILD_SQLITE` - build the SQLite extension ([no Windows](https://gist.github.com/zeljic/d8b542788b225b1bcb5fce169ee28c55))
-- Which dependencies to use:
-  - `USEARCH_USE_OPENMP` - use OpenMP for parallelism
-  - `USEARCH_USE_NUMKONG` - use NumKong for vectorization
-  - `USEARCH_USE_JEMALLOC` - use Jemalloc for memory management
+  - `USEARCH_BUILD_TEST` - build the C++ test suite, and the C one alongside `USEARCH_BUILD_SHARED`
+  - `USEARCH_BUILD_BENCH` - build the C++ benchmark suite
+  - `USEARCH_BUILD_SHARED` - build and install the shared and static C libraries by default; without it they build only for a target that links them
+  - `USEARCH_BUILD_STUB` - a brute-force stand-in answering the same verbs over the standard library alone, for isolating a binding from the engine while bisecting one.
+    It carries the same library names in a `stub/` subdirectory, so pointing a binding at it is a search path rather than a different link line.
+  - `USEARCH_CUDA_ARCH`, `USEARCH_ROCM_ARCH`, `USEARCH_METAL_ARCH` - build the NVIDIA, AMD or Apple variants and suites for the codes they name below, each empty and off unless a preset or `-D` names one
+  - `USEARCH_DENSE_DTYPES` - how many dense storage dtypes the library, tests and benchmarks compile, from the front of bf16, u1, i8, e4m3, f16, u8, e5m2, i4, u4, e3m2, e2m3, `4` by default and `11` wherever a prebuilt package comes from: the `library`, `wasm` and `msvc2026_x64` presets, `pyproject.toml`, the npm scripts, `build.gradle`, `pixi.toml` and the per-binding recipes below. Binding suites skip the kinds a narrower build refuses.
+    The C interface refuses a dtype the build left out with `usearch_status_unsupported_k`; the Rust crate builds from source and keeps the default four.
+- Which CPUs to target:
+  - `USEARCH_MARCH` - the floor of USearch's own units, seeded from the environment variable of the same name: empty for the architecture's floor, an ISA level like `x86-64-v3`, `native` for this host, or a CPU name like `graniterapids` or `neoverse-v2`, also when cross-compiling.
+    Every class unit adds its class's flags over it, the tests and benchmarks drop their host tuning for it, and NumKong, StringZilla, ForkUnion and SmashTable take the same value.
+  - `USEARCH_MULTIVERSIONED` - the build kind, `ON` by default and seeded from the environment too: a multiversioned build compiles every CPU class the toolchain compiles above the floor, picked at runtime, and with `OFF` a monoversioned build compiles one `monoversioned` class and no named class, `serial` included.
+    The monoversioned class carries every capability NumKong, StringZilla and ForkUnion enabled: what the floor implies, plus what `-D <LIB>_TARGET_<CAP>=1` vouches for where no compiler macro reports it, like `FORKUNION_TARGET_ARM64_WFET=1` on Vera.
+    Each modality and residency compiles one unit for it, and a handle pinned below it, or run on a CPU lacking it, gets `usearch_status_unsupported_k`.
+    `-D USEARCH_MARCH=native -D USEARCH_MULTIVERSIONED=OFF` is the native build, and the siblings take the same build kind.
+- Which GPUs to target:
+  - `USEARCH_CUDA_ARCH` - the NVIDIA code the library, tests and benchmarks compile for: `all` for the release set, `native` for each GPU `nvidia-smi` lists, mapped to its family code like `100f` on a B200 or B300, or one code like `90a`.
+    A GPU class exists only when a code names it, `100`, `100a`, `100f`, `103a` or `103f` for datacenter Blackwell, so `100f` compiles the Blackwell kernels and the vendor-wide `nvidia` unit alone.
+    The release set compiles each class at the lowest code its kernels need, as PTX alone where a plain code suffices, so every later GPU runs it, and never below CUDA 13's Turing floor: `compute_80` for the vendor-wide unit, whose sequence, shapes, geospatial and basic kernels carry NumKong's Ampere `bf16x2` casts, and for Ampere's `mma.sync`, `compute_89` for Ada's FP8, `compute_90` for Hopper, which issues no `wgmma`, and `compute_120` for the RTX line.
+    Datacenter Blackwell's `tcgen05` needs a family code, so its class carries the `100f` cubin instead.
+    A native or named code compiles as SASS alone, with no PTX.
+    NVCC compiles only device code, into fatbins the binaries embed; nothing links `libcuda` or the CUDA runtime, as the library opens the driver at first use.
+    A NumKong GPU tier turns on in the CUDA tests only when every code runs it, so the release set exercises the Ampere one; iterate on one GPU with its family code, like `100f`, to test that generation's kits.
+  - `USEARCH_ROCM_ARCH` - the AMD processor: `all` for gfx942, gfx950, gfx1250 and gfx1251, `native` for those `rocm_agent_enumerator` lists, or one like `gfx942`; each class embeds a code object per resolved processor it runs on, and a class with none does not exist.
+  - `USEARCH_METAL_ARCH` - the Apple family: `all` for the `apple7`, `apple9` and `apple10` classes, or one of them, as Metal compiles the kernels on the device.
+- Which other dependencies to use:
+  - `USEARCH_WITH_JEMALLOC` - use Jemalloc for memory management
+- How strict to be:
+  - `USEARCH_WERROR` - treat compiler warnings as errors, as the `check` preset does
+
+The sibling libraries carry no switches.
+NumKong, ForkUnion, StringZilla and SmashTable are what the headers are written against, so every build acquires all four - from the submodule when a recursive clone provides one, and from the pinned commit otherwise.
+The language bindings take their headers from the `numkong`, `forkunion`, and `stringzilla` trees in the checkout, so `pyproject.toml`, `package.json`, `build.rs`, and `Package.swift` each reach the same roots, and none of them builds from a non-recursive clone.
 
 Putting all of this together, compiling all targets on most platforms should work with the following snippet:
 
 ```sh
-cmake -D CMAKE_BUILD_TYPE=Release -D USEARCH_USE_NUMKONG=1 -D USEARCH_USE_OPENMP=1 -D USEARCH_USE_JEMALLOC=1 -D USEARCH_BUILD_TEST_CPP=1 -D USEARCH_BUILD_BENCH_CPP=1 -D USEARCH_BUILD_LIB_C=1 -D USEARCH_BUILD_TEST_C=1 -D USEARCH_BUILD_SQLITE=0 -B build_release
+cmake -D CMAKE_BUILD_TYPE=Release -D USEARCH_WITH_JEMALLOC=1 -D USEARCH_BUILD_TEST=1 -D USEARCH_BUILD_BENCH=1 -D USEARCH_BUILD_SHARED=1 -B build_release
 
 cmake --build build_release --config Release
-build_release/test_cpp
-build_release/test_c
+build_release/usearch_test
+build_release/usearch_test_c
 ```
 
 Similarly, to use the most recent Clang compiler version from Homebrew on macOS:
 
 ```sh
-brew install clang++ clang cmake
+brew install llvm cmake
 cmake \
     -D CMAKE_BUILD_TYPE=Release \
     -D CMAKE_C_COMPILER="$(brew --prefix llvm)/bin/clang" \
     -D CMAKE_CXX_COMPILER="$(brew --prefix llvm)/bin/clang++" \
-    -D USEARCH_USE_NUMKONG=1 \
-    -D USEARCH_USE_OPENMP=1 \
-    -D USEARCH_USE_JEMALLOC=1 \
-    -D USEARCH_BUILD_TEST_CPP=1 \
-    -D USEARCH_BUILD_BENCH_CPP=1 \
-    -D USEARCH_BUILD_LIB_C=1 \
-    -D USEARCH_BUILD_TEST_C=1 \
+    -D USEARCH_WITH_JEMALLOC=1 \
+    -D USEARCH_BUILD_TEST=1 \
+    -D USEARCH_BUILD_BENCH=1 \
+    -D USEARCH_BUILD_SHARED=1 \
     -B build_release
 
 cmake --build build_release --config Release
-build_release/test_cpp
-build_release/test_c
+build_release/usearch_test
+build_release/usearch_test_c
 ```
 
 Linting:
 
 ```sh
 cppcheck --enable=all --force --suppress=cstyleCast --suppress=unusedFunction \
-    include/usearch/index.hpp \
-    include/usearch/index_dense.hpp \
-    include/usearch/index_plugins.hpp
+    include/usearch/utilities/types.hpp \
+    include/usearch/basic/ram_index.hpp \
+    include/usearch/dense/ram_index.hpp \
+    include/usearch/dense/ram_metric.hpp
 ```
 
 I'd recommend putting the following breakpoints when debugging the code in GDB:
@@ -114,7 +198,197 @@ I'd recommend putting the following breakpoints when debugging the code in GDB:
 - `__ubsan::ScopedReport::~ScopedReport` - to catch undefined behavior.
 - `__GI_exit` - to stop at exit points - the end of running any executable.
 - `__builtin_unreachable` - to catch all the places where the code is expected to be unreachable.
-- `usearch_raise_runtime_error` - for USearch-specific assertions.
+
+### SPDK Builds
+
+The SPDK engine reads NVMe namespaces from user space, so it needs SPDK's static libraries, hugepages to DMA into, and a controller taken from the kernel's `nvme` driver.
+Build SPDK once outside the checkout, and point `pkg-config` at its libraries and at the DPDK it bundles:
+
+```sh
+git clone --branch v26.09 --recursive https://github.com/spdk/spdk ~/Dependencies/spdk
+cd ~/Dependencies/spdk && sudo scripts/pkgdep.sh && ./configure && make -j "$(nproc)" && cd -
+export PKG_CONFIG_PATH=~/Dependencies/spdk/build/lib/pkgconfig:~/Dependencies/spdk/dpdk/build/lib/pkgconfig
+cmake -D USEARCH_WITH_LINUX_SPDK=ON -D USEARCH_BUILD_TEST=1 -D CMAKE_BUILD_TYPE=RelWithDebInfo -B build_relwithdebinfo
+cmake --build build_relwithdebinfo --target usearch_test usearch_tools
+```
+
+DPDK takes its memory from any mounted `hugetlbfs` whose page size matches pages the kernel reserved, so 1 GiB pages need nothing more than a reservation and a mount.
+SPDK's setup script reserves 2 MiB pages unless told otherwise, so `SKIP_HUGE` leaves that to you, and `PCI_ALLOWED` limits it to the one controller under test, leaving every other drive with the kernel.
+The SPDK suite runs in two passes around that binding: the first saves its part under `TMPDIR`, a copy places it on the namespace while the kernel still holds it, and the second views it through SPDK.
+
+```sh
+drive=nvme1n1
+controller=$(basename "$(readlink -f /sys/block/$drive/device/device)")
+USEARCH_FILTER=nvme_indexes build_relwithdebinfo/usearch_test
+sudo build_relwithdebinfo/usearch copy "${TMPDIR:-/tmp}/usearch-nvme-spdk.safegraphs" /dev/$drive@64GiB
+
+echo 4 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+sudo mkdir -p /dev/hugepages1G && sudo mount -t hugetlbfs -o pagesize=1G none /dev/hugepages1G
+sudo env SKIP_HUGE=yes PCI_ALLOWED=$controller ~/Dependencies/spdk/scripts/setup.sh config
+sudo prlimit --memlock=unlimited:unlimited env USEARCH_FILTER=nvme_indexes \
+    USEARCH_NVME_PATHS=spdk://$controller@64GiB build_relwithdebinfo/usearch_test
+```
+
+Release the controller and the pages as soon as the run ends, since a bound drive vanishes from `/dev` and reserved pages are memory no other process gets:
+
+```sh
+sudo env SKIP_HUGE=yes PCI_ALLOWED=$controller ~/Dependencies/spdk/scripts/setup.sh reset
+sudo umount /dev/hugepages1G && sudo rmdir /dev/hugepages1G
+echo 0 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+```
+
+### Capacities & Bounds
+
+No cache, pool, selection, batch or buffer takes its size from a constant picked to fit, like `64` or `2 * connectivity`.
+Each size follows from what its consumer holds, such as a walk's whole pool, or a row's live neighbors, one row of newcomers and its own row, or it comes from the caller.
+Derive each bound once on the host and carry it to the kernels in the launch record, so that no kernel and no vendor tower recomputes it with a formula of its own.
+Hardware properties, like core counts, SIMD widths and shared-memory sizes, are read from the device at run time and never written into the code.
+Nothing is dropped past a capacity: excess candidates fold in rounds, and a failed allocation is counted.
+Graph walks have no hop budgets, thresholds or upper bounds that end them early.
+A walk runs until it converges, and a fixed device structure that fills up grows or falls back to a counted re-score.
+
+A batch width is written once, where the batch is born.
+A quad is `quad_lanes_k` lanes, the candidates one NumKong finalize scores together, and `quad<T>` in `include/usearch/utilities/types.hpp` spells one.
+A producer dispatches a round's shorter tail to its own static extent once, through `with_static_extent`, so callbacks only ever see static extents.
+A consumer sizes its buffers from the span it is handed, as `std::array<admission_t, extent_>`, and never names the width again.
+A width restated in a second place drifts from the first the day either one changes.
+
+A hot verb allocates nothing once warm.
+Its traversal contexts come from the executor's per-thread arenas, which keep their widest chunk between calls, so a call only bumps pointers, and only a call wider than every earlier one grows them.
+A buffer every step writes before reading is carved without a fill, a resize within capacity keeps its memory, and `reset` is the one verb that releases it.
+
+### No Tuning Knobs
+
+Every behavior follows from the inputs, the index's own geometry and the hardware it runs on, never from a hyper-parameter someone tuned.
+Don't add a flag, a constant or a heuristic whose value was searched until a benchmark looked good: such values fit one dataset and one machine, and they multiply into combinations nobody can test.
+When a choice has no derivation yet, derive it before committing it, from a cost model, a hardware property or a bound the algorithm guarantees, and state that derivation where the value is defined.
+A value that can only be measured, like an empirical wave width, says so in its docstring, names what was measured, and lives in one definition every backend reads.
+
+### Numeric Precision
+
+Every score, distance and accumulator type comes from NumKong's per-input result types in `numkong/types.hpp`, read off the stored scalar or the kit wrapping it.
+The dense tier stores `bf16`, `u1`, `i8`, `e4m3`, `f16`, `u8`, `e5m2`, `i4`, `u4`, `e3m2` and `e2m3`, whose inner products answer in `f32`, `i32` or `u32` through `dot_result_t`.
+A sum over many of those products follows NumKong's reductions through `reduce_moments_sum_t`: `f32` for the floating formats, saturating `i64` and `u64` for the integers.
+No dense computation needs `f64`, and widening to the largest type to be safe moves twice the bytes through every hot buffer.
+The C interface's `double` `usearch_distance_t` is where scores land, never what they are computed in.
+
+### Hot Entries
+
+Every struct a thread keeps or carries along a hot path is flat and 8, 16 or 32 bytes, like `scored_node_t`, `nvme_flight` and `nvme_walk_payload`.
+Lay its fields out directly rather than nesting structs, whose padding compounds, and pin its size with a `static_assert` beside the definition.
+A would-be 24-byte entry shrinks first, through 32-bit node IDs or the kernel's own result type, and otherwise grows to 32 by a field that earns its place.
+
+### Predicates
+
+A predicate carries its cost, `usearch_predicate_cost_t` in `c/usearch/types.h`, and the engines ask it accordingly.
+A cheap one is asked as candidates arrive, a full quad or a round's shorter tail at a static extent, with nothing buffered.
+An expensive one gathers each thread's candidates beside the engine's payloads and answers them in one call per traversal round or scan run.
+Those per-thread buffers are the only buffers a predicate ever holds, and an engine opens a per-thread family and reserves its buffers in the executor's arenas right after the call's rewind.
+
+### Planned Operations
+
+A long or multi-phase operation starts as a plan, like `plan_refine` or `plan_insert`, and its blocking verb is only a loop driving that plan.
+`steps()` lists the current phase's steps, `run(step, context)` runs any of them on the calling thread, `advance()` is the barrier answering whether another phase follows, and `finish()` publishes and releases.
+Planning claims and reserves everything a step writes, so a step never fails for lack of memory and a plan stopped between steps leaves the index correct.
+Per-thread state lives in the traversal context `run` is handed, in buffers it already holds where they fit, as attention keeps its softmax states past the queries in `staged_queries`.
+An operation is a plan only when its work crosses a barrier between phases, runs long enough to stop and resume, or writes the index; a pass whose threads each finish their own share, like `search`, `multiply`, `attend` or MaxSim, is a direct verb over the caller's contexts.
+A plan owns only what crosses its barriers: scratch belongs to the context, results land in the caller's outputs, named at planning, and whatever follows from other members is computed rather than stored.
+`run`, `advance` and `finish` never allocate.
+
+A member of a plan, cursor or walk names what it holds and when it holds it, like `picked_this_round_` or `visited_`.
+A pair that trades places shares one stem and differs in one word, like `picked_this_round_` and `picked_next_round_`, and the verb moving between them is named for the barrier it runs at, like `advance_round_`.
+No member is `bits`, `current`, `state`, `data`, `flags`, `tmp` or `scratch` alone, and none is named by its type.
+Sizes come from the owner, never from a helper on the state.
+Two bit runs are two `growing_bitset_t` members, never one buffer with an index.
+
+### Components
+
+Logic is never shared through inheritance: no base classes, CRTP or mixins.
+Each residency and each GPU vendor is a dedicated tower with its own customizable logic.
+Code two towers genuinely share becomes a component each tower owns as a member, or a free function each tower calls.
+Host and device towers never fuse, since a RAM walk is a much finer-grained processing mode than a device batch.
+A tower never takes a lock to make a shared design fit; it redesigns the protocol instead.
+
+### Layers
+
+`.githooks/pre-commit` checks the includes.
+
+- `utilities/` includes itself, `usearch/types.h`, ForkUnion, NumKong and, in `*_device.hpp`, the vendor runtimes.
+  It stops at hardware, memory, files and the SafeGraphs format: no item meaning and no CPU or GPU class.
+- `basic/` includes itself and `utilities/`.
+  It stops at a graph over opaque values, through the kits it is handed.
+- `dense/` includes itself and `utilities/`.
+  It stops at vectors and their kernels, through the kits it is handed.
+- `sequence/`, `shapes/` and `geospatial/` include themselves, `basic/`, `utilities/` and their sibling library.
+  Each stops at one value type's kits, and never includes dense or a `c/usearch` header.
+- `cpp/usearch/` includes only `c/usearch/`, the C ABI in C++ clothes.
+- `tools/` includes `c/usearch/`, `cpp/` and `utilities/`.
+  Tools use the C ABI and never include an engine header.
+
+### CPU Classes
+
+Engines never reach for the standard library's waits or yields, and never hard-code a waiter.
+Each template in `include/` takes its kits, cache hints, waiter and atomic reference as template arguments, and `src/` picks them per CPU class, as [Dispatch over Capability Kits](src/README.md#dispatch-over-capability-kits) describes.
+An engine that needs richer behavior, like prefetching whole objects, wraps the primitive it was handed.
+No template names a CPU class, an ISA instruction or a topology query, and capability masks stay in `src/`, where rungs are chosen.
+
+### Spelling Types
+
+New code never names or sizes a type through `decltype`, `decltype(auto)` included.
+Spell the type, or export it as a member alias where it is defined and read it from there, as `typename codec_t::view_t` names what a codec's `view` returns.
+A `decltype` makes every reader evaluate an expression to learn a type its author already knew.
+Templates carry no `_t` or `_k` suffix, whether class, alias or variable templates or concepts, while concrete types end in `_t` and constants in `_k`.
+
+### Vocabulary
+
+| Concept                                                                                    | Word                                                                                               | Refused                                                         |
+| :----------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------- |
+| `*_index` in prose                                                                         | mono-index                                                                                         | singular, mono, standalone, single                              |
+| `*_indexes` in prose                                                                       | sharded index                                                                                      | plural, group, collection, multi                                |
+| a mono-index inside a sharded index                                                        | shard                                                                                              | …                                                               |
+| one shard's graph in one file; several                                                     | monolith; parts under a manifest                                                                   | …                                                               |
+| RAM, VRAM or NVMe                                                                          | residency                                                                                          | home, memory side                                               |
+| which device or NUMA domain a shard sits on                                                | placement                                                                                          | …                                                               |
+| a residency split by the vendor its VRAM needs, one compiled variant each                  | vendored residency                                                                                 | home, tower                                                     |
+| a stored item; its ID inside a shard; its ordinal in a batch                               | entry; node; offset                                                                                | row, value, member, item                                        |
+| a horizontal slice of a physical matrix                                                    | row                                                                                                | …                                                               |
+| one query and its results                                                                  | query                                                                                              | row                                                             |
+| a dedicated per-residency or per-vendor implementation; its C-facing side                  | tower; face                                                                                        | backend, engine class                                           |
+| a compiled alternative per class, dtype or residency                                       | variant                                                                                            | arm, cell                                                       |
+| a per-capability kernel bundle                                                             | kit                                                                                                | trait                                                           |
+| an exported operation and its table entry                                                  | verb; trampoline                                                                                   | …                                                               |
+| a fixed-shape collection a verb fills                                                      | outputs                                                                                            | landing, lander                                                 |
+| a callback consuming intermediate results                                                  | sink                                                                                               | landing                                                         |
+| the device fan-out's wait                                                                  | await                                                                                              | join                                                            |
+| the nodes a refinement round re-selects                                                    | picked                                                                                             | dirty, seam, marked                                             |
+| the nodes a walk has met and the ones it still has to expand                               | visited, frontier                                                                                  | met, seen, queue                                                |
+| the reachability sweep: its verb and plan; what it returns; the step inside a refine       | health; reachability; audit                                                                        | check, scan, sweep                                              |
+| one step of a plan                                                                         | the same word in every plan: partition, picking, scatter, copy, reselect, merge, audit, heal, done | sweeping, copying, reconnect, land                              |
+| what a sample returns; the points it starts from; the ones it keeps near; a region's start | draws; shown; focus; root                                                                          | pick, anchor, landmark, context, seed                           |
+| device row storage                                                                         | flat matrix, flat column                                                                           | plane                                                           |
+| node ID width under `utilities/` and `basic/`                                              | `node_id_type_`                                                                                    | `node_id_t`, `u32_t node`                                       |
+| the candidates a walk keeps                                                                | candidates                                                                                         | pool                                                            |
+| how a batch's entries are shared among shards                                              | split_batch_into_shards, offsets                                                                   | seat, deal, landed                                              |
+| a member of a plan, cursor or walk                                                         | what it holds and when it holds it                                                                 | bits, current, state, data, flags, tmp, scratch, bitset, buffer |
+
+### Macro Naming
+
+Every all-caps name starts with the full project name, `USEARCH_`.
+A trailing `_` marks a name as internal: it may change in any release, and nothing outside this repository may define or test it.
+A name without it is a public contract, either a switch you may set or a value you may read.
+
+| Family                     | Form                             | Example                    |
+| :------------------------- | :------------------------------- | :------------------------- |
+| CPU or GPU class           | `USEARCH_TARGET_<CLASS>`         | `USEARCH_TARGET_NVIDIA`    |
+| Optional facility          | `USEARCH_WITH_[<OS>_]<FACILITY>` | `USEARCH_WITH_LINUX_URING` |
+| Architecture or GPU vendor | `USEARCH_ARCH_<ARCH>_`           | `USEARCH_ARCH_CUDA_`       |
+| Operating-system identity  | `USEARCH_OS_<OS>_`               | `USEARCH_OS_LINUX_`        |
+
+Every name in these families is always defined, as 0 or 1, and tested with `#if`.
+`defined(...)` appears only in a `!defined` default and in a guard that an `#error` follows.
+A kernel facility, like `USEARCH_WITH_LINUX_URING`, defaults from the identity, and a dependency facility, like `USEARCH_WITH_LINUX_SPDK`, defaults to 0, and the target that links the dependency sets it.
+Only the Platform Identity region of `c/usearch/types.h` reads operating-system predefines like `__linux__`.
+Compiler predefines like `__clang__`, `__GNUC__` and `_MSC_VER` are read raw where they matter.
 
 ### Cross Compilation
 
@@ -154,7 +428,8 @@ cmake -D CMAKE_BUILD_TYPE=Release \
 cmake --build build_artifacts --config Release
 ```
 
-For Android development, you can cross-compile for ARM architectures without requiring the full Android NDK setup.
+The `android_arm64` and `android_armv7` presets need Android NDK r28 or newer, whose libc++ ships `std::atomic_ref`, found through `ANDROID_NDK_ROOT`.
+For Android development, you can also cross-compile for ARM architectures without requiring the full Android NDK setup.
 Here's an example targeting 32-bit ARM (`armeabi-v7a`):
 
 ```sh
@@ -173,26 +448,23 @@ cmake -B build_artifacts \
   -D CMAKE_C_FLAGS="--target=armv7-linux-gnueabihf -march=armv7-a" \
   -D CMAKE_CXX_FLAGS="--target=armv7-linux-gnueabihf -march=armv7-a" \
   -D CMAKE_BUILD_TYPE=RelWithDebInfo \
-  -D USEARCH_BUILD_LIB_C=1 \
-  -D USEARCH_BUILD_TEST_CPP=0 \
-  -D USEARCH_BUILD_BENCH_CPP=0 \
-  -D USEARCH_USE_NUMKONG=0
+  -D USEARCH_BUILD_SHARED=1
 
 cmake --build build_artifacts --config RelWithDebInfo
-file build_artifacts/libusearch_c.so # Verify the output
+file build_artifacts/libusearch_shared.so # Verify the output
 # Should show: ELF 32-bit LSB shared object, ARM, EABI5 version 1 (SYSV), dynamically linked, ...
 ```
 
-The resulting `libusearch_c.so` can be used in Android projects by placing it in `src/main/jniLibs/armeabi-v7a/` for 32-bit ARM or `arm64-v8a/` for 64-bit ARM.
+The resulting `libusearch_shared.so` can be used in Android projects by placing it in `src/main/jniLibs/armeabi-v7a/` for 32-bit ARM or `arm64-v8a/` for 64-bit ARM.
 
 ## Python 3
 
-Python bindings are built using PyBind11 and are available on [PyPI](https://pypi.org/project/usearch/).
-The compilation settings are controlled by the `setup.py` and are independent from CMake used for C/C++ builds.
+Python bindings are a CPython extension available on [PyPI](https://pypi.org/project/usearch/).
+`scikit-build-core` drives the project's own CMake from `pyproject.toml`, so the extension is a CMake target rather than a second native build described in a `setup.py`.
 To install USearch locally using `uv`:
 
 ```sh
-uv venv --python 3.11                   # or your preferred Python version
+uv venv --python 3.12                   # the oldest version `pyproject.toml` admits
 source .venv/bin/activate               # to activate the virtual environment
 uv pip install -e . --force-reinstall   # to build locally from source
 ```
@@ -204,23 +476,30 @@ pip install -e . --force-reinstall
 ```
 
 For testing USearch uses PyTest, which is pre-configured in `pyproject.toml`.
-Following options are enabled:
-
-- The `-s` option will disable capturing the logs.
-- The `-x` option will exit after first failure to simplify debugging.
-- The `-p no:warnings` option will suppress and allow warnings.
+The CI runs it with `-x`, stopping at the first failure.
 
 ```sh
-uv pip install -e . --group tests             # for repeated fuzzy tests
-python -m pytest                                      # if you trust the default settings
-python -m pytest python/scripts/ -s -x -p no:warnings # to overwrite the default settings
+uv pip install -e . --group test              # the suite and everything it imports
+python -X faulthandler -m pytest -x           # how the CI runs it
+```
+
+The `seed` fixture hands a test 42, unless `USEARCH_SEED` names another seed or is `random`, which draws a fresh one per run.
+pytest prints every setting in its header, as `- Seed: <n>`, so a failure under a drawn seed reruns with that number.
+Under pytest-repeat, the fixture adds the repeat step to the seed, so repetitions differ and each one still reproduces.
+`USEARCH_DIMS` replaces the swept dimension counts, and `USEARCH_FILTER` keeps the tests whose node ID matches it, as a regex or else as a substring.
+A value that does not parse stops the run with `USEARCH_SEED="<value>" does not parse, expected an unsigned integer or random`.
+
+```sh
+USEARCH_SEED=random python -m pytest test/               # draws a seed and prints it in the header
+USEARCH_SEED=1528003704 python -m pytest test/ --count 3 # replays that seed, then the next two
+USEARCH_FILTER=quantization python -m pytest test/       # only the tests whose node id mentions it
 ```
 
 Linting:
 
 ```sh
 uv pip install -e . --group lint
-ruff --format=github python
+ruff check --output-format=github python
 ```
 
 Before merging your changes you may want to test your changes against the entire matrix of Python versions USearch supports.
@@ -251,55 +530,40 @@ python -m cibuildwheel --platform windows
 
 ## JavaScript
 
-USearch provides NAPI bindings for NodeJS available on [NPM](https://www.npmjs.com/package/usearch).
-The compilation settings are controlled by the `binding.gyp` and are independent from CMake used for C/C++ builds.
+USearch provides N-API bindings for NodeJS available on [NPM](https://www.npmjs.com/package/usearch).
+`cmake-js` drives the project's own CMake from `package.json`, so the addon is a CMake target rather than a second native build described in a `binding.gyp`.
 If you don't have NPM installed, first the Node Version Manager:
 
 ```sh
 wget -qO- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
-nvm install 20
+nvm install 22
 ```
 
 Testing:
 
 ```sh
-npm install -g typescript   # Install TypeScript globally
-npm install                 # Compile `javascript/lib.cpp`
+npm install --ignore-scripts    # the dependencies alone
+npm run prebuild                # `build-native` compiles `javascript/lib.c` and the engine, then stages them under `prebuilds/`
 npm run build-js            # Generate JS from TS
 npm test                    # Run the test suite
 ```
 
 To compile for AWS Lambda you'd need to recompile the binding.
-You can test the setup locally, overriding some of the compilation variables in Docker image:
 
-```Dockerfile
-FROM public.ecr.aws/lambda/nodejs:18-x86_64
-RUN npm init -y
-RUN yum install tar git python3 cmake gcc-c++ -y && yum groupinstall "Development Tools" -y
+To compile to WebAssembly make sure you have `emscripten` installed and pick one of the checked-in toolchains.
+There is no WebAssembly target of its own — the C library is what crosses, and a module carries one SIMD tier, width and threads choice, so each toolchain file fixes all three:
 
-# Assuming AWS Linux 2 uses old compilers:
-ENV USEARCH_USE_NUMKONG 1
-ENV NK_TARGET_HASWELL 1
-ENV NK_TARGET_SKYLAKE 0
-ENV NK_TARGET_ICELAKE 0
-ENV NK_TARGET_SAPPHIRE 0
-ENV NK_TARGET_NEON 1
-ENV NK_TARGET_SVE 0
-
-# For specific PR:
-# RUN npm install --build-from-source unum-cloud/USearch#pull/302/head
-# For specific version:
-# RUN npm install --build-from-source usearch@2.8.8
-RUN npm install --build-from-source usearch
-```
-
-To compile to WebAssembly make sure you have `emscripten` installed and run the following script:
+- `cmake/toolchain-wasm32-emscripten.cmake` builds the `wasm32_v128_k` class — 32-bit, single-threaded, the fixed-width `simd128` tier every engine loads.
+- `cmake/toolchain-wasm64-emscripten.cmake` builds the `wasm64_extended_k` class — relaxed SIMD, shared memory for real thread pools, and 64-bit addressing.
+- `cmake/toolchain-wasm32-wasi.cmake` builds `wasm32_v128_k` against the WASI SDK, for Wasmtime, Wasmer and the Rust crate.
 
 ```sh
-emcmake cmake -B build -DCMAKE_CXX_FLAGS="${CMAKE_CXX_FLAGS} -s TOTAL_MEMORY=64MB" && emmake make -C build
-node build/usearch.test.js
+emcmake cmake -B build_wasm32_emscripten -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-emscripten.cmake -DUSEARCH_BUILD_SHARED=1 -DUSEARCH_BUILD_TEST=1
+cmake --build build_wasm32_emscripten --target usearch_static usearch_test_c
+ctest --test-dir build_wasm32_emscripten -R '^usearch_test_c$'
 ```
 
+The toolchain file must be passed as the single argument `-DCMAKE_TOOLCHAIN_FILE=…`; written with a space, `emcmake` appends its own file, which then wins.
 If you don't yet have `emcmake` installed:
 
 ```sh
@@ -309,11 +573,15 @@ git clone https://github.com/emscripten-core/emsdk.git && ./emsdk/emsdk install 
 ## Rust
 
 USearch provides Rust bindings available on [Crates.io](https://crates.io/crates/usearch).
-The compilation settings are controlled by the `build.rs` and are independent from CMake used for C/C++ builds.
+`build.rs` compiles no C or C++ of its own — it drives the project's CMake and links what it produced.
+
+Naming no feature links the engine, and `cuda` links it with the CUDA backends compiled in.
+Each feature is a whole implementation of the C interface rather than a knob on one, so `build.rs` refuses a pair — never `--all-features`.
 
 ```sh
-cargo test -p usearch -- --nocapture --test-threads=1
-cargo clippy --all-targets --all-features
+cargo test -- --nocapture --test-threads=1
+cargo clippy --all-targets -- -D warnings   # how the CI lints
+cargo fmt --check
 ```
 
 Publishing the crate is a bit more complicated than normally.
@@ -341,42 +609,68 @@ mv numkong/Cargo.toml.bak numkong/Cargo.toml
 mv stringzilla/Cargo.toml.bak stringzilla/Cargo.toml
 ```
 
-## Objective-C and Swift
+## Zig
 
-USearch provides both Objective-C and Swift bindings through the [Swift Package Manager](https://swiftpackageindex.com/unum-cloud/USearch).
-The compilation settings are controlled by the `Package.swift` and are independent from CMake used for C/C++ builds.
+USearch provides Zig bindings under `zig/`, driven by `build.zig` and needing Zig 0.16 or newer.
+No C or C++ is compiled there: the engine is CMake's to build, and `-Dlib-dir` names a directory holding it, repeatable.
+It takes the shared library rather than the archive, since Zig answers `linkSystemLibrary("stdc++")` with its own libc++, which leaves a GCC-built archive short of symbols.
 
 ```sh
-swift build && swift test -v
+cmake -B build_release -D USEARCH_DENSE_DTYPES=11
+cmake --build build_release --target usearch_shared
+
+zig build                                     # compile check, resolving no symbols
+zig build test -Dlib-dir=build_release        # links, so every `extern fn` must resolve
+zig fmt --check zig build.zig
 ```
 
-> Those depend on Apple's `Foundation` library and can only run on Apple devices.
+`build.zig.zon` pins its version against the tracked `VERSION` file at comptime, so bumping one and forgetting the other fails the build.
 
-Swift formatting is enforced with `swift-format` default utility from Apple.
-To install and run it on all the files in the project, use the following command:
+## Mojo
 
-```bash
-brew install swift-format
-swift-format . -i -r
+The Mojo binding lives under `mojo/` and `dlopen`s the engine rather than linking it, so a consumer needs no linker flags of its own.
+Pixi drives both halves: the root `pixi.toml` declares the `usearch` package the tree's own CMake builds, and `mojo/pixi.toml` the Mojo package depending on it.
+The engine lands in the environment prefix, which is the runpath `mojo build` bakes.
+
+```sh
+pixi run test
+pixi run build
+pixi run mojo format -l 120 mojo/test.mojo
 ```
 
-The style is controlled by the `.swift-format` JSON file in the root of the repository.
-As there is no standard for Swift formatting, even Apple's own `swift-format` tool and Xcode differ in their formatting rules, and available settings.
+Mojo 1.0 has no test discovery, so every check is registered in `main` by hand and one that is not silently never runs.
 
----
+## Swift
 
-Running Swift on Linux requires a couple of extra steps - [`swift.org/install` page](https://www.swift.org/install).
-Alternatively, on Linux, the official Swift Docker image can be used for builds and tests:
+USearch provides Swift bindings through the [Swift Package Manager](https://swiftpackageindex.com/unum-cloud/USearch).
+Swift 6.4 or newer is required, as `Package.swift` declares.
 
-```bash
-sudo docker run --rm -v "$PWD:/workspace" -w /workspace swift:6.0 /bin/bash -cl "swift build -c release --static-swift-stdlib && swift test -c release --enable-test-discovery"
+SwiftPM links the C library prebuilt, as the `USearchC` XCFramework on Apple platforms and as an SE-0482 artifact bundle elsewhere, which the `swift` preset builds for the host.
+`USEARCH_SWIFT_ARTIFACT` points `Package.swift` at it, relative to the package root, and `NUMKONG_SWIFT_ARTIFACT` points the `numkong/` checkout at the one its own `swift` preset builds; without them, SwiftPM downloads the releases':
+
+```sh
+(cd numkong && cmake --preset swift && cmake --build --preset swift)
+cmake --preset swift
+cmake --build --preset swift
+
+export USEARCH_SWIFT_ARTIFACT=build_swift/USearchC.xcframework # USearchC.artifactbundle off Apple platforms
+export NUMKONG_SWIFT_ARTIFACT=build_swift/NumKongC.xcframework # NumKongC.artifactbundle off Apple platforms
+swift build
+swift test
 ```
 
-To format the code on Linux:
+The suite is Swift Testing: tests are `@Test` functions grouped into `@Suite` types, and assertions read as `#expect(...)`.
+It covers what the binding itself decides — key byte order, options marshalling through the residency union, matrix lowering, handle lifetime and the span borrows — since that vector search returns near neighbors is the engine's contract and is tested where the engine lives.
 
-```bash
-sudo docker run --rm -v "$PWD:/workspace" -w /workspace swift:6.0 /bin/bash -c "swift format . -i -r"
+Formatting is enforced with Apple's `swift-format`, whose style lives in the `.swift-format` file at the repository root:
+
+```sh
+swift format --in-place --recursive swift Package.swift
+swift format lint --strict --recursive swift Package.swift
 ```
+
+Neither the build nor the suite needs an Apple device — both run on Linux, where [`swift.org/install`](https://www.swift.org/install) carries the toolchains.
+A toolchain built for an older Ubuntu than the host may want that release's `libxml2` and `libicu` alongside it, since it links their older sonames.
 
 ## Go
 
@@ -384,84 +678,59 @@ USearch provides Go bindings, that depend on the C library that must be installe
 So one should first compile the C library, link it with Go, and only then run tests.
 
 ```sh
-cmake -B build_release -D USEARCH_BUILD_LIB_C=1 -D USEARCH_BUILD_TEST_C=1 -D USEARCH_USE_NUMKONG=1 -D USEARCH_USE_OPENMP=1
+cmake -B build_release -D USEARCH_BUILD_SHARED=1 -D USEARCH_DENSE_DTYPES=11
 cmake --build build_release --config Release -j
 
-cp build_release/libusearch_c.so golang/ # or .dylib to install the library on macOS
-cp c/usearch.h golang/                   # to make the header available to Go
+cp build_release/libusearch_static.a golang/  # the archive `golang/types.go` links, NumKong and ForkUnion included
+cp -r c/usearch golang/                              # to make the headers available to Go
 
-cd golang && LD_LIBRARY_PATH=. go test -v ; cd ..
+cd golang && go test -race -v ./... ; cd ..
 ```
 
-For static checks:
+The race detector matters here: the tests drive one shared handle from many goroutines, and it is the only thing that catches a missing `runtime.KeepAlive` around a matrix crossing into C.
+
+Compilation and the static checks need only the headers, not the library, so they run before it links:
 
 ```sh
+cp -r c/usearch golang/
+
 cd golang
-go vet ./...
+go build ./...      # compiles the cgo preamble and shim.c against the real headers
+go vet ./...        # catches the cgo pointer-rule violations the headers cannot
+gofmt -l .          # must print nothing
 staticcheck ./...   # if installed
 golangci-lint run   # if installed
 ```
 
-## Java
+## Java, Kotlin & Scala
 
-USearch provides Java bindings as a fat-JAR published with prebuilt JNI libraries via GitHub releases. Installation via Maven Central is deprecated; prefer downloading the fat-JAR from the latest GitHub release. The compilation settings are controlled by `build.gradle` and are independent from CMake used for C/C++ builds.
+The Java SDK reaches the C interface through the FFM API, so it compiles no native boundary of its own — there is no JNI shim and no `usearch_java` target.
+Java 25 is the floor, and the runtime needs `--enable-native-access`, which `build.gradle` already passes to every test task.
 
-To setup the Gradle environment:
-
-```sh
-sudo apt-get install zip
-curl -s "https://get.sdkman.io" | bash
-sdk install java
-sdk install gradle
-```
-
-Afterwards, in a new terminal:
+Gradle drives CMake for the engine, so a plain build needs nothing else:
 
 ```sh
-gradle clean build --warning-mode=all # ensure passing builds
-gradle test --rerun-tasks             # pass unit tests
-gradle spotlessApply                  # apply formatting
+gradle clean build --warning-mode=all   # build, engine included
+gradle test --rerun-tasks               # the Java suite
+gradle spotlessApply                    # format Java, Kotlin and Scala
 ```
 
-Alternatively, to run the `Index.main`:
+`-PusearchPrebuilt=<directory>` points every suite at a library that is already built and skips the CMake tasks, which is how CI builds the engine once and tests it from three languages.
 
 ```sh
-java -cp "$(pwd)/build/classes/java/main" -Djava.library.path="$(pwd)/build/libs/usearch/shared" java/cloud/unum/usearch/Index.java
+cmake -B build_release -D USEARCH_DENSE_DTYPES=11
+cmake --build build_release --target usearch_static usearch_shared
+gradle -PusearchPrebuilt=$PWD/build_release test
 ```
 
-Or step by-step:
+Kotlin and Scala consume the same published Java surface rather than a binding of their own, and each has a suite beside the Java one in `java/test/cloud/unum/usearch/`, `InteropTest.kt` and `InteropTest.scala`, covering what only another JVM language can observe — that `@NullMarked` reaches a Kotlin caller as real non-null types, and that the array-based batch verbs take Scala arrays unconverted.
+`check` runs all three.
 
 ```sh
-javac -cp java -h java/cloud/unum/usearch/ java/cloud/unum/usearch/Index.java
-
-# Ensure JAVA_HOME system environment variable has been set
-# e.g. export JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64
-
-# Ubuntu:
-g++ -c -fPIC -I${JAVA_HOME}/include -I${JAVA_HOME}/include/linux -Iinclude java/cloud/unum/usearch/cloud_unum_usearch_Index.cpp -o java/cloud/unum/usearch/cloud_unum_usearch_Index.o
-g++ -shared -fPIC -o java/cloud/unum/usearch/libusearch.so java/cloud/unum/usearch/cloud_unum_usearch_Index.o -lc
-
-# Windows
-g++ -c -I%JAVA_HOME%\include -I%JAVA_HOME%\include\win32 java\cloud\unum\usearch\cloud_unum_usearch_Index.cpp -Iinclude -o java\cloud\unum\usearch\cloud_unum_usearch_Index.o
-g++ -shared -o java\cloud\unum\usearch\USearchJNI.dll java\cloud\unum\usearch\cloud_unum_usearch_Index.o -Wl,--add-stdcall-alias
-
-# macOS
-g++ -std=c++11 -c -fPIC \
-    -Iinclude \
-    -Inumkong/include \
-    -I${JAVA_HOME}/include -I${JAVA_HOME}/include/darwin java/cloud/unum/usearch/cloud_unum_usearch_Index.cpp -o java/cloud/unum/usearch/cloud_unum_usearch_Index.o
-g++ -dynamiclib -o java/cloud/unum/usearch/libusearch.dylib java/cloud/unum/usearch/cloud_unum_usearch_Index.o -lc
-
-# Run from project root
-java -cp java -Djava.library.path="java/cloud/unum/usearch" cloud.unum.usearch.Index
+gradle kotlinInteropTest scalaInteropTest
 ```
 
-Or using CMake:
-
-```bash
-cmake -B build_artifacts -D USEARCH_BUILD_JNI=1
-cmake --build build_artifacts --config Release -j
-```
+Adding a fourth JVM language is one entry in the `interopFrameworks` map in `build.gradle`, which derives its source set, its configurations and its test task.
 
 ## C#
 
@@ -471,20 +740,20 @@ Setup the .NET environment:
 dotnet nuget add source https://api.nuget.org/v3/index.json -n nuget.org
 ```
 
-USearch provides CSharp bindings, that depend on the C library that must be installed beforehand.
-So one should first compile the C library, link it with CSharp, and only then run tests.
+USearch provides CSharp bindings on .NET 10, reaching the C interface through source-generated `LibraryImport`.
+The project drives no CMake of its own, so the shared library is built first and dropped where the runtime probes for it.
 
 ```sh
-cmake -B build_artifacts -D USEARCH_BUILD_LIB_C=1 -D USEARCH_BUILD_TEST_C=1 -D USEARCH_USE_NUMKONG=1 -D USEARCH_USE_OPENMP=1
+cmake -B build_artifacts -D USEARCH_BUILD_SHARED=1
 cmake --build build_artifacts --config Release -j
 ```
 
-Then, on Windows, copy the library to the CSharp project and run the tests:
+Then, on Windows, copy the library to the CSharp project and run the tests.
+The binding imports `libusearch_shared`, which .NET probes for verbatim while MSVC emits no `lib` prefix, so the destination keeps the name the import expects:
 
 ```sh
 mkdir -p ".\csharp\lib\runtimes\win-x64\native"
-cp ".\build_artifacts\libusearch_c.dll" ".\csharp\lib\runtimes\win-x64\native"
-cp ".\build_artifacts\numkong.dll" ".\csharp\lib\runtimes\win-x64\native"
+cp ".\build_artifacts\usearch_shared.dll" ".\csharp\lib\runtimes\win-x64\native\libusearch_shared.dll"
 cd csharp
 dotnet test -c Debug --logger "console;verbosity=detailed"
 dotnet test -c Release
@@ -494,11 +763,9 @@ On Linux, the process is similar:
 
 ```sh
 mkdir -p "csharp/lib/runtimes/linux-x64/native" # for x86
-cp "build_artifacts/libusearch_c.so" "csharp/lib/runtimes/linux-x64/native" # for x86
-cp "build_artifacts/numkong/libnumkong.so" "csharp/lib/runtimes/linux-x64/native" # for x86
+cp "build_artifacts/libusearch_shared.so" "csharp/lib/runtimes/linux-x64/native" # for x86
 mkdir -p "csharp/lib/runtimes/linux-arm64/native" # for ARM
-cp "build_artifacts/libusearch_c.so" "csharp/lib/runtimes/linux-arm64/native" # for ARM
-cp "build_artifacts/numkong/libnumkong.so" "csharp/lib/runtimes/linux-arm64/native" # for ARM
+cp "build_artifacts/libusearch_shared.so" "csharp/lib/runtimes/linux-arm64/native" # for ARM
 cd csharp
 dotnet test -c Debug --logger "console;verbosity=detailed"
 dotnet test -c Release
@@ -508,54 +775,78 @@ On macOS with Arm-based chips:
 
 ```sh
 mkdir -p "csharp/lib/runtimes/osx-arm64/native"
-cp "build_artifacts/libusearch_c.dylib" "csharp/lib/runtimes/osx-arm64/native"
+cp "build_artifacts/libusearch_shared.dylib" "csharp/lib/runtimes/osx-arm64/native"
 cd csharp
 dotnet test -c Debug --logger "console;verbosity=detailed"
 dotnet test -c Release
 ```
 
-
 ## Wolfram
+
+USearch reaches the Wolfram Language through LibraryLink, whose boundary is `wolfram/lib.c`.
+It builds from the repository root, and `USEARCH_WOLFRAM_PATH` names the Mathematica installation when it is not in the default place.
 
 ```sh
 brew install --cask wolfram-engine
+
+cmake -B build_release -D USEARCH_DENSE_DTYPES=11 -D USEARCH_BUILD_WOLFRAM=1 \
+    -D USEARCH_WOLFRAM_PATH=/usr/local/Wolfram/Mathematica
+cmake --build build_release --config Release --target usearch_wolfram
+
+wolframscript -file wolfram/Test.wls
 ```
 
-## Docker
-
-```sh
-docker build -t unum/usearch . && docker run unum/usearch
-```
-
-For multi-architecture builds and publications:
-
-```sh
-version=$(cat VERSION)
-docker buildx create --use &&
-    docker login &&
-    docker buildx build \
-        --platform "linux/amd64,linux/arm64" \
-        --build-arg version=$version \
-        --file Dockerfile \
-        --tag unum/usearch:$version \
-        --tag unum/usearch:latest \
-        --push .
-```
+It links the C interface as an archive, so what Wolfram loads is one file, and it is the only target here without a `lib` prefix — Wolfram finds a library in `LibraryResources/$SystemID` by its bare name.
 
 ## WebAssembly
 
-```sh
-export WASI_VERSION=21
-export WASI_VERSION_FULL=${WASI_VERSION}.0
-wget https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VERSION}/wasi-sdk-${WASI_VERSION_FULL}-linux.tar.gz
-tar xvf wasi-sdk-${WASI_VERSION_FULL}-linux.tar.gz
-```
-
-After the installation, we can pass WASI SDK to CMake as a new toolchain:
+The WASI build uses the same module shape as the Emscripten `wasm32_v128_k` build, but for standalone runtimes and for the Rust crate's `wasm32-wasip1` target.
+Unpack a [WASI SDK release](https://github.com/WebAssembly/wasi-sdk/releases) and point `WASI_SDK_PATH` at it; `cmake/toolchain-wasm32-wasi.cmake` names the compilers, the sysroot and the SIMD tier from there:
 
 ```sh
-cmake -DCMAKE_TOOLCHAIN_FILE=${WASI_SDK_PATH}/share/cmake/wasi-sdk.cmake .
+export WASI_SDK_PATH=/opt/wasi-sdk-34.0-x86_64-linux
+cmake -B build_wasm32_wasi -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-wasi.cmake -DUSEARCH_BUILD_SHARED=1 -DUSEARCH_BUILD_TEST=1
+cmake --build build_wasm32_wasi --target usearch_static usearch_test_c
+ctest --test-dir build_wasm32_wasi -R '^usearch_test_c$'
 ```
+
+`ctest` runs the module under Wasmtime when it is on the path.
+The Rust crate hands CMake the same toolchain file on its own, so `cargo build --target wasm32-wasip1` needs only `WASI_SDK_PATH`.
+
+## Documentation
+
+unum.cloud renders the reference from a symbol bundle that every release carries as `usearch_docs_<version>.tar.gz`.
+A function's `@par Statuses:` block lists only its contract statuses, the conditions the caller controls or can observe, since the status enum documents once which categories any allocating, device-binding, file-touching or cancellable verb may also return.
+The bundle holds each binding's own tool output: Doxygen XML for C, C++, Java and C#, griffe for Python, rustdoc JSON, a Swift symbol graph and `mojo doc`, plus the sources of the rest:
+
+```sh
+.github/scripts/build-docs.sh # writes build/usearch_docs_<version>.tar.gz
+```
+
+It needs Doxygen, `griffe`, the Rust toolchain the script names, Swift and Mojo on the path.
+Swift typechecks against NumKong's module from the `numkong` submodule, or from `FETCHCONTENT_SOURCE_DIR_NUMKONG`.
+
+## Commits
+
+`.githooks/commit-msg` checks every message:
+
+- The title reads `<Verb>: <Summary>`, where the verb is one of `Add`, `Break`, `Chore`, `Docs`, `Fix`, `Improve` or `Make`.
+- The summary opens with a capital letter, unless it opens with a code identifier, which keeps its own case.
+- The title runs to at most 80 characters, and a body line to at most 100 columns, unless it holds a URL or is indented code.
+- The message carries no AI-assistant attribution, since authorship is the human who committed.
+
+Git's merge, `fixup!` and `squash!` titles are exempt from the title rules.
+A `Release: vX.Y.Z` title is exempt too, but its commit must stamp every version site, and no other commit may change `VERSION`.
+`.githooks/pre-commit` formats and judges the staged lines, and `.githooks/selftest` runs both hooks against their fixtures.
+On a pull request, `.github/scripts/check-commits.sh` replays `commit-msg` over every commit and runs `pre-commit` over the whole range.
+
+## Releases
+
+`.github/scripts/mint-release.sh X.Y.Z` cuts a release from a clean checkout of the branch it ships.
+It builds the Swift binaries for that version, stamps every version site and the binaries' checksums, and commits `Release: vX.Y.Z`.
+`.github/scripts/check-release.sh` then checks that commit, even in a clone where `core.hooksPath` is unset, before the script tags it and pushes both.
+Then it publishes the GitHub release with the binaries attached, marking `X.Y.Z-rc.N` candidates as prereleases.
+Publishing starts every `release-<binding>.yml` at once, and each runs `check-release.sh` before it builds anything, so each registry trusts only its own binding's file.
 
 ## Working on Sub-Modules
 

@@ -1,0 +1,1678 @@
+// Tests for the boundary, not for the engine behind it.
+//
+// File: golang/dense_index_test.go
+// Author: Ash Vardanian
+// Date: August 16, 2026
+
+// The boundary is struct layouts across an anonymous union, sixteen-byte keys reinterpreted in
+// place, stride arithmetic, handle ownership, and the pins and handles a deferred call keeps
+// until it is final.
+//
+// Run under `go test -race` with `GODEBUG=cgocheck=1`, which covers the memory-safety surface
+// no assertion here can reach.
+
+package usearch
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"math/rand"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"unsafe"
+)
+
+// region: Helpers
+
+const seed = 42
+
+// seededRows returns deterministic unit-length rows, so inner, angular and euclidean rank
+// alike and near-parallel rows stop deciding top-1 by float noise. Each value is one a bf16
+// holds exactly, so a bf16 index hands back the very rows it took.
+func seededRows(rows, dimensions uint) []float32 {
+	generator := rand.New(rand.NewSource(seed))
+	slab := make([]float32, rows*dimensions)
+	for row := uint(0); row < rows; row++ {
+		values := slab[row*dimensions : (row+1)*dimensions]
+		magnitude := float64(0)
+		for position := range values {
+			values[position] = float32(generator.NormFloat64())
+			magnitude += float64(values[position]) * float64(values[position])
+		}
+		magnitude = math.Sqrt(magnitude)
+		for position := range values {
+			values[position] = math.Float32frombits(uint32(bfloat16Of(values[position]/float32(magnitude))) << 16)
+		}
+	}
+	return slab
+}
+
+// bfloat16Of rounds a value to the nearest bf16, ties to even.
+func bfloat16Of(value float32) BFloat16 {
+	bits := math.Float32bits(value)
+	return BFloat16((bits + 0x7FFF + (bits>>16)&1) >> 16)
+}
+
+// sequentialKeys names entries one through count.
+func sequentialKeys(count uint) []Key {
+	keys := make([]Key, count)
+	for row := uint(0); row < count; row++ {
+		keys[row] = KeyFromUint64(uint64(row) + 1)
+	}
+	return keys
+}
+
+// pool spawns the executor every fanned-out verb runs on; the engine derives none.
+func pool(t *testing.T) *Executor {
+	t.Helper()
+	executor, err := ExecutorForRam(nil, CPUClassUnknown, 2)
+	if err != nil {
+		t.Fatalf("the executor must spawn: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := executor.Close(); err != nil {
+			t.Errorf("the executor must close: %v", err)
+		}
+	})
+	return executor
+}
+
+// newArena makes an arena for calls on executor and registers its release.
+func newArena(t *testing.T, executor *Executor) *Arena {
+	t.Helper()
+	arena, err := NewArena(executor)
+	if err != nil {
+		t.Fatalf("the arena must be made: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := arena.Close(); err != nil {
+			t.Errorf("the arena must close: %v", err)
+		}
+	})
+	return arena
+}
+
+// newIndex builds a reserved index and registers its release, skipping a quantization this
+// build's USEARCH_DENSE_DTYPES left out.
+func newIndex(t *testing.T, options DenseOptions, capacity uint) *DenseIndex {
+	t.Helper()
+	index, err := DenseInitRam(options, nil)
+	if errors.Is(err, StatusUnsupported) {
+		t.Skipf("this build leaves %s out", options.Quantization)
+	}
+	if err != nil {
+		t.Fatalf("the index must initialize: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := index.Close(); err != nil {
+			t.Errorf("the index must close: %v", err)
+		}
+	})
+	if err := index.Reserve(capacity); err != nil {
+		t.Fatalf("the reservation must succeed: %v", err)
+	}
+	return index
+}
+
+// angularBF16 is the geometry most tests want.
+func angularBF16(dimensions uint) DenseOptions {
+	options := DefaultDenseOptions()
+	options.Dimensions = dimensions
+	return options
+}
+
+// populated fills a fresh index with unit vectors named one through count.
+func populated(t *testing.T, options DenseOptions, count uint) (*DenseIndex, []Key, []float32) {
+	t.Helper()
+	index := newIndex(t, options, count)
+	keys := sequentialKeys(count)
+	slab := seededRows(count, options.Dimensions)
+	if err := index.On(pool(t)).Insert(keys, RowsOf(slab, options.Dimensions), nil); err != nil {
+		t.Fatalf("the batch must insert: %v", err)
+	}
+	return index, keys, slab
+}
+
+// searchOne runs one query and reports how many matches came back.
+func searchOne(t *testing.T, index *DenseIndex, query []float32, dimensions uint) uint {
+	t.Helper()
+	matches, err := index.On(pool(t)).Search(RowsOf(query, dimensions), 1, newArena(t, nil), nil)
+	if err != nil {
+		t.Fatalf("the search must run: %v", err)
+	}
+	keys, _, err := matches.Query(0)
+	if err != nil {
+		t.Fatalf("the matches must read: %v", err)
+	}
+	return uint(len(keys))
+}
+
+func nearly(left, right, tolerance float64) bool { return math.Abs(left-right) <= tolerance }
+
+// endregion: Helpers
+
+// region: Keys
+
+func TestKeysRenderAndParse(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		key      Key
+		rendered string
+	}{
+		{"nil", NilKey, "00000000-0000-0000-0000-000000000000"},
+		{"integer", KeyFromUint64(42), "00000000-0000-0000-0000-00000000002a"},
+		{"half word", KeyFromUint64(1 << 32), "00000000-0000-0000-0000-000100000000"},
+		{"widest integer", KeyFromUint64(^uint64(0)), "00000000-0000-0000-ffff-ffffffffffff"},
+		{
+			"every byte",
+			Key{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
+			"00112233-4455-6677-8899-aabbccddeeff",
+		},
+	}
+
+	for _, single := range cases {
+		t.Run(single.name, func(t *testing.T) {
+			t.Parallel()
+			if rendered := single.key.String(); rendered != single.rendered {
+				t.Fatalf("rendered as %q, wanted %q", rendered, single.rendered)
+			}
+			if parsed, err := ParseKey(single.rendered); err != nil || parsed != single.key {
+				t.Fatalf("%q parsed as %v: %v", single.rendered, parsed, err)
+			}
+		})
+	}
+}
+
+// Dashes are cosmetic separators rather than field boundaries, and either case reads the same.
+func TestKeysParseLeniently(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"0000000000000000000000000000002a",
+		"00000000-0000-0000-0000-00000000002A",
+		"0-0-00000000000000000000000000002a",
+	} {
+		t.Run(text, func(t *testing.T) {
+			t.Parallel()
+			if parsed, err := ParseKey(text); err != nil || parsed != KeyFromUint64(42) {
+				t.Fatalf("parsed as %v: %v", parsed, err)
+			}
+		})
+	}
+}
+
+func TestKeysRejectMalformedRenderings(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ name, text string }{
+		{"empty", ""},
+		{"far too short", "abc"},
+		{"one digit short", "00000000-0000-0000-0000-00000000002"},
+		{"one digit long", "00000000-0000-0000-0000-00000000002ab"},
+		{"not hexadecimal", "00000000-0000-0000-0000-00000000002g"},
+	}
+
+	for _, single := range cases {
+		t.Run(single.name, func(t *testing.T) {
+			t.Parallel()
+			if key, err := ParseKey(single.text); !errors.Is(err, StatusMalformed) || key != NilKey {
+				t.Errorf("reported %v and %v", err, key)
+			}
+		})
+	}
+}
+
+func TestKeysCarryTheirIntegerIdentity(t *testing.T) {
+	t.Parallel()
+	for _, value := range []uint64{0, 42, 1 << 32, ^uint64(0)} {
+		recovered, integral := KeyFromUint64(value).Uint64()
+		if !integral || recovered != value {
+			t.Errorf("%d recovered as %d, integral %v", value, recovered, integral)
+		}
+	}
+
+	var wide Key
+	wide[0] = 1
+	if _, integral := wide.Uint64(); integral {
+		t.Error("a key with high bytes set must report no integer identity")
+	}
+}
+
+// The text interfaces are what carries a key through a JSON document.
+func TestKeysCrossJSONAsTheirRendering(t *testing.T) {
+	t.Parallel()
+	type record struct {
+		Key Key `json:"key"`
+	}
+	encoded, err := json.Marshal(record{Key: KeyFromUint64(42)})
+	if err != nil {
+		t.Fatalf("the key must marshal: %v", err)
+	}
+	if string(encoded) != `{"key":"00000000-0000-0000-0000-00000000002a"}` {
+		t.Fatalf("the key marshalled as %s", encoded)
+	}
+	var decoded record
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("the key must unmarshal: %v", err)
+	}
+	if decoded.Key != KeyFromUint64(42) {
+		t.Fatalf("%s decoded as %v", encoded, decoded.Key)
+	}
+	if err := json.Unmarshal([]byte(`{"key":"not-a-key"}`), &decoded); !errors.Is(err, StatusMalformed) {
+		t.Errorf("a malformed document reported %v", err)
+	}
+}
+
+// endregion: Keys
+
+// region: Enumerations
+
+// The one place the Go enum values are checked against the C name tables: a renumbered constant
+// reaches the library as a different kind, and is spelled wrong here and nowhere else.
+func TestEnumeratorsSpellTheLibrarysNames(t *testing.T) {
+	t.Parallel()
+	for _, single := range []struct {
+		value    interface{ String() string }
+		spelling string
+	}{
+		{StatusDeferred, "deferred"},
+		{StatusShapeMismatch, "shape-mismatch"},
+		{StatusInvalidArgument, "invalid-argument"},
+		{Status(4242), "unrecognized"},
+		{MoodParked, "parked"},
+		{MoodSpinning, "spinning"},
+		{ResidencyVram, "vram"},
+		{TraversalScan, "scan"},
+		{ScalarBF16, "bf16"},
+		{ScalarU1x8, "u1x8"},
+		{ScalarI32, "i32"},
+		{DenseMetricInner, "inner"},
+		{DenseMetricJaccard, "jaccard"},
+	} {
+		if spelled := single.value.String(); spelled != single.spelling {
+			t.Errorf("spelled %q, wanted %q", spelled, single.spelling)
+		}
+	}
+
+	// A status is the errors.Is target every failure unwraps to.
+	failure := error(fail(StatusReadOnly, "a view"))
+	if !errors.Is(failure, StatusReadOnly) || errors.Is(failure, StatusIO) {
+		t.Errorf("%v matched the wrong status", failure)
+	}
+}
+
+// endregion: Enumerations
+
+// region: Row Views
+
+func TestMatrixViewsDeriveTheirShape(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		matrix     RowsView
+		rows       uint
+		dimensions uint
+		stride     uint
+		scalar     Scalar
+	}{
+		{"f32", RowsOf(make([]float32, 6*4), 4), 6, 4, 16, ScalarF32},
+		{"f64", RowsOf(make([]float64, 6*4), 4), 6, 4, 32, ScalarF64},
+		{"i8", RowsOf(make([]int8, 6*4), 4), 6, 4, 4, ScalarI8},
+		{"bf16", RowsOf(make([]BFloat16, 6*4), 4), 6, 4, 8, ScalarBF16},
+		// Sub-byte kinds count logical dimensions: sixteen bits are two bytes per row.
+		{"u1x8", RowsOf(make([]U1x8Scalar, 8), 16), 4, 16, 2, ScalarU1x8},
+		{"u4x2", RowsOf(make([]U4x2Scalar, 8), 4), 4, 4, 2, ScalarU4x2},
+		// A pitch wider than the row - the padded layout a mapped dataset arrives in.
+		{"padded", StridedRowsOf(make([]float32, 3*8), 3, 4, 8*4), 3, 4, 32, ScalarF32},
+	}
+
+	for _, single := range cases {
+		t.Run(single.name, func(t *testing.T) {
+			t.Parallel()
+			if single.matrix.Rows() != single.rows {
+				t.Errorf("counted %d rows, wanted %d", single.matrix.Rows(), single.rows)
+			}
+			if single.matrix.Dimensions() != single.dimensions {
+				t.Errorf("reported %d dimensions, wanted %d", single.matrix.Dimensions(), single.dimensions)
+			}
+			if single.matrix.Stride() != single.stride {
+				t.Errorf("reported a stride of %d, wanted %d", single.matrix.Stride(), single.stride)
+			}
+			if single.matrix.Scalar() != single.scalar {
+				t.Errorf("reported the %v kind, wanted %v", single.matrix.Scalar(), single.scalar)
+			}
+		})
+	}
+}
+
+func TestMatrixViewsRejectBadShapes(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		build func()
+	}{
+		{"zero width", func() { RowsOf(make([]float32, 4), 0) }},
+		{"partial row", func() { RowsOf(make([]float32, 5), 4) }},
+		{"split value", func() { RowsOf(make([]U1x8Scalar, 4), 4) }},
+		{"stride under row", func() { StridedRowsOf(make([]float32, 8), 2, 4, 8) }},
+		{"rows overrun", func() { StridedRowsOf(make([]float32, 8), 4, 4, 16) }},
+	}
+
+	for _, single := range cases {
+		t.Run(single.name, func(t *testing.T) {
+			t.Parallel()
+			defer func() {
+				if recover() == nil {
+					t.Fatal("a caller's arithmetic mistake must panic")
+				}
+			}()
+			single.build()
+		})
+	}
+}
+
+// endregion: Row Views
+
+// region: Results
+
+// A view reads its arena only while that arena still holds the call that wrote it: the next call
+// given the arena, or its Close, retires the view, while a call refused as contended rewinds nothing.
+func TestViewsRefuseTheirArenasLaterCalls(t *testing.T) {
+	t.Parallel()
+	const dimensions = 4
+	index, keys, slab := populated(t, angularBF16(dimensions), 3)
+	arena, other := newArena(t, nil), newArena(t, nil)
+
+	first, err := index.Get(keys[0], ScalarF32, arena)
+	if err != nil {
+		t.Fatalf("the first row must come back: %v", err)
+	}
+	if _, err := index.Get(keys[1], ScalarF32, other); err != nil {
+		t.Fatalf("another arena must serve: %v", err)
+	}
+	if values, err := DenseValues[float32](first); err != nil || !slices.Equal(values, slab[:dimensions]) {
+		t.Fatalf("a call on another arena disturbed the view: %v, %v", values, err)
+	}
+	second, err := index.Get(keys[2], ScalarF32, arena)
+	if err != nil {
+		t.Fatalf("the rewound arena must serve: %v", err)
+	}
+	if first.raw.data != second.raw.data {
+		t.Error("a rewound arena must land the next rows where the last ones were")
+	}
+	if _, err := DenseValues[float32](first); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a view over a rewound arena read with %v", err)
+	}
+
+	// A deferred call borrows its arena until final, so a call contending for it rewinds nothing.
+	executor := pool(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enter sync.Once
+	held := index.Deferred(executor).Search(RowsOf(slab[:dimensions], dimensions), 2, arena,
+		&DenseSearchConfig{Predicate: func(Key) bool { enter.Do(func() { close(entered) }); <-release; return true }})
+	<-entered // the predicate runs only once the body has claimed the arena
+	if _, err := index.Get(keys[0], ScalarF32, arena); !errors.Is(err, StatusContended) {
+		t.Errorf("a call on a held arena reported %v", err)
+	}
+	close(release)
+	matches, err := held.Wait()
+	if err != nil {
+		t.Fatalf("the holding call must succeed: %v", err)
+	}
+	if found, _, err := matches.Query(0); err != nil || len(found) != 2 {
+		t.Fatalf("the holding call's view read %d matches: %v", len(found), err)
+	}
+	if _, err := DenseValues[float32](second); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a view retired by a deferred call read with %v", err)
+	}
+
+	if err := arena.Close(); err != nil {
+		t.Fatalf("the arena must close: %v", err)
+	}
+	if _, _, err := matches.Query(0); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a view over a closed arena read with %v", err)
+	}
+	for name, refused := range map[string]*Arena{"closed": arena, "nil": nil} {
+		if _, err := index.Get(keys[0], ScalarF32, refused); !errors.Is(err, StatusInvalidArgument) {
+			t.Errorf("a %s arena served with %v", name, err)
+		}
+	}
+	if _, _, err := (MatchesView{}).Query(0); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a view no call wrote read with %v", err)
+	}
+	if description, err := other.Describe(); err != nil || description != (ArenaDescription{ResidencyRam, 0}) {
+		t.Errorf("a host arena described itself as %+v: %v", description, err)
+	}
+}
+
+// endregion: Results
+
+// region: Lifecycle
+
+func TestClosingTwiceIsHarmless(t *testing.T) {
+	t.Parallel()
+	index, err := DenseInitRam(angularBF16(16), nil)
+	if err != nil {
+		t.Fatalf("the index must initialize: %v", err)
+	}
+
+	if err := index.Close(); err != nil {
+		t.Fatalf("the first release must succeed: %v", err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatalf("the second release must be a no-op: %v", err)
+	}
+	if _, err := index.Describe(); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a released handle reported %v", err)
+	}
+	call := index.Deferred(nil).Describe()
+	if call.Status() != StatusUninitialized {
+		t.Errorf("a released handle submitted with %v", call.Status())
+	}
+	if err := call.Close(); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a released handle's call closed with %v", err)
+	}
+
+	var absent *DenseIndex
+	if err := absent.Close(); err != nil {
+		t.Errorf("a nil handle closed with %v", err)
+	}
+	if _, err := absent.On(nil).Describe(); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a nil handle reported %v", err)
+	}
+}
+
+// One constructor per residency, each reading only what its own hardware has - the VRAM one drives
+// a stream per device from the calling thread and takes no thread count.
+//
+// Whether a build carries the accelerator and block backends decides the outcome, so what is
+// asserted is the invariant either way: a constructor hands back an executor or a failure, never
+// both and never neither.
+func TestExecutorConstructorsTakeOnlyWhatTheirResidencyHas(t *testing.T) {
+	t.Parallel()
+	memory, err := ExecutorForRam(nil, CPUClassUnknown, 2)
+	if err != nil {
+		t.Fatalf("the RAM executor must spawn: %v", err)
+	}
+	defer memory.Close()
+
+	devices, err := ExecutorForVram(nil, GPUClassUnknown, nil, 0)
+	if (devices == nil) == (err == nil) {
+		t.Errorf("the VRAM constructor answered with %v and %v", devices, err)
+	}
+	devices.Close()
+
+	drives, err := ExecutorForNvme(nil, CPUClassUnknown, 2)
+	if (drives == nil) == (err == nil) {
+		t.Errorf("the NVMe constructor answered with %v and %v", drives, err)
+	}
+	drives.Close()
+
+	if _, err := ExecutorForVram([]int32{0}, GPUClassUnknown, make([]unsafe.Pointer, 2), 0); !errors.Is(err, StatusShapeMismatch) {
+		t.Errorf("a stream list of the wrong length reported %v", err)
+	}
+	// The stub has no NVMe residency, so it refuses before looking for the file.
+	if _, err := DenseViewNvme(filepath.Join(t.TempDir(), "absent.safegraphs"), nil); !errors.Is(err, StatusIO) &&
+		!errors.Is(err, StatusUnsupported) {
+		t.Errorf("an NVMe view of an absent checkpoint reported %v", err)
+	}
+}
+
+// An executor outlives no verb that names it, so every door refuses a closed one rather than
+// handing the library a dangling handle, while a nil one runs the call on the calling goroutine.
+func TestExecutorRefusesUseAfterClose(t *testing.T) {
+	t.Parallel()
+	index := newIndex(t, angularBF16(4), 4)
+	executor, err := ExecutorForRam(nil, CPUClassUnknown, 2)
+	if err != nil {
+		t.Fatalf("the executor must spawn: %v", err)
+	}
+	if err := executor.Drain(MoodSpinning); err != nil {
+		t.Fatalf("a live executor must drain: %v", err)
+	}
+
+	if err := executor.Close(); err != nil {
+		t.Fatalf("the first release must succeed: %v", err)
+	}
+	if err := executor.Close(); err != nil {
+		t.Fatalf("the second release must be a no-op: %v", err)
+	}
+	if err := executor.Drain(MoodParked); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a released executor drained with %v", err)
+	}
+
+	slab := seededRows(1, 4)
+	if err := index.On(executor).Insert(sequentialKeys(1), RowsOf(slab, 4), nil); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a released executor inserted with %v", err)
+	}
+	if _, err := index.On(executor).Get(KeyFromUint64(1), ScalarF64, newArena(t, nil)); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a released executor exported with %v", err)
+	}
+	if _, err := DenseLoadRam("index.safegraphs", &DenseLoadRamConfig{Executor: executor}); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a released executor loaded with %v", err)
+	}
+	if _, err := NewArena(executor); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a released executor made an arena with %v", err)
+	}
+	if err := index.Insert(sequentialKeys(1), RowsOf(slab, 4), nil); err != nil {
+		t.Errorf("the index must insert on the calling goroutine: %v", err)
+	}
+}
+
+// endregion: Lifecycle
+
+// region: Ingest & Retrieval
+
+// The bytes that come back are what proves every stride, scalar kind, and base pointer right;
+// a count alone would pass with all three wrong.
+func TestInsertsAndGetsVectorsIntact(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	index, keys, slab := populated(t, angularBF16(dimensions), 4)
+
+	// A padded pitch is the layout a mapped dataset arrives in; the rows come back packed.
+	const pitch = 16
+	padded := make([]float32, pitch)
+	copy(padded, slab[2*dimensions:3*dimensions])
+	if err := index.Insert([]Key{keys[1]}, StridedRowsOf(padded, 1, dimensions, pitch*4), nil); err != nil {
+		t.Fatalf("a padded row must insert: %v", err)
+	}
+	if counted, err := index.Count(keys[1]); err != nil || counted != 2 {
+		t.Fatalf("the probe counted %d entries: %v", counted, err)
+	}
+	if held, err := index.Contains(KeyFromUint64(999)); err != nil || held {
+		t.Fatalf("an absent key reported %v: %v", held, err)
+	}
+	arena := newArena(t, nil)
+	vectors, err := index.On(pool(t)).Get(keys[1], ScalarF32, arena)
+	if err != nil {
+		t.Fatalf("the rows must come back: %v", err)
+	}
+	if vectors.Rows() != 2 || vectors.Stride() != dimensions*4 || vectors.Columns() != dimensions || vectors.Scalar() != ScalarF32 {
+		t.Fatalf("the key exported %d rows of %d at a stride of %d", vectors.Rows(), vectors.Columns(), vectors.Stride())
+	}
+	restored, err := DenseValues[float32](vectors)
+	if err != nil {
+		t.Fatalf("the rows must read: %v", err)
+	}
+	expected := append(slices.Clone(slab[dimensions:2*dimensions]), padded[:dimensions]...)
+	for position, value := range restored {
+		if !nearly(float64(value), float64(expected[position]), 1e-6) {
+			t.Fatalf("value %d came back as %v, not %v", position, value, expected[position])
+		}
+	}
+	if _, err := DenseValues[float64](vectors); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("rows read as another scalar type reported %v", err)
+	}
+
+	// Sub-byte kinds export at the stride the library reports, not one this side derives.
+	packed, err := index.Get(keys[0], ScalarU1x8, arena)
+	if err != nil || packed.Rows() != 1 || packed.Stride() != dimensions/8 {
+		t.Fatalf("a packed export spans %d rows at a stride of %d: %v", packed.Rows(), packed.Stride(), err)
+	}
+	if values, err := DenseValues[U1x8Scalar](packed); err != nil || len(values) != 1 {
+		t.Fatalf("a packed export read %d values: %v", len(values), err)
+	}
+
+	absent, err := index.Get(KeyFromUint64(999), ScalarF32, arena)
+	if err != nil || absent.Rows() != 0 {
+		t.Fatalf("an absent key exported %d rows: %v", absent.Rows(), err)
+	}
+	if values, err := DenseValues[float32](absent); err != nil || len(values) != 0 {
+		t.Fatalf("an absent key read %d values: %v", len(values), err)
+	}
+}
+
+// Products land ragged, so the offsets the library writes beside them are what split them by left row.
+func TestMultiplyLandsEveryRowsPairs(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	options := angularBF16(dimensions)
+	options.Metric = DenseMetricInner
+	index, _, slab := populated(t, options, 16)
+	arena := newArena(t, nil)
+
+	var stats DenseTraversalStats
+	products, err := index.On(pool(t)).Multiply(RowsOf(slab[:3*dimensions], dimensions), arena,
+		&DenseMultiplyConfig{Wanted: 4, Stats: &stats})
+	if err != nil {
+		t.Fatalf("the product must resolve: %v", err)
+	}
+	if products.Queries() != 3 || products.Required() < 3*4 {
+		t.Fatalf("the product spans %d rows of %d pairs", products.Queries(), products.Required())
+	}
+	for row := uint(0); row < products.Queries(); row++ {
+		if keys, scores, err := products.Query(row); err != nil || len(keys) != 4 || len(scores) != 4 {
+			t.Errorf("row %d kept %d pairs: %v", row, len(keys), err)
+		}
+	}
+	if _, _, err := products.Query(3); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a row past the end reported %v", err)
+	}
+
+	angular, _, _ := populated(t, angularBF16(dimensions), 4)
+	failed, err := angular.Multiply(RowsOf(slab[:dimensions], dimensions), arena, nil)
+	if !errors.Is(err, StatusConfigMismatch) {
+		t.Errorf("a product over distances reported %v", err)
+	}
+	if failed.Queries() != 0 {
+		t.Errorf("a failed product spans %d rows", failed.Queries())
+	}
+}
+
+// A cursor takes the row width from the index, so the rows it lands must be the ones inserted, in
+// the scalar kind the caller asked for.
+func TestCursorsWalkEveryEntryOnce(t *testing.T) {
+	t.Parallel()
+	const dimensions = 4
+	const count = 5
+	index, keys, _ := populated(t, angularBF16(dimensions), count)
+	arena := newArena(t, nil)
+
+	cursor, err := index.On(pool(t)).Cursor()
+	if err != nil {
+		t.Fatalf("the cursor must open: %v", err)
+	}
+	defer cursor.Close()
+	walked := make([]Key, 0, count)
+	for {
+		batch, err := cursor.NextLinks(2, arena)
+		if err != nil {
+			t.Fatalf("the cursor must pull: %v", err)
+		}
+		if batch.Written() == 0 {
+			break
+		}
+		pulled, err := batch.Keys()
+		if err != nil {
+			t.Fatalf("the keys must read: %v", err)
+		}
+		for entry := range pulled {
+			if _, err := batch.Links(uint(entry)); err != nil {
+				t.Fatalf("the links must read: %v", err)
+			}
+		}
+		walked = append(walked, pulled...)
+	}
+	if !slices.Equal(walked, keys) {
+		t.Fatalf("the cursor walked %v", walked)
+	}
+
+	keysOnly, err := index.Cursor()
+	if err != nil {
+		t.Fatalf("a keys-only cursor must open: %v", err)
+	}
+	defer keysOnly.Close()
+	batch, err := keysOnly.NextKeys(count+1, arena)
+	if err != nil || batch.Written() != count {
+		t.Errorf("a keys-only pull wrote %d keys: %v", batch.Written(), err)
+	}
+	if _, err := batch.Links(0); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a keys-only pull answered links with %v", err)
+	}
+	if err := keysOnly.Close(); err != nil {
+		t.Fatalf("the cursor must close: %v", err)
+	}
+	if _, err := keysOnly.NextKeys(2, arena); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a closed cursor pulled with %v", err)
+	}
+}
+
+// A stream pulls one query of a search at a time, so its first pull is the nearest match.
+func TestSearchStreamsYieldNearestFirst(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	index, keys, slab := populated(t, angularBF16(dimensions), 6)
+	arena := newArena(t, nil)
+
+	if _, err := index.SearchStream(RowsOf(slab[:2*dimensions], dimensions), nil); !errors.Is(err, StatusShapeMismatch) {
+		t.Errorf("a two-row stream opened with %v", err)
+	}
+	stream, err := index.SearchStream(RowsOf(slab[:dimensions], dimensions), nil)
+	if errors.Is(err, StatusUnsupported) {
+		t.Skip("this build streams no residency")
+	}
+	if err != nil {
+		t.Fatalf("the stream must open: %v", err)
+	}
+	defer stream.Close()
+	total := 0
+	for {
+		matches, err := stream.Next(4, arena)
+		if err != nil {
+			t.Fatalf("the stream must pull: %v", err)
+		}
+		found, _, err := matches.Query(0)
+		if err != nil {
+			t.Fatalf("the pull must read: %v", err)
+		}
+		if len(found) == 0 {
+			break
+		}
+		if total == 0 && found[0] != keys[0] {
+			t.Errorf("the stream opened with %v", found[0])
+		}
+		total += len(found)
+	}
+	if total != 6 {
+		t.Errorf("the stream yielded %d of 6 entries", total)
+	}
+}
+
+// endregion: Ingest & Retrieval
+
+// region: Shape Rejection
+
+// The keys-to-rows, documents-to-rows and carry-to-queries guards are this binding's, since each
+// call has one count and C pointers carry no lengths; widths cross untouched and come back refused
+// by the library.
+func TestRejectsMalformedShapes(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	options := angularBF16(dimensions)
+	options.Metric = DenseMetricInner
+	index, _, slab := populated(t, options, 4)
+	on := index.On(pool(t))
+	arena := newArena(t, nil)
+	queries := RowsOf(slab[:2*dimensions], dimensions)
+	narrow := make([]float32, dimensions/2)
+
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"more rows than keys", func() error {
+			return on.Insert(sequentialKeys(1), RowsOf(slab, dimensions), nil)
+		}},
+		{"rows of the wrong width", func() error {
+			return on.Insert(sequentialKeys(1), RowsOf(narrow, dimensions/2), nil)
+		}},
+		{"queries of the wrong width", func() error {
+			_, err := on.Search(RowsOf(narrow, dimensions/2), 4, arena, nil)
+			return err
+		}},
+		{"queries that do not divide into documents", func() error {
+			_, err := on.Maxsim(queries, 3, 4, arena, nil)
+			return err
+		}},
+		{"documents of no rows", func() error {
+			_, err := on.Maxsim(queries, 0, 4, arena, nil)
+			return err
+		}},
+		{"a carry shorter than the queries", func() error {
+			lookup := ValueLookup{Values: RowsOf(slab, dimensions), Row: func(Key) (uint, bool) { return 0, true }}
+			_, err := on.Attend(queries, lookup, arena, &DenseAttendConfig{Carry: make([]DenseSoftmaxState, 1)})
+			return err
+		}},
+	}
+
+	for _, single := range cases {
+		t.Run(single.name, func(t *testing.T) {
+			if err := single.run(); !errors.Is(err, StatusShapeMismatch) {
+				t.Errorf("reported %v", err)
+			}
+		})
+	}
+}
+
+// endregion: Shape Rejection
+
+// region: Search
+
+// A batch is where the output row pitch earns its keep: every query's slice must land in its own
+// row, and the three positional size_t fields of the telemetry must land in theirs.
+func TestBatchSearchFillsEveryQuery(t *testing.T) {
+	t.Parallel()
+	const (
+		dimensions = 64
+		count      = 256
+		queries    = 8
+		wanted     = 5
+	)
+	index, _, slab := populated(t, angularBF16(dimensions), count)
+
+	var stats DenseTraversalStats
+	outputs, err := index.On(pool(t)).Search(RowsOf(slab[:queries*dimensions], dimensions), wanted, newArena(t, nil),
+		&DenseSearchConfig{Stats: &stats})
+	if err != nil {
+		t.Fatalf("the batch must resolve: %v", err)
+	}
+	if outputs.Queries() != queries || outputs.Columns() != wanted {
+		t.Fatalf("the outputs describe %d queries of %d", outputs.Queries(), outputs.Columns())
+	}
+	for query := uint(0); query < queries; query++ {
+		found, distances, err := outputs.Query(query)
+		if err != nil || uint(len(found)) != wanted || uint(len(distances)) != wanted {
+			t.Fatalf("query %d reported %d of %d matches: %v", query, len(found), wanted, err)
+		}
+		if found[0] != KeyFromUint64(uint64(query)+1) {
+			t.Errorf("query %d found %v nearest", query, found[0])
+		}
+	}
+	if _, _, err := outputs.Query(queries); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a query past the end reported %v", err)
+	}
+
+	// A zero wanted lands the counts alone, so a query reads empty rather than through absent keys.
+	none, err := index.Search(RowsOf(slab[:queries*dimensions], dimensions), 0, newArena(t, nil), nil)
+	if err != nil {
+		t.Fatalf("a search wanting nothing reported %v", err)
+	}
+	if found, distances, err := none.Query(queries - 1); err != nil || len(found) != 0 || len(distances) != 0 {
+		t.Errorf("a search wanting nothing found %d matches: %v", len(found), err)
+	}
+
+	// Three positional size_t fields, so a swap in the C struct would go unseen otherwise.
+	if stats.VisitedMembers == 0 || stats.ComputedDistances == 0 {
+		t.Errorf("the traversal reported %+v", stats)
+	}
+	total := stats
+	total.Accumulate(stats)
+	if total.VisitedMembers != 2*stats.VisitedMembers || total.ComputedDistances != 2*stats.ComputedDistances ||
+		total.Restarts != 2*stats.Restarts {
+		t.Errorf("accumulating %+v gave %+v", stats, total)
+	}
+}
+
+// The predicate crosses as a cgo handle and runs on the library's worker threads - the most
+// dangerous construct in the package.
+func TestSearchAdmitsOnlyApprovedKeys(t *testing.T) {
+	t.Parallel()
+	const dimensions = 32
+	index, _, slab := populated(t, angularBF16(dimensions), 128)
+	queries := RowsOf(slab[:3*dimensions], dimensions)
+	on := index.On(pool(t))
+	arena := newArena(t, nil)
+
+	even := func(key Key) bool {
+		value, integral := key.Uint64()
+		return integral && value%2 == 0
+	}
+	admitted, err := on.Search(queries, 10, arena, &DenseSearchConfig{ExpansionFactor: 64, Predicate: even})
+	if err != nil {
+		t.Fatalf("the filtered batch must resolve: %v", err)
+	}
+	seen := 0
+	for query := uint(0); query < 3; query++ {
+		found, _, err := admitted.Query(query)
+		if err != nil {
+			t.Fatalf("query %d must read: %v", query, err)
+		}
+		for _, key := range found {
+			if !even(key) {
+				t.Fatalf("query %d admitted %v", query, key)
+			}
+			seen++
+		}
+	}
+	if seen == 0 {
+		t.Fatal("the filter admitted nothing at all")
+	}
+
+	// Admitting nothing is a result, not a failure.
+	rejected, err := on.Search(queries, 10, arena, &DenseSearchConfig{Predicate: func(Key) bool { return false }})
+	if err != nil {
+		t.Fatalf("a rejecting filter must still resolve: %v", err)
+	}
+	for query := uint(0); query < 3; query++ {
+		if found, _, _ := rejected.Query(query); len(found) != 0 {
+			t.Fatalf("a rejecting filter admitted %d matches", len(found))
+		}
+	}
+
+	// A panic rejects rather than unwinding, and the first one becomes the call's error.
+	bug := errors.New("a caller's bug")
+	if _, err := on.Search(queries, 10, arena, &DenseSearchConfig{Predicate: func(Key) bool { panic(bug) }}); err != bug {
+		t.Errorf("a panicking filter reported %v", err)
+	}
+	if _, err := on.Search(queries, 10, arena, &DenseSearchConfig{Predicate: func(Key) bool { panic("odd") }}); err == nil ||
+		err.Error() != "usearch: a callback panicked: odd" {
+		t.Errorf("a filter panicking with a string reported %v", err)
+	}
+}
+
+// A handler is called with growing counts and stops the call at the first false, under the status
+// a stop reports, and a panic inside it stops the call and becomes its error.
+func TestProgressHandlersReportAndStop(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	index, _, slab := populated(t, angularBF16(dimensions), 32)
+	queries := RowsOf(slab[:4*dimensions], dimensions)
+	arena := newArena(t, nil)
+
+	var reports atomic.Uint64
+	reporting := func(completed, total uint) bool {
+		reports.Add(1)
+		return completed <= total
+	}
+	if _, err := index.Search(queries, 3, arena, &DenseSearchConfig{Progress: reporting}); err != nil {
+		t.Fatalf("a reporting search must resolve: %v", err)
+	}
+	if reports.Load() == 0 {
+		t.Error("the handler was never called")
+	}
+	stopping := func(uint, uint) bool { return false }
+	if _, err := index.Search(queries, 3, arena, &DenseSearchConfig{Progress: stopping}); !errors.Is(err, StatusCancelled) {
+		t.Errorf("a stopping handler reported %v", err)
+	}
+	bug := errors.New("a caller's bug")
+	panicking := func(uint, uint) bool { panic(bug) }
+	if _, err := index.Search(queries, 3, arena, &DenseSearchConfig{Progress: panicking}); err != bug {
+		t.Errorf("a panicking handler reported %v", err)
+	}
+}
+
+// A scan scores every entry exactly, so each vector queried against its own index finds itself first.
+func TestScanFindsEveryRowItself(t *testing.T) {
+	t.Parallel()
+	const dimensions = 16
+	const count = 64
+	index, keys, slab := populated(t, angularBF16(dimensions), count)
+	outputs, err := index.On(pool(t)).Search(RowsOf(slab, dimensions), 4, newArena(t, nil),
+		&DenseSearchConfig{Traversal: TraversalScan})
+	if err != nil {
+		t.Fatalf("the scan must resolve: %v", err)
+	}
+	for query := uint(0); query < count; query++ {
+		if found, _, err := outputs.Query(query); err != nil || len(found) == 0 || found[0] != keys[query] {
+			t.Errorf("query %d found %v first: %v", query, found, err)
+		}
+	}
+}
+
+// endregion: Search
+
+// region: Metrics & Quantization
+
+func TestEveryMetricAndQuantizationCrosses(t *testing.T) {
+	t.Parallel()
+	const dimensions = 64
+
+	scalars := []struct {
+		metric       DenseMetric
+		quantization Scalar
+	}{
+		{DenseMetricInner, ScalarBF16}, {DenseMetricEuclidean, ScalarBF16}, {DenseMetricAngular, ScalarF16},
+		{DenseMetricEuclidean, ScalarE5M2}, {DenseMetricAngular, ScalarE4M3}, {DenseMetricInner, ScalarI8}, {DenseMetricAngular, ScalarU8},
+	}
+	for _, single := range scalars {
+		t.Run(single.metric.String()+"/"+single.quantization.String(), func(t *testing.T) {
+			options := angularBF16(dimensions)
+			options.Metric = single.metric
+			options.Quantization = single.quantization
+			index, _, slab := populated(t, options, 32)
+			if found := searchOne(t, index, slab[:dimensions], dimensions); found != 1 {
+				t.Errorf("the walk reported %d matches", found)
+			}
+		})
+	}
+
+	// Bit-level metrics take packed rows, where a row of 64 dimensions is eight bytes.
+	for _, metric := range []DenseMetric{DenseMetricHamming, DenseMetricJaccard} {
+		t.Run(metric.String()+"/u1x8", func(t *testing.T) {
+			options := angularBF16(dimensions)
+			options.Metric = metric
+			options.Quantization = ScalarU1x8
+			index := newIndex(t, options, 32)
+
+			const rows = 16
+			generator := rand.New(rand.NewSource(seed))
+			packed := make([]U1x8Scalar, rows*dimensions/8)
+			for position := range packed {
+				packed[position] = U1x8Scalar(generator.Intn(256))
+			}
+			if err := index.Insert(sequentialKeys(rows), RowsOf(packed, dimensions), nil); err != nil {
+				t.Fatalf("packed rows must insert: %v", err)
+			}
+			outputs, err := index.Search(RowsOf(packed[:dimensions/8], dimensions), 4, newArena(t, nil), nil)
+			if err != nil {
+				t.Fatalf("packed rows must search: %v", err)
+			}
+			if found, _, _ := outputs.Query(0); len(found) == 0 {
+				t.Error("a packed walk reported no matches")
+			}
+		})
+	}
+}
+
+// endregion: Metrics & Quantization
+
+// region: Linear Algebra & Refinement
+
+// The outputs are sized over documents rather than rows, which is the one piece of arithmetic
+// this door does that the others do not.
+func TestMaxsimSizesItsOutputsOverDocuments(t *testing.T) {
+	t.Parallel()
+	const (
+		dimensions = 4
+		tokens     = 2
+		documents  = 3
+		queries    = 2
+	)
+	options := angularBF16(dimensions)
+	options.Metric = DenseMetricInner
+	options.ValuesPerKey = tokens
+	index := newIndex(t, options, documents*tokens)
+
+	keys := make([]Key, 0, documents*tokens)
+	for document := uint(0); document < documents; document++ {
+		for token := uint(0); token < tokens; token++ {
+			keys = append(keys, KeyFromUint64(uint64(document)))
+		}
+	}
+	slab := seededRows(documents*tokens, dimensions)
+	if err := index.Insert(keys, RowsOf(slab, dimensions), nil); err != nil {
+		t.Fatalf("the token rows must insert: %v", err)
+	}
+
+	var stats DenseTraversalStats
+	outputs, err := index.On(pool(t)).Maxsim(RowsOf(slab[:queries*tokens*dimensions], dimensions), tokens, documents,
+		newArena(t, nil), &DenseMaxsimConfig{Stats: &stats})
+	if err != nil {
+		t.Fatalf("the late interaction must resolve: %v", err)
+	}
+	every, err := index.On(pool(t)).Maxsim(RowsOf(slab[:queries*tokens*dimensions], dimensions), tokens, 0,
+		newArena(t, nil), nil)
+	if err != nil {
+		t.Fatalf("the unbounded late interaction must resolve: %v", err)
+	}
+	for query := uint(0); query < queries; query++ {
+		found, _, err := outputs.Query(query)
+		if err != nil || len(found) != documents {
+			t.Errorf("query %d scored %d of %d documents: %v", query, len(found), documents, err)
+		}
+		if scored, _, err := every.Query(query); err != nil || len(scored) < len(found) {
+			t.Errorf("query %d kept %d keys unbounded, below the %d of a bound: %v", query, len(scored), len(found), err)
+		}
+	}
+	if stats.ComputedDistances == 0 {
+		t.Errorf("the walk reported %+v", stats)
+	}
+}
+
+// The lookup crosses as a cgo handle over a pinned matrix, so its rows must be what the outputs
+// average: every value row equal makes every output that row, whatever the softmax weights.
+func TestAttendFoldsTheRowsTheLookupNames(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 16
+	options := angularBF16(dimensions)
+	options.Metric = DenseMetricInner
+	index, _, slab := populated(t, options, count)
+
+	arena := newArena(t, nil)
+
+	value := seededRows(1, dimensions)
+	stored := make([]BFloat16, dimensions)
+	for position := range stored {
+		stored[position] = bfloat16Of(value[position])
+	}
+	lookup := ValueLookup{Values: RowsOf(stored, dimensions), Row: func(Key) (uint, bool) { return 0, true }}
+	carry := make([]DenseSoftmaxState, 2)
+	attended, err := index.On(pool(t)).Attend(RowsOf(slab[:2*dimensions], dimensions), lookup, arena,
+		&DenseAttendConfig{OutputsScalar: ScalarF64, Carry: carry})
+	if err != nil {
+		t.Fatalf("the attention must resolve: %v", err)
+	}
+	outputs, err := DenseValues[float64](attended)
+	if err != nil || attended.Rows() != 2 || len(outputs) != 2*dimensions {
+		t.Fatalf("the attention wrote %d rows of %d values: %v", attended.Rows(), len(outputs), err)
+	}
+	for position, output := range outputs {
+		if !nearly(output, float64(value[position%dimensions]), 1e-4) {
+			t.Fatalf("output %d attended to %v, not %v", position, output, value[position%dimensions])
+		}
+	}
+	if carry[0].Partition <= 0 {
+		t.Errorf("the carry reported %+v", carry[0])
+	}
+
+	// A missing row and values of another width are a wrong softmax, never a smaller one.
+	single := RowsOf(slab[:dimensions], dimensions)
+	for name, refused := range map[string]ValueLookup{
+		"missing": {Values: lookup.Values, Row: func(Key) (uint, bool) { return 0, false }},
+		"past":    {Values: lookup.Values, Row: func(Key) (uint, bool) { return 1, true }},
+		"narrow":  {Values: RowsOf(stored[:dimensions/2], dimensions/2), Row: lookup.Row},
+	} {
+		if _, err := index.Attend(single, refused, arena, nil); !errors.Is(err, StatusShapeMismatch) {
+			t.Errorf("a %s lookup reported %v", name, err)
+		}
+	}
+	bug := errors.New("a caller's bug")
+	panicking := ValueLookup{Values: lookup.Values, Row: func(Key) (uint, bool) { panic(bug) }}
+	if _, err := index.Attend(single, panicking, arena, nil); err != bug {
+		t.Errorf("a panicking lookup reported %v", err)
+	}
+	if _, err := index.Attend(single, ValueLookup{Values: lookup.Values}, arena, nil); !errors.Is(err, StatusInvalidArgument) {
+		t.Errorf("a lookup without a row function reported %v", err)
+	}
+
+	// A device walk would call the Go trampoline from a kernel, so a VRAM handle never crosses.
+	device := newDenseIndex(ResidencyVram)
+	device.handle = index.handle
+	if _, err := device.Attend(single, lookup, arena, nil); !errors.Is(err, StatusDevice) {
+		t.Errorf("a VRAM handle attended with %v", err)
+	}
+}
+
+// A sweep reports what it did rather than a status, so a caller loops on the changes it reports,
+// and an audit reports how much of the result a search reaches.
+func TestRefineAndHealthReportTheirSweeps(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 32
+	index, _, _ := populated(t, angularBF16(dimensions), count)
+	on := index.On(pool(t))
+
+	var stats DenseTraversalStats
+	report, err := on.Refine(&DenseRefineConfig{ExpansionFactor: 64, Stats: &stats})
+	if err != nil {
+		t.Fatalf("the sweep must run: %v", err)
+	}
+	if report.Changed > report.Reselected || report.Reachability.Audited != count {
+		t.Errorf("a sweep over %d nodes reported %+v", count, report)
+	}
+	if stats.VisitedMembers == 0 {
+		t.Errorf("the sweep reported %+v", stats)
+	}
+
+	reachability, err := on.Health()
+	if err != nil {
+		t.Fatalf("the audit must run: %v", err)
+	}
+	if reachability.Audited != count || reachability.Reachable > reachability.Audited {
+		t.Errorf("the audit reported %+v", reachability)
+	}
+}
+
+// An absorbed donor is consumed, so it cannot be absorbed twice, and a stopped absorb still
+// consumes every donor, since a cancel stops only the walks across.
+func TestAbsorbConsumesEveryDonor(t *testing.T) {
+	t.Parallel()
+	const dimensions = 4
+	index, _, _ := populated(t, angularBF16(dimensions), 2)
+	donors := make([]*DenseIndex, 3)
+	for position := range donors {
+		donor, err := DenseInitRam(angularBF16(dimensions), nil)
+		if err != nil {
+			t.Fatalf("the donor must initialize: %v", err)
+		}
+		t.Cleanup(func() { donor.Close() })
+		if err := donor.Reserve(1); err != nil {
+			t.Fatalf("the donor must reserve: %v", err)
+		}
+		key := []Key{KeyFromUint64(uint64(position) + 7)}
+		if err := donor.Insert(key, RowsOf(seededRows(1, dimensions), dimensions), nil); err != nil {
+			t.Fatalf("the donor must insert: %v", err)
+		}
+		donors[position] = donor
+	}
+
+	if _, err := index.Absorb(donors[:1], nil); err != nil {
+		t.Fatalf("the absorb reported %v", err)
+	}
+	if counted, err := index.Count(KeyFromUint64(7)); err != nil || counted != 1 {
+		t.Errorf("the absorbed entry counted %d with %v", counted, err)
+	}
+	if _, err := donors[0].Describe(); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a consumed donor described with %v", err)
+	}
+	if _, err := index.Absorb(donors[:1], nil); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a consumed donor was absorbed again with %v", err)
+	}
+
+	// A cancel stops the walks across, never a move, so every donor is consumed either way.
+	stops := func(completed, _ uint) bool { return completed == 0 }
+	if _, err := index.Absorb(donors[1:], &DenseAbsorbConfig{Progress: stops}); err != nil && !errors.Is(err, StatusCancelled) {
+		t.Fatalf("the stopped absorb reported %v", err)
+	}
+	for position, donor := range donors[1:] {
+		if _, err := donor.Describe(); !errors.Is(err, StatusUninitialized) {
+			t.Errorf("donor %d of a stopped absorb described with %v", position, err)
+		}
+	}
+}
+
+// A split hands every entry to the receivers and leaves the source empty but live.
+func TestSplitEmptiesTheSourceIntoItsReceivers(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 32
+	index, _, _ := populated(t, angularBF16(dimensions), count)
+	receivers := []*DenseIndex{newIndex(t, angularBF16(dimensions), count), newIndex(t, angularBF16(dimensions), count)}
+	if _, err := index.On(pool(t)).Split(receivers, &DenseSplitConfig{Seed: 7}); err != nil {
+		t.Fatalf("the split must run: %v", err)
+	}
+	var moved uint
+	for _, receiver := range receivers {
+		description, err := receiver.Describe()
+		if err != nil {
+			t.Fatalf("a receiver must describe: %v", err)
+		}
+		moved += description.Size
+	}
+	if description, err := index.Describe(); err != nil || description.Size != 0 || moved != count {
+		t.Errorf("the source kept %+v with %v, and the receivers took %d of %d", description, err, moved, count)
+	}
+}
+
+// A sample draws held keys, each placed in three dimensions, refusing shown keys it cannot place.
+func TestSampleDrawsHeldKeysWithPlaces(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 32
+	index, keys, _ := populated(t, angularBF16(dimensions), count)
+	arena := newArena(t, nil)
+	draws, err := index.Sample(8, arena, &DenseSampleConfig{Seed: 42})
+	if err != nil {
+		t.Fatalf("the sample must run: %v", err)
+	}
+	drawn, err := draws.Keys()
+	if err != nil || draws.Written() > 8 || uint(len(drawn)) != draws.Written() {
+		t.Fatalf("the sample wrote %d keys of %d with %v", len(drawn), draws.Written(), err)
+	}
+	for _, key := range drawn {
+		if !slices.Contains(keys, key) {
+			t.Errorf("the sample drew %v, which the index never held", key)
+		}
+	}
+	if draws.Written() != 0 && draws.Coordinates().Columns() != 3 {
+		t.Errorf("a draw was placed in %d dimensions", draws.Coordinates().Columns())
+	}
+	_, err = index.Sample(8, arena, &DenseSampleConfig{Shown: keys[:1]})
+	if !errors.Is(err, StatusShapeMismatch) {
+		t.Errorf("shown keys without places reported %v", err)
+	}
+}
+
+// endregion: Linear Algebra & Refinement
+
+// region: Serialization
+
+// Every option field must survive the checkpoint, not just the two a reader usually looks at.
+func TestSerializationPreservesEveryOption(t *testing.T) {
+	t.Parallel()
+	const dimensions = 16
+	options := angularBF16(dimensions)
+	options.Metric = DenseMetricEuclidean
+	options.Quantization = ScalarI8
+	options.Connectivity = 32
+	options.ValuesPerKey = 2
+
+	source, _, _ := populated(t, options, 32)
+	on := source.On(pool(t))
+	path := filepath.Join(t.TempDir(), "index.safegraphs")
+	if err := on.Save(path, nil); err != nil {
+		t.Fatalf("the checkpoint must write: %v", err)
+	}
+
+	monolith, err := on.SaveBuffer(newArena(t, nil), nil)
+	if err != nil {
+		t.Fatalf("the index must serialize: %v", err)
+	}
+	buffer, err := monolith.Bytes()
+	if err != nil || len(buffer) == 0 {
+		t.Fatalf("the index serializes to %d bytes: %v", len(buffer), err)
+	}
+
+	for _, single := range []struct {
+		name     string
+		metadata func() (DenseMetadata, error)
+		restore  func() (*DenseIndex, error)
+	}{
+		{"file",
+			func() (DenseMetadata, error) { return DenseMetadataRead(path, nil) },
+			func() (*DenseIndex, error) {
+				return DenseLoadRam(path, &DenseLoadRamConfig{Executor: pool(t), MemoryDomains: []int32{0}, ValuesPerKey: 2})
+			}},
+		{"buffer",
+			func() (DenseMetadata, error) {
+				return DenseMetadataReadBuffer(buffer, &DenseMetadataReadBufferConfig{Executor: pool(t)})
+			},
+			func() (*DenseIndex, error) {
+				return DenseLoadRamBuffer(buffer, &DenseLoadRamBufferConfig{Executor: pool(t), ValuesPerKey: 2})
+			}},
+		{"view",
+			func() (DenseMetadata, error) { return DenseMetadataRead(path, nil) },
+			func() (*DenseIndex, error) { return DenseViewRam(path) }},
+	} {
+		t.Run(single.name, func(t *testing.T) {
+			metadata, err := single.metadata()
+			if err != nil {
+				t.Fatalf("the metadata must read without loading: %v", err)
+			}
+			// The four fields a checkpoint froze, and no more: the placement and ValuesPerKey
+			// are the reader's to choose.
+			if metadata.Dimensions != dimensions || metadata.Metric != DenseMetricEuclidean ||
+				metadata.Quantization != ScalarI8 || metadata.Connectivity != 32 {
+				t.Errorf("the checkpoint describes %+v", metadata)
+			}
+
+			restored, err := single.restore()
+			if single.name == "view" && errors.Is(err, StatusUnsupported) {
+				return
+			}
+			if err != nil {
+				t.Fatalf("the checkpoint must load: %v", err)
+			}
+			defer restored.Close()
+			description, err := restored.Describe()
+			if err != nil || description.Metadata != metadata || description.Size != 32 {
+				t.Fatalf("the restored index describes %+v: %v", description, err)
+			}
+			if found := searchOne(t, restored, seededRows(1, dimensions), dimensions); found != 1 {
+				t.Errorf("the restored index reported %d matches", found)
+			}
+		})
+	}
+
+	viewed, err := DenseViewRam(path)
+	if errors.Is(err, StatusUnsupported) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("the checkpoint must map: %v", err)
+	}
+	defer viewed.Close()
+	if err := viewed.Reserve(64); !errors.Is(err, StatusReadOnly) {
+		t.Errorf("a view reserved with %v", err)
+	}
+}
+
+// endregion: Serialization
+
+// region: Deferred Calls
+
+// A deferred search pins its queries and borrows its arena, and answers what the blocking one does
+// once waited on, as many times as it is asked.
+func TestDeferredSearchMatchesTheBlockingOne(t *testing.T) {
+	t.Parallel()
+	const dimensions = 16
+	const queries = 4
+	const wanted = 5
+	index, _, slab := populated(t, angularBF16(dimensions), 64)
+	executor := pool(t)
+
+	call := index.Deferred(executor).Search(RowsOf(slab[:queries*dimensions], dimensions), wanted, newArena(t, executor), nil)
+	if status := call.Status(); status != StatusDeferred && status != StatusSuccess {
+		t.Fatalf("a submitted call reported %v", status)
+	}
+	runtime.GC() // the pins, not the variables, keep everything the library reads in place
+	deferred, err := call.Wait()
+	if err != nil {
+		t.Fatalf("the call must succeed: %v", err)
+	}
+	if status := call.Status(); status != StatusSuccess {
+		t.Fatalf("a waited call reported %v", status)
+	}
+	again, err := call.Wait()
+	if err != nil || again != deferred {
+		t.Fatalf("a second wait found %+v rather than %+v: %v", again, deferred, err)
+	}
+
+	blocking, err := index.Search(RowsOf(slab[:queries*dimensions], dimensions), wanted, newArena(t, nil), nil)
+	if err != nil {
+		t.Fatalf("the blocking search must succeed: %v", err)
+	}
+	for query := uint(0); query < queries; query++ {
+		later, _, _ := deferred.Query(query)
+		now, _, _ := blocking.Query(query)
+		if len(now) != wanted || !slices.Equal(later, now) {
+			t.Fatalf("query %d found %v rather than %v", query, later, now)
+		}
+	}
+}
+
+// A deferred call's view borrows the caller's arena as a blocking one's does, so the arena's next call
+// retires it.
+func TestDeferredViewsBorrowTheCallersArenas(t *testing.T) {
+	t.Parallel()
+	const dimensions = 4
+	index, keys, slab := populated(t, angularBF16(dimensions), 4)
+	getting, saving, counting, describing := pool(t), pool(t), pool(t), pool(t)
+	rows, bytes := newArena(t, getting), newArena(t, saving)
+
+	found := index.Deferred(getting).Get(keys[2], ScalarF32, rows)
+	buffer := index.Deferred(saving).SaveBuffer(bytes, nil)
+	counted := index.Deferred(counting).Count(keys[3])
+	described := index.Deferred(describing).Describe()
+
+	vectors, err := found.Wait()
+	if err != nil {
+		t.Fatalf("the rows must come back: %v", err)
+	}
+	if values, err := DenseValues[float32](vectors); err != nil || !slices.Equal(values, slab[2*dimensions:3*dimensions]) {
+		t.Errorf("the rows came back as %v: %v", values, err)
+	}
+	monolith, err := buffer.Wait()
+	if err != nil {
+		t.Fatalf("the monolith must come back: %v", err)
+	}
+	serialized, err := monolith.Bytes()
+	if err != nil {
+		t.Fatalf("the monolith must read: %v", err)
+	}
+	if metadata, err := DenseMetadataReadBuffer(serialized, nil); err != nil || metadata.Dimensions != dimensions {
+		t.Errorf("the monolith describes %+v: %v", metadata, err)
+	}
+	if entries, err := counted.Wait(); err != nil || entries != 1 {
+		t.Errorf("the count came back as %d: %v", entries, err)
+	}
+	if description, err := described.Wait(); err != nil || description.Size != 4 {
+		t.Errorf("the description came back as %+v: %v", description, err)
+	}
+	if _, err := index.On(getting).Get(keys[0], ScalarF32, rows); err != nil {
+		t.Fatalf("the waited call's arena must serve the next one: %v", err)
+	}
+	if _, err := DenseValues[float32](vectors); !errors.Is(err, StatusUninitialized) {
+		t.Errorf("a deferred view over a rewound arena read with %v", err)
+	}
+}
+
+// A deferred predicate re-enters Go from the executor's threads and admits only what it approves.
+func TestDeferredPredicatesAdmitOnlyApprovedKeys(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	index, _, slab := populated(t, angularBF16(dimensions), 16)
+	executor := pool(t)
+
+	var admissions atomic.Uint64
+	odd := func(key Key) bool {
+		admissions.Add(1)
+		value, _ := key.Uint64()
+		return value%2 == 1
+	}
+	call := index.Deferred(executor).Search(RowsOf(slab[:dimensions], dimensions), 4, newArena(t, executor),
+		&DenseSearchConfig{Predicate: odd})
+	matches, err := call.Wait()
+	if err != nil {
+		t.Fatalf("the filtered call must succeed: %v", err)
+	}
+	if admissions.Load() == 0 {
+		t.Error("the predicate never ran")
+	}
+	found, _, err := matches.Query(0)
+	if err != nil {
+		t.Fatalf("the matches must read: %v", err)
+	}
+	for _, key := range found {
+		if !odd(key) {
+			t.Fatalf("the filter admitted %v", key)
+		}
+	}
+}
+
+// Close settles a call no one waits for, which still lands, and leaves alone what Wait handed out.
+func TestClosedDeferredCallsStillLand(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 64
+	index := newIndex(t, angularBF16(dimensions), count)
+	inserting, discarding, keeping := pool(t), pool(t), pool(t)
+	slab := seededRows(count, dimensions)
+
+	inserted := index.Deferred(inserting).Insert(sequentialKeys(count), RowsOf(slab, dimensions), nil)
+	if err := inserted.Close(); err != nil {
+		t.Fatalf("a closed call reported %v", err)
+	}
+	discarded := index.Deferred(discarding).Get(KeyFromUint64(1), ScalarF32, newArena(t, discarding))
+	kept := index.Deferred(keeping).Get(KeyFromUint64(1), ScalarF32, newArena(t, keeping))
+	for _, call := range []interface{ Close() error }{discarded, discarded} {
+		if err := call.Close(); err != nil {
+			t.Fatalf("a closed call reported %v", err)
+		}
+	}
+	vectors, err := kept.Wait()
+	if err != nil {
+		t.Fatalf("the rows must come back: %v", err)
+	}
+	if err := kept.Close(); err != nil {
+		t.Fatalf("closing a waited call reported %v", err)
+	}
+	if values, err := DenseValues[float32](vectors); err != nil || !slices.Equal(values, slab[:dimensions]) {
+		t.Errorf("the rows came back as %v: %v", values, err)
+	}
+	if description, err := index.Describe(); err != nil || description.Size != count {
+		t.Fatalf("the index holds %d of %d entries: %v", description.Size, count, err)
+	}
+}
+
+// A refusal the binding catches is reported through the same Status and Wait as the engine's.
+func TestDeferredRefusalsReachStatusAndWait(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	const count = 16
+	index := newIndex(t, angularBF16(dimensions), count)
+	slab := seededRows(count, dimensions)
+
+	executor, err := ExecutorForRam(nil, CPUClassUnknown, 1)
+	if err != nil {
+		t.Fatalf("the executor must spawn: %v", err)
+	}
+	defer executor.Close()
+	on := index.Deferred(executor)
+	if _, err := on.Insert(sequentialKeys(count), RowsOf(slab, dimensions), nil).Wait(); err != nil {
+		t.Fatalf("the first submission must succeed: %v", err)
+	}
+
+	refused := on.Insert(sequentialKeys(1), RowsOf(slab, dimensions), nil)
+	if status := refused.Status(); status != StatusShapeMismatch {
+		t.Errorf("a refused submission reported %v", status)
+	}
+	if _, err := refused.Wait(); !errors.Is(err, StatusShapeMismatch) {
+		t.Errorf("a refused submission finished with %v", err)
+	}
+	if description, err := index.Describe(); err != nil || description.Size != count {
+		t.Fatalf("the index holds %d of %d entries: %v", description.Size, count, err)
+	}
+}
+
+// A Deferred dropped unfinished keeps everything its call reads until the call is final, and the
+// collector releases it then; a refused one is released at once.
+func TestDroppedDeferredCallsAreReleased(t *testing.T) {
+	t.Parallel()
+	const dimensions = 8
+	index, _, slab := populated(t, angularBF16(dimensions), 16)
+	searching, inserting := pool(t), pool(t)
+	arena := newArena(t, searching)
+
+	released := make(chan struct{})
+	func() {
+		witness := new([4]int64)
+		runtime.AddCleanup(witness, func(released chan struct{}) { close(released) }, released)
+		index.Deferred(searching).Search(RowsOf(slab[:dimensions], dimensions), 4, arena,
+			&DenseSearchConfig{Predicate: func(Key) bool { return witness[0] == 0 }})
+		index.Deferred(inserting).Insert(sequentialKeys(1), RowsOf(slab, dimensions), nil)
+	}()
+	runtime.GC()
+	if err := searching.Drain(MoodParked); err != nil {
+		t.Fatalf("the executor must drain: %v", err)
+	}
+	for collections := 0; collections < 1000; collections++ {
+		runtime.GC()
+		select {
+		case <-released:
+			return
+		default:
+			runtime.Gosched()
+		}
+	}
+	t.Fatal("the dropped call still holds its predicate")
+}
+
+// endregion: Deferred Calls
+
+// region: Concurrency
+
+// This earns its keep under -race and GODEBUG=cgocheck=1, where it checks that Go pointers
+// handed to C survive concurrent collection. Unlike Rust, a Go test may report from a
+// goroutine, so no counters are needed.
+func TestSearchesWhileInserting(t *testing.T) {
+	t.Parallel()
+	const (
+		dimensions = 32
+		seeded     = 32
+		writers    = 2
+		batches    = 5
+		batchRows  = 8
+	)
+
+	index, _, slab := populated(t, angularBF16(dimensions), seeded)
+	var writing, reading sync.WaitGroup
+	done := make(chan struct{})
+
+	for writer := 0; writer < writers; writer++ {
+		writing.Add(1)
+		mine := index.On(pool(t))
+		go func(writer int) {
+			defer writing.Done()
+			for batch := 0; batch < batches; batch++ {
+				keys := make([]Key, batchRows)
+				for row := range keys {
+					keys[row] = KeyFromUint64(uint64(1000 + (writer*batches+batch)*batchRows + row))
+				}
+				rows := seededRows(batchRows, dimensions)
+				if err := mine.Insert(keys, RowsOf(rows, dimensions), nil); err != nil {
+					t.Errorf("a concurrent batch failed: %v", err)
+					return
+				}
+			}
+		}(writer)
+	}
+
+	for reader := 0; reader < writers; reader++ {
+		reading.Add(1)
+		mine := index.On(pool(t))
+		arena := newArena(t, nil)
+		go func() {
+			defer reading.Done()
+			query := RowsOf(slab[:dimensions], dimensions)
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, err := mine.Search(query, 10, arena, nil); err != nil {
+					t.Errorf("a concurrent search failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	writing.Wait()
+	close(done)
+	reading.Wait()
+
+	expected := uint(seeded + writers*batches*batchRows)
+	if description, err := index.Describe(); err != nil || description.Size != expected {
+		t.Fatalf("the index holds %d of %d entries: %v", description.Size, expected, err)
+	}
+}
+
+// endregion: Concurrency

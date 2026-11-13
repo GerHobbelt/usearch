@@ -1,0 +1,963 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "description": "Ninja, a build tree named after the preset, and a compilation database for the language server. No compiler is pinned here: the developer presets inherit `clang`, and CI rows override with -D CMAKE_CXX_COMPILER. Export CMAKE_C_COMPILER_LAUNCHER, CMAKE_CXX_COMPILER_LAUNCHER and CMAKE_CUDA_COMPILER_LAUNCHER, like `ccache`, to cache objects.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build_${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_OPTIMIZE_DEPENDENCIES": "ON",
+        "CMAKE_C_COMPILER_LAUNCHER": "$env{CMAKE_C_COMPILER_LAUNCHER}",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "$env{CMAKE_CXX_COMPILER_LAUNCHER}",
+        "CMAKE_CUDA_COMPILER_LAUNCHER": "$env{CMAKE_CUDA_COMPILER_LAUNCHER}"
+      }
+    },
+    {
+      "name": "clang",
+      "hidden": true,
+      "description": "Clang, linking through the platform's own linker.",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "llvm",
+      "hidden": true,
+      "inherits": "clang",
+      "description": "Clang and `lld`, which links the template-heavy targets several times faster than `bfd`.",
+      "cacheVariables": {
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=lld",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fuse-ld=lld"
+      }
+    },
+    {
+      "name": "gcc",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++"
+      }
+    },
+    {
+      "name": "linux",
+      "hidden": true,
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "darwin",
+      "hidden": true,
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "windows",
+      "hidden": true,
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "wasm",
+      "hidden": true,
+      "description": "The C library and its test under a WebAssembly toolchain; the C++ suite and benchmarks stay native.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_DENSE_DTYPES": "11"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": [
+        "base",
+        "llvm"
+      ],
+      "displayName": "Host Debug - unit tests with sanitizers",
+      "description": "Unoptimized C++ and C suites; the compiler wiring arms the leak sanitizer here.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "check",
+      "inherits": [
+        "base",
+        "llvm"
+      ],
+      "displayName": "Host Check - fastest compile cycle, warnings as errors",
+      "description": "Does it still compile without a warning, nothing more. `-O0` is the one flag that moves the needle on these instantiation grids: measured per shard, -O3 and -O1 both cost ~9.8s while -O0 costs 3.5s, against a 2.8s front-end floor.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O0 -g0 -DNDEBUG",
+        "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O0 -Xcicc -O1 -Xptxas -O0 -DNDEBUG",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_BENCH": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_WERROR": "ON"
+      }
+    },
+    {
+      "name": "cuda_check",
+      "inherits": "check",
+      "displayName": "CUDA Check - fastest compile cycle with the `.cu` units",
+      "description": "Same as `check`, plus the `.cu` units, with `cicc` and `ptxas` at `-O0` too, since optimizing each class unit's kernels is what dominates their build.",
+      "cacheVariables": {
+        "CMAKE_CUDA_HOST_COMPILER": "clang++",
+        "USEARCH_CUDA_ARCH": "native"
+      }
+    },
+    {
+      "name": "relwithdebinfo",
+      "inherits": [
+        "base",
+        "llvm"
+      ],
+      "displayName": "Host RelWithDebInfo - optimized tests with symbols",
+      "description": "Optimized, with full DWARF for stepping through the suites.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "USEARCH_BUILD_TEST": "ON"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": [
+        "base",
+        "clang"
+      ],
+      "displayName": "Host Release - every CPU target",
+      "description": "The full CPU matrix: C++ suite, benchmarks, the C 99 library and its test.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_BENCH": "ON",
+        "USEARCH_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "profile",
+      "inherits": [
+        "base",
+        "llvm"
+      ],
+      "displayName": "Host Profile - benchmarks under perf",
+      "description": "The profiling tree behind bench/README.md: full optimization, plus the symbols `perf` needs to attribute samples.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
+        "USEARCH_BUILD_BENCH": "ON",
+        "USEARCH_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": [
+        "base",
+        "gcc"
+      ],
+      "displayName": "Host TSan - concurrency suites under ThreadSanitizer",
+      "description": "GCC & -fsanitize=thread over RelWithDebInfo - the Debug wiring arms ASan & LSan, which TSan cannot share a process with. -O1 keeps the instrumented suites tolerable, and the mutex annotations in sanitizers.hpp light up under this preset alone. Built with GCC: Clang here ships no compiler-rt.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O1 -g -DNDEBUG -fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g -DNDEBUG -fsanitize=thread -fno-omit-frame-pointer",
+        "USEARCH_BUILD_TEST": "ON"
+      }
+    },
+    {
+      "name": "cuda",
+      "inherits": [
+        "base",
+        "llvm"
+      ],
+      "displayName": "CUDA RelWithDebInfo - everything, CUDA included",
+      "description": "The iteration tree, and the only one covering the `.cu` units - so `.clangd` reads its database. Optimized enough to run, with line tables instead of full DWARF and the fat binary narrowed to the host GPU.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -gline-tables-only -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -gline-tables-only -DNDEBUG",
+        "CMAKE_CUDA_FLAGS_RELWITHDEBINFO": "-O2 -lineinfo -DNDEBUG",
+        "CMAKE_CUDA_HOST_COMPILER": "clang++",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_BENCH": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_CUDA_ARCH": "native"
+      }
+    },
+    {
+      "name": "cuda_trace",
+      "inherits": "cuda",
+      "displayName": "CUDA Trace - where the build time goes",
+      "description": "Emits a .json next to every object; open them in a flame-graph viewer or aggregate with ClangBuildAnalyzer to see which instantiations dominate.",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -gline-tables-only -DNDEBUG -ftime-trace"
+      }
+    },
+    {
+      "name": "cuda_release",
+      "inherits": "cuda",
+      "displayName": "CUDA Release - every architecture, Ampere through Blackwell",
+      "description": "Same targets as `cuda`, at Release and emitting every architecture rather than the host GPU - what shipping artifacts and cross-machine runs need.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "CMAKE_CUDA_FLAGS": "-Xcompiler=-ffile-prefix-map=${sourceDir}=.",
+        "USEARCH_CUDA_ARCH": "all"
+      }
+    },
+    {
+      "name": "machine",
+      "hidden": true,
+      "inherits": [
+        "base",
+        "linux",
+        "llvm"
+      ],
+      "description": "One machine: its CPU floor, every kernel-library capability spelled as 1 or 0, and its one GPU code.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_HOST_COMPILER": "clang++",
+        "USEARCH_BUILD_TEST": "OFF",
+        "USEARCH_BUILD_BENCH": "OFF",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_MULTIVERSIONED": "OFF"
+      }
+    },
+    {
+      "name": "xeon4_hopper",
+      "inherits": "machine",
+      "displayName": "Xeon 4 with Hopper - compile only",
+      "cacheVariables": {
+        "USEARCH_MARCH": "sapphirerapids",
+        "USEARCH_CUDA_ARCH": "90a",
+        "NUMKONG_TARGET_HASWELL": "1",
+        "NUMKONG_TARGET_SKYLAKE": "1",
+        "NUMKONG_TARGET_ICELAKE": "1",
+        "NUMKONG_TARGET_GENOA": "1",
+        "NUMKONG_TARGET_SAPPHIRE": "1",
+        "NUMKONG_TARGET_SAPPHIREAMX": "1",
+        "NUMKONG_TARGET_GRANITEAMX": "0",
+        "NUMKONG_TARGET_DIAMOND": "0",
+        "NUMKONG_TARGET_DIAMONDAMX": "0",
+        "NUMKONG_TARGET_TURIN": "0",
+        "NUMKONG_TARGET_ALDER": "1",
+        "NUMKONG_TARGET_SIERRA": "0",
+        "STRINGZILLA_TARGET_WESTMERE": "1",
+        "STRINGZILLA_TARGET_GOLDMONT": "1",
+        "STRINGZILLA_TARGET_HASWELL": "1",
+        "STRINGZILLA_TARGET_SKYLAKE": "1",
+        "STRINGZILLA_TARGET_ICELAKE": "1",
+        "FORKUNION_TARGET_X86_PAUSE": "1",
+        "FORKUNION_TARGET_X86_TPAUSE": "1",
+        "FORKUNION_TARGET_X86_CLDEMOTE": "1",
+        "FORKUNION_TARGET_X86_CMPCCXADD": "0",
+        "FORKUNION_TARGET_X86_RAOINT": "0"
+      }
+    },
+    {
+      "name": "xeon6_blackwell",
+      "inherits": "machine",
+      "displayName": "Xeon 6 with Blackwell - compile only",
+      "cacheVariables": {
+        "USEARCH_MARCH": "graniterapids",
+        "USEARCH_CUDA_ARCH": "100f",
+        "NUMKONG_TARGET_HASWELL": "1",
+        "NUMKONG_TARGET_SKYLAKE": "1",
+        "NUMKONG_TARGET_ICELAKE": "1",
+        "NUMKONG_TARGET_GENOA": "1",
+        "NUMKONG_TARGET_SAPPHIRE": "1",
+        "NUMKONG_TARGET_SAPPHIREAMX": "1",
+        "NUMKONG_TARGET_GRANITEAMX": "1",
+        "NUMKONG_TARGET_DIAMOND": "0",
+        "NUMKONG_TARGET_DIAMONDAMX": "0",
+        "NUMKONG_TARGET_TURIN": "0",
+        "NUMKONG_TARGET_ALDER": "1",
+        "NUMKONG_TARGET_SIERRA": "0",
+        "STRINGZILLA_TARGET_WESTMERE": "1",
+        "STRINGZILLA_TARGET_GOLDMONT": "1",
+        "STRINGZILLA_TARGET_HASWELL": "1",
+        "STRINGZILLA_TARGET_SKYLAKE": "1",
+        "STRINGZILLA_TARGET_ICELAKE": "1",
+        "FORKUNION_TARGET_X86_PAUSE": "1",
+        "FORKUNION_TARGET_X86_TPAUSE": "1",
+        "FORKUNION_TARGET_X86_CLDEMOTE": "1",
+        "FORKUNION_TARGET_X86_CMPCCXADD": "0",
+        "FORKUNION_TARGET_X86_RAOINT": "0"
+      }
+    },
+    {
+      "name": "grace_hopper",
+      "inherits": "machine",
+      "displayName": "Grace with Hopper - compile only",
+      "description": "Grace's 128-bit SVE gains nothing over NEON, so every SVE capability is off.",
+      "cacheVariables": {
+        "USEARCH_MARCH": "grace",
+        "USEARCH_CUDA_ARCH": "90a",
+        "NUMKONG_TARGET_NEON": "1",
+        "NUMKONG_TARGET_NEONHALF": "1",
+        "NUMKONG_TARGET_NEONSDOT": "1",
+        "NUMKONG_TARGET_NEONBFDOT": "1",
+        "NUMKONG_TARGET_NEONFHM": "1",
+        "NUMKONG_TARGET_SVE": "0",
+        "NUMKONG_TARGET_SVEHALF": "0",
+        "NUMKONG_TARGET_SVEBFDOT": "0",
+        "NUMKONG_TARGET_SVESDOT": "0",
+        "NUMKONG_TARGET_SVE2": "0",
+        "NUMKONG_TARGET_NEONFP8": "0",
+        "NUMKONG_TARGET_SME": "0",
+        "NUMKONG_TARGET_SMEF64": "0",
+        "NUMKONG_TARGET_SMEBI32": "0",
+        "STRINGZILLA_TARGET_NEON": "1",
+        "STRINGZILLA_TARGET_NEONAES": "1",
+        "STRINGZILLA_TARGET_NEONSHA": "1",
+        "STRINGZILLA_TARGET_SVE": "0",
+        "STRINGZILLA_TARGET_SVE2": "0",
+        "STRINGZILLA_TARGET_SVE2AES": "0",
+        "FORKUNION_TARGET_ARM64_YIELD": "1",
+        "FORKUNION_TARGET_ARM64_WFET": "0",
+        "FORKUNION_TARGET_ARM64_DC_CVAC": "1",
+        "FORKUNION_TARGET_ARM64_PRFM": "1",
+        "FORKUNION_TARGET_ARM64_LSE": "1",
+        "FORKUNION_TARGET_ARM64_RCPC": "1"
+      }
+    },
+    {
+      "name": "vera_rubin",
+      "inherits": "machine",
+      "displayName": "Vera with Rubin - compile only",
+      "description": "Olympus cores need Clang 22 or GCC 15 and CUDA 13.4 names no Rubin code, so it compiles 100f; WFET is on, as no compiler macro reports it, and SVE off, as on Grace.",
+      "cacheVariables": {
+        "USEARCH_MARCH": "olympus",
+        "USEARCH_CUDA_ARCH": "100f",
+        "NUMKONG_TARGET_NEON": "1",
+        "NUMKONG_TARGET_NEONHALF": "1",
+        "NUMKONG_TARGET_NEONSDOT": "1",
+        "NUMKONG_TARGET_NEONBFDOT": "1",
+        "NUMKONG_TARGET_NEONFHM": "1",
+        "NUMKONG_TARGET_SVE": "0",
+        "NUMKONG_TARGET_SVEHALF": "0",
+        "NUMKONG_TARGET_SVEBFDOT": "0",
+        "NUMKONG_TARGET_SVESDOT": "0",
+        "NUMKONG_TARGET_SVE2": "0",
+        "NUMKONG_TARGET_NEONFP8": "1",
+        "NUMKONG_TARGET_SME": "0",
+        "NUMKONG_TARGET_SMEF64": "0",
+        "NUMKONG_TARGET_SMEBI32": "0",
+        "STRINGZILLA_TARGET_NEON": "1",
+        "STRINGZILLA_TARGET_NEONAES": "1",
+        "STRINGZILLA_TARGET_NEONSHA": "1",
+        "STRINGZILLA_TARGET_SVE": "0",
+        "STRINGZILLA_TARGET_SVE2": "0",
+        "STRINGZILLA_TARGET_SVE2AES": "0",
+        "FORKUNION_TARGET_ARM64_YIELD": "1",
+        "FORKUNION_TARGET_ARM64_WFET": "1",
+        "FORKUNION_TARGET_ARM64_DC_CVAC": "1",
+        "FORKUNION_TARGET_ARM64_PRFM": "1",
+        "FORKUNION_TARGET_ARM64_LSE": "1",
+        "FORKUNION_TARGET_ARM64_RCPC": "1"
+      }
+    },
+    {
+      "name": "venice_mi450",
+      "inherits": "machine",
+      "displayName": "EPYC Venice with MI450 - compile only",
+      "description": "Clang 22 names no Zen 6 core, so it compiles at znver5 and spells the rows GCC 16's znver6 implies; gfx1250 covers MI450X and MI455X.",
+      "cacheVariables": {
+        "USEARCH_MARCH": "znver5",
+        "USEARCH_ROCM_ARCH": "gfx1250",
+        "NUMKONG_TARGET_HASWELL": "1",
+        "NUMKONG_TARGET_SKYLAKE": "1",
+        "NUMKONG_TARGET_ICELAKE": "1",
+        "NUMKONG_TARGET_GENOA": "1",
+        "NUMKONG_TARGET_SAPPHIRE": "1",
+        "NUMKONG_TARGET_SAPPHIREAMX": "0",
+        "NUMKONG_TARGET_GRANITEAMX": "0",
+        "NUMKONG_TARGET_DIAMOND": "0",
+        "NUMKONG_TARGET_DIAMONDAMX": "0",
+        "NUMKONG_TARGET_TURIN": "1",
+        "NUMKONG_TARGET_ALDER": "1",
+        "NUMKONG_TARGET_SIERRA": "1",
+        "STRINGZILLA_TARGET_WESTMERE": "1",
+        "STRINGZILLA_TARGET_GOLDMONT": "1",
+        "STRINGZILLA_TARGET_HASWELL": "1",
+        "STRINGZILLA_TARGET_SKYLAKE": "1",
+        "STRINGZILLA_TARGET_ICELAKE": "1",
+        "FORKUNION_TARGET_X86_PAUSE": "1",
+        "FORKUNION_TARGET_X86_TPAUSE": "0",
+        "FORKUNION_TARGET_X86_CLDEMOTE": "1",
+        "FORKUNION_TARGET_X86_CMPCCXADD": "0",
+        "FORKUNION_TARGET_X86_RAOINT": "0"
+      }
+    },
+    {
+      "name": "rocm",
+      "inherits": "base",
+      "displayName": "ROCm RelWithDebInfo - everything, the AMD arms included",
+      "description": "ROCm's Clang compiles every unit, the AMD ones device-only into embedded code objects and host-only around them, so the library still loads without `libamdhip64`. Narrowed to MI300's gfx942.",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "/opt/rocm/llvm/bin/clang",
+        "CMAKE_CXX_COMPILER": "/opt/rocm/llvm/bin/clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -gline-tables-only -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -gline-tables-only -DNDEBUG",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_ROCM_ARCH": "gfx942"
+      }
+    },
+    {
+      "name": "rocm_release",
+      "inherits": "rocm",
+      "displayName": "ROCm Release - every AMD class, CDNA3 through CDNA5",
+      "description": "Same targets as `rocm`, at Release and embedding code objects for every AMD class - what shipping artifacts need.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "CMAKE_CXX_FLAGS": "-ffile-prefix-map=${sourceDir}=.",
+        "USEARCH_ROCM_ARCH": "all"
+      }
+    },
+    {
+      "name": "linux_cuda_rocm",
+      "inherits": [
+        "library",
+        "linux"
+      ],
+      "displayName": "Linux CUDA and ROCm - the C library with both GPU vendors",
+      "description": "ROCm's Clang compiles every host unit and the AMD code objects, and NVCC hosts on it for the NVIDIA bundles, into one library that links neither vendor's runtime. One code per vendor, compile only.",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "/opt/rocm/llvm/bin/clang",
+        "CMAKE_CXX_COMPILER": "/opt/rocm/llvm/bin/clang++",
+        "USEARCH_CUDA_ARCH": "80",
+        "USEARCH_ROCM_ARCH": "gfx942"
+      }
+    },
+    {
+      "name": "metal",
+      "inherits": [
+        "base",
+        "clang",
+        "darwin"
+      ],
+      "displayName": "Metal RelWithDebInfo - everything, the Apple arms included",
+      "description": "The Apple classes, whose kernels compile from embedded source at first use, beside the CPU suites.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_METAL_ARCH": "all"
+      }
+    },
+    {
+      "name": "library",
+      "inherits": "base",
+      "displayName": "Library - the C 99 library alone, for packaging",
+      "description": "The C 99 library alone - what the language bindings and packages consume.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_DENSE_DTYPES": "11"
+      }
+    },
+    {
+      "name": "swift",
+      "inherits": "base",
+      "displayName": "Swift - the XCFramework or artifact bundle SwiftPM links",
+      "description": "The CPU library packed for SwiftPM. An Apple slice names its SDK and architecture, here or with -D, and any other target its Swift triples in USEARCH_SWIFT_TRIPLES.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "USEARCH_BUILD_SWIFT": "ON",
+        "USEARCH_DENSE_DTYPES": "11",
+        "USEARCH_SWIFT_SDK": "macosx",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0"
+      }
+    },
+    {
+      "name": "linux_arm64",
+      "inherits": "library",
+      "displayName": "Linux ARM64 Library - the C 99 library through Clang and LLD",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-aarch64-llvm.cmake"
+    },
+    {
+      "name": "android_arm64",
+      "inherits": "library",
+      "toolchainFile": "$env{ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_ANDROID_STL_TYPE": "c++_static",
+        "ANDROID_PLATFORM": "28",
+        "ANDROID_ABI": "arm64-v8a"
+      }
+    },
+    {
+      "name": "android_armv7",
+      "inherits": "library",
+      "toolchainFile": "$env{ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_ANDROID_STL_TYPE": "c++_static",
+        "ANDROID_PLATFORM": "28",
+        "ANDROID_ABI": "armeabi-v7a"
+      }
+    },
+    {
+      "name": "wasm32_emscripten",
+      "inherits": [
+        "base",
+        "wasm"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchain-wasm32-emscripten.cmake",
+      "cacheVariables": {
+        "USEARCH_MARCH": "v128",
+        "CMAKE_CROSSCOMPILING_EMULATOR": "node"
+      }
+    },
+    {
+      "name": "wasm64_emscripten",
+      "inherits": [
+        "base",
+        "wasm"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchain-wasm64-emscripten.cmake",
+      "cacheVariables": {
+        "USEARCH_MARCH": "v128relaxed",
+        "CMAKE_CROSSCOMPILING_EMULATOR": "node"
+      }
+    },
+    {
+      "name": "wasm32_wasi",
+      "inherits": [
+        "base",
+        "wasm"
+      ],
+      "toolchainFile": "${sourceDir}/cmake/toolchain-wasm32-wasi.cmake",
+      "cacheVariables": {
+        "USEARCH_MARCH": "v128"
+      }
+    },
+    {
+      "name": "msvc2026_x64",
+      "inherits": [
+        "base",
+        "windows"
+      ],
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "cacheVariables": {
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_DENSE_DTYPES": "11"
+      }
+    },
+    {
+      "name": "msvc2026_arm64",
+      "inherits": [
+        "base",
+        "windows"
+      ],
+      "generator": "Visual Studio 18 2026",
+      "architecture": "ARM64",
+      "cacheVariables": {
+        "USEARCH_BUILD_TEST": "ON",
+        "USEARCH_BUILD_SHARED": "ON",
+        "USEARCH_DENSE_DTYPES": "11"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "jobs": 0
+    },
+    {
+      "name": "check",
+      "configurePreset": "check",
+      "jobs": 0
+    },
+    {
+      "name": "cuda_check",
+      "configurePreset": "cuda_check",
+      "jobs": 0
+    },
+    {
+      "name": "relwithdebinfo",
+      "configurePreset": "relwithdebinfo",
+      "jobs": 0
+    },
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "jobs": 0
+    },
+    {
+      "name": "profile",
+      "configurePreset": "profile",
+      "jobs": 0
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "jobs": 0
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
+      "jobs": 0
+    },
+    {
+      "name": "cuda_trace",
+      "configurePreset": "cuda_trace",
+      "jobs": 0
+    },
+    {
+      "name": "cuda_release",
+      "configurePreset": "cuda_release",
+      "jobs": 0
+    },
+    {
+      "name": "xeon4_hopper",
+      "configurePreset": "xeon4_hopper",
+      "jobs": 0,
+      "targets": [
+        "usearch_shared"
+      ]
+    },
+    {
+      "name": "xeon6_blackwell",
+      "configurePreset": "xeon6_blackwell",
+      "jobs": 0,
+      "targets": [
+        "usearch_shared"
+      ]
+    },
+    {
+      "name": "grace_hopper",
+      "configurePreset": "grace_hopper",
+      "jobs": 0,
+      "targets": [
+        "usearch_shared"
+      ]
+    },
+    {
+      "name": "vera_rubin",
+      "configurePreset": "vera_rubin",
+      "jobs": 0,
+      "targets": [
+        "usearch_shared"
+      ]
+    },
+    {
+      "name": "rocm",
+      "configurePreset": "rocm",
+      "jobs": 0
+    },
+    {
+      "name": "rocm_release",
+      "configurePreset": "rocm_release",
+      "jobs": 0
+    },
+    {
+      "name": "linux_cuda_rocm",
+      "configurePreset": "linux_cuda_rocm",
+      "jobs": 0
+    },
+    {
+      "name": "metal",
+      "configurePreset": "metal",
+      "jobs": 0
+    },
+    {
+      "name": "library",
+      "configurePreset": "library",
+      "jobs": 0
+    },
+    {
+      "name": "swift",
+      "configurePreset": "swift",
+      "jobs": 0
+    },
+    {
+      "name": "linux_arm64",
+      "configurePreset": "linux_arm64",
+      "jobs": 0
+    },
+    {
+      "name": "android_arm64",
+      "configurePreset": "android_arm64",
+      "jobs": 0
+    },
+    {
+      "name": "android_armv7",
+      "configurePreset": "android_armv7",
+      "jobs": 0
+    },
+    {
+      "name": "wasm32_emscripten",
+      "configurePreset": "wasm32_emscripten",
+      "jobs": 0,
+      "targets": [
+        "usearch_static",
+        "usearch_test_c"
+      ]
+    },
+    {
+      "name": "wasm64_emscripten",
+      "configurePreset": "wasm64_emscripten",
+      "jobs": 0,
+      "targets": [
+        "usearch_static",
+        "usearch_test_c"
+      ]
+    },
+    {
+      "name": "wasm32_wasi",
+      "configurePreset": "wasm32_wasi",
+      "jobs": 0,
+      "targets": [
+        "usearch_static",
+        "usearch_test_c"
+      ]
+    },
+    {
+      "name": "msvc2026_x64",
+      "configurePreset": "msvc2026_x64",
+      "jobs": 0,
+      "configuration": "Release"
+    },
+    {
+      "name": "msvc2026_arm64",
+      "configurePreset": "msvc2026_arm64",
+      "jobs": 0,
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "stopOnFailure": true
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "relwithdebinfo",
+      "inherits": "base",
+      "configurePreset": "relwithdebinfo"
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "configurePreset": "release"
+    },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1 second_deadlock_stack=1"
+      }
+    },
+    {
+      "name": "cuda",
+      "inherits": "base",
+      "configurePreset": "cuda"
+    },
+    {
+      "name": "wasm32_emscripten",
+      "inherits": "base",
+      "configurePreset": "wasm32_emscripten",
+      "filter": {
+        "include": {
+          "name": "^usearch_test_c$"
+        }
+      }
+    },
+    {
+      "name": "wasm64_emscripten",
+      "inherits": "base",
+      "configurePreset": "wasm64_emscripten",
+      "filter": {
+        "include": {
+          "name": "^usearch_test_c$"
+        }
+      }
+    },
+    {
+      "name": "wasm32_wasi",
+      "inherits": "base",
+      "configurePreset": "wasm32_wasi",
+      "filter": {
+        "include": {
+          "name": "^usearch_test_c$"
+        }
+      }
+    },
+    {
+      "name": "msvc2026_x64",
+      "inherits": "base",
+      "configurePreset": "msvc2026_x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "msvc2026_arm64",
+      "inherits": "base",
+      "configurePreset": "msvc2026_arm64",
+      "configuration": "Release"
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "debug",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "debug"
+        },
+        {
+          "type": "build",
+          "name": "debug"
+        },
+        {
+          "type": "test",
+          "name": "debug"
+        }
+      ]
+    },
+    {
+      "name": "release",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "release"
+        },
+        {
+          "type": "build",
+          "name": "release"
+        },
+        {
+          "type": "test",
+          "name": "release"
+        }
+      ]
+    },
+    {
+      "name": "tsan",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "tsan"
+        },
+        {
+          "type": "build",
+          "name": "tsan"
+        },
+        {
+          "type": "test",
+          "name": "tsan"
+        }
+      ]
+    },
+    {
+      "name": "cuda",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cuda"
+        },
+        {
+          "type": "build",
+          "name": "cuda"
+        },
+        {
+          "type": "test",
+          "name": "cuda"
+        }
+      ]
+    },
+    {
+      "name": "wasm32_emscripten",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "wasm32_emscripten"
+        },
+        {
+          "type": "build",
+          "name": "wasm32_emscripten"
+        },
+        {
+          "type": "test",
+          "name": "wasm32_emscripten"
+        }
+      ]
+    },
+    {
+      "name": "wasm64_emscripten",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "wasm64_emscripten"
+        },
+        {
+          "type": "build",
+          "name": "wasm64_emscripten"
+        },
+        {
+          "type": "test",
+          "name": "wasm64_emscripten"
+        }
+      ]
+    },
+    {
+      "name": "wasm32_wasi",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "wasm32_wasi"
+        },
+        {
+          "type": "build",
+          "name": "wasm32_wasi"
+        },
+        {
+          "type": "test",
+          "name": "wasm32_wasi"
+        }
+      ]
+    }
+  ]
+}

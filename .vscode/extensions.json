@@ -1,10 +1,24 @@
 {
-    "recommendations": [
-        "vknabel.vscode-apple-swift-format",
-        "sswg.swift-lang",
-        "ms-python.black-formatter",
-        "ms-vscode.cpptools-extension-pack",
-        "xaver.clang-format",
-        "swellaby.rust-pack"
-    ]
+  "recommendations": [
+    "charliermarsh.ruff",
+    "cheshirekow.cmake-format",
+    "dprint.dprint",
+    "dsvictor94.promela",
+    "golang.go",
+    "llvm-vs-code-extensions.vscode-clangd",
+    "ms-dotnettools.csharp",
+    "ms-python.python",
+    "ms-vscode.cmake-tools",
+    "redhat.java",
+    "rust-lang.rust-analyzer",
+    "swiftlang.swift-vscode",
+    "tamasfe.even-better-toml",
+    "yzhang.markdown-all-in-one"
+  ],
+  "unwantedRecommendations": [
+    "ms-python.black-formatter",
+    "ms-vscode.cpptools",
+    "ms-vscode.cpptools-extension-pack",
+    "xaver.clang-format"
+  ]
 }
