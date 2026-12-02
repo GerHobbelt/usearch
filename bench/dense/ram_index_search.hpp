@@ -27,6 +27,7 @@
 
 #include <chrono> // `std::chrono::steady_clock`
 #include <memory> // `std::unique_ptr`
+#include <utility> // `std::to_underlying` - a status code printed
 #include <vector> // `std::vector`
 
 #include <fmt/format.h>
@@ -94,7 +95,7 @@ struct bench_context {
 /** Builds the index on the chosen memory domain, reserves it for the viewed rows, and sizes every
  *  thread's state off the executor - everything fallible, before any clock starts. */
 template <typename streamed_dataset_type_>
-bool prepare(streamed_dataset_type_& streamed, ram_executor_t& executor) {
+bool prepare(streamed_dataset_type_& streamed, ram_executor<fu::pool_t>& executor) {
     using bench_t = typename streamed_dataset_type_::bench_t;
     using index_t = typename bench_t::index_t;
     using allocator_t = typename bench_t::allocator_t;
@@ -168,7 +169,7 @@ bool prepare(streamed_dataset_type_& streamed, ram_executor_t& executor) {
 /** Inserts the rows past the loaded base, one vector per task: viewed in place when the scalars
  *  match, or cast through the thread's staging area, then inserted into the one index. */
 template <typename streamed_dataset_type_>
-bool run_insertion(streamed_dataset_type_& streamed, ram_executor_t& executor) {
+bool run_insertion(streamed_dataset_type_& streamed, ram_executor<fu::pool_t>& executor) {
     using scalar_t = typename streamed_dataset_type_::scalar_t;
     using bench_t = typename streamed_dataset_type_::bench_t;
     using candidates_count_t = typename bench_t::candidates_count_t;
@@ -254,7 +255,7 @@ bool run_insertion(streamed_dataset_type_& streamed, ram_executor_t& executor) {
 /** Refines every node, round after round, each one healing, gathering and re-stitching the graph,
  *  and stops at the first round that re-wires nothing. */
 template <typename streamed_dataset_type_>
-bool run_refinement(streamed_dataset_type_& streamed, ram_executor_t& executor) {
+bool run_refinement(streamed_dataset_type_& streamed, ram_executor<fu::pool_t>& executor) {
     using bench_t = typename streamed_dataset_type_::bench_t;
     using index_t = typename bench_t::index_t;
     using candidates_count_t = typename bench_t::candidates_count_t;
@@ -284,7 +285,7 @@ bool run_refinement(streamed_dataset_type_& streamed, ram_executor_t& executor) 
     for (std::size_t pass = 0; pass != max_refines; ++pass) {
         auto [plan, plan_status] = bench.index->plan_refine(config);
         if (failed(plan_status)) {
-            fmt::println("Failed to open refinement round {}: status {}", pass, int(plan_status.code));
+            fmt::println("Failed to open refinement round {}: status {}", pass, std::to_underlying(plan_status.code));
             return false;
         }
         for (std::unique_ptr<typename bench_t::traversal_t> const& traversal : bench.traversals)
@@ -314,7 +315,7 @@ bool run_refinement(streamed_dataset_type_& streamed, ram_executor_t& executor) 
         }
         auto const [pass_result, pass_status] = plan.finish();
         if (failed(pass_status)) {
-            fmt::println("Refinement pass {} failed: status {}", pass, int(pass_status.code));
+            fmt::println("Refinement pass {} failed: status {}", pass, std::to_underlying(pass_status.code));
             return false;
         }
         changed_per_pass.push_back(pass_result.changed_nodes);
@@ -351,7 +352,7 @@ bool save_index(streamed_dataset_type_& streamed) {
 /** Every query is one task: cast through the thread's staging area if needed - before the clock - then searched,
  *  ranked by its heads under an indexer, and translated through the ID → row map into the judged hits. */
 template <typename streamed_dataset_type_>
-bool run_search(streamed_dataset_type_& streamed, ram_executor_t& executor) {
+bool run_search(streamed_dataset_type_& streamed, ram_executor<fu::pool_t>& executor) {
     using bench_t = typename streamed_dataset_type_::bench_t;
     using index_t = typename bench_t::index_t;
     using candidates_count_t = typename bench_t::candidates_count_t;
@@ -431,7 +432,7 @@ struct search_workload_t {
     static constexpr bool dot_only_k = false;
 
     template <typename streamed_dataset_type_>
-    bool run(streamed_dataset_type_& streamed, ram_executor_t& executor) const {
+    bool run(streamed_dataset_type_& streamed, ram_executor<fu::pool_t>& executor) const {
         return run_search(streamed, executor);
     }
 };
@@ -484,7 +485,7 @@ int stage_and_run(bench_launch<dataset_scalar_type_> const& launch, nk_kernel_ki
     // Self-queries keep the harness usable on a lone vectors file, without recall.
     nk::matrix_view<dataset_scalar_type_> const source_queries =
         dataset.has_queries() ? dataset.queries()
-                              : sliced_vectors(nk::range(std::size_t {0}, min_of<std::size_t>(1000, rows)), nk::slice);
+                              : sliced_vectors[nk::range(std::size_t {0}, min_of<std::size_t>(1000, rows)), nk::slice];
 
     bench_context_type_ bench {launch.settings, kernel};
     streamed_t streamed {bench, sliced_vectors, source_queries};

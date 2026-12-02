@@ -21,7 +21,7 @@
 #include <memory>      // `std::unique_ptr` - an audit's pinned counters
 #include <span>        // `std::span` - the parts' bases, the counts of a graph product
 #include <type_traits> // `std::is_same_v`
-#include <utility>     // `std::exchange` - a moved-from plan forgets its index, `std::forward`
+#include <utility>     // `std::exchange` - a moved-from plan forgets its index, `std::forward`, `std::to_underlying`
 
 #include <forkunion/atomics.hpp> // `fu::standard_atomic_ref` - the published words
 #include <forkunion/types.hpp>   // `fu::wait_capped_t` - the watermark's turn
@@ -1486,6 +1486,8 @@ struct vram_shard_core {
             root_ = root;
             next_pass_ = 0;
             step_ = root == node_id_unknown_k ? step_t::done_k : step_t::expand_k;
+            // Until the first batch lands the copied counters hold the last check's sweep.
+            if (counters_) counters_->swept = root == node_id_unknown_k ? 0 : 2;
         }
 
         /** Turns to @p step from its first pass, answering whether a batch follows. */
@@ -1659,7 +1661,7 @@ struct vram_shard_core {
         /** The phase the plan is in. */
         phase_t phase() const noexcept { return phase_; }
 
-        /** The position of the round's phase in hand among its six, from the opening health check
+        /** The position of the round's phase in hand among its seven, from the opening health check
          *  to the closing one; zero outside a round's phases. */
         std::size_t ordinal() const noexcept { return rounding() ? round_ordinal(phase_, swept_after_) : 0; }
 
@@ -1999,7 +2001,7 @@ struct vram_shard_core {
         /** The phase the plan is in: a move's, then the bound target's round's. */
         phase_t phase() const noexcept { return moving() ? moves_ : rounds_.phase(); }
 
-        /** Where the round's phase sits among its six, and its units done and in all; none in the
+        /** Where the round's phase sits among its seven, and its units done and in all; none in the
          *  moves, which report nothing. */
         std::size_t ordinal() const noexcept { return moving() ? 0 : rounds_.ordinal(); }
         std::size_t completed() const noexcept { return moving() ? 0 : rounds_.completed(); }
@@ -3092,7 +3094,7 @@ struct vram_shard_core {
         std::size_t const source_row_bytes = packed_bytes(rows.dtype, rows.columns);
         std::size_t const source_pitch = rows.stride ? rows.stride : source_row_bytes;
         if (rows.dtype == vector_dtype_) {
-            if (failed(vendor_t::copy_2d(api(), staging, row_bytes(), rows.data, source_pitch, source_row_bytes,
+            if (failed(vendor_t::copy_2d(api(), staging, row_bytes(), rows.start, source_pitch, source_row_bytes,
                                          distinct, stream)))
                 return status_code_t::device_k;
         }
@@ -3164,7 +3166,7 @@ struct vram_shard_core {
                 failed(cast))
                 return cast;
         }
-        if (failed(vendor_t::copy_2d(api(), outputs.data, outputs.stride, exported, exported_row_bytes,
+        if (failed(vendor_t::copy_2d(api(), outputs.start, outputs.stride, exported, exported_row_bytes,
                                      exported_row_bytes, outputs.rows, stream)) ||
             (!carry.empty() &&
              failed(vendor_t::copy(api(), carry.data(), attended + values, carry.size_bytes(), stream))))
@@ -3502,7 +3504,7 @@ struct vram_shard_core {
             if (succeeded(queued)) queued = kernels_.launch_(*kernels, kernel, 0, blocks, 0, stream, arguments);
         };
         auto island_step = [&](vram_kernel_t kernel, vram_island_pass_t pass) noexcept {
-            health.pass = static_cast<u32_t>(pass);
+            health.pass = std::to_underlying(pass);
             launch(kernel, striding);
         };
         // Each pass of a fixpoint zeroes the counters of its parity, which the one after it reads.
@@ -3526,7 +3528,7 @@ struct vram_shard_core {
             passes(vram_kernel_t::health_islands_k, counters->marked, nullptr);
             break;
         case step_t::components_k:
-            health.pass = static_cast<u32_t>(plan.island_pass_);
+            health.pass = std::to_underlying(plan.island_pass_);
             if (plan.island_pass_ != vram_island_pass_t::settle_k) {
                 passes(vram_kernel_t::island_components_k, counters->relabeled, nullptr);
                 break;
@@ -3543,7 +3545,7 @@ struct vram_shard_core {
                 island_step(vram_kernel_t::label_islands_k, pass);
             [[fallthrough]];
         case step_t::labels_k:
-            health.pass = static_cast<u32_t>(vram_island_pass_t::weak_k);
+            health.pass = std::to_underlying(vram_island_pass_t::weak_k);
             passes(vram_kernel_t::label_islands_k, counters->relabeled, nullptr);
             zeroed(counters->components);
             island_step(vram_kernel_t::label_islands_k, vram_island_pass_t::weak_count_k);
@@ -4263,7 +4265,7 @@ struct vram_shard_core {
         vram_arguments_t arguments {};
         vram_gather_t& gather = arguments.gather;
         gather.source = vectors_rows_();
-        gather.outputs = outputs.data;
+        gather.outputs = outputs.start;
         gather.rows = rows.data();
         gather.source_stride = row_bytes();
         gather.output_stride = outputs.stride;
@@ -4401,7 +4403,7 @@ struct vram_shard_core {
         vram_arguments_t arguments {};
         vram_maxsim_t& maxsim = arguments.maxsim;
         maxsim.storage = storage();
-        maxsim.queries = queries.data;
+        maxsim.queries = queries.start;
         maxsim.query_offsets = query_offsets.data();
         maxsim.queries_count = static_cast<u32_t>(query_offsets.size() - 1);
         maxsim.nominee_offsets = nominee_offsets.data();

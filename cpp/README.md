@@ -1,6 +1,8 @@
 # USearch for C++
 
-The C++ SDK is a header-only C++20 layer over the stable C ABI in `c/usearch/`, linking the same pre-instantiated `libusearch_static` or `libusearch_shared`, so no index template is instantiated in your build.
+The C++ SDK is a header-only C++23 layer over the stable C ABI in `c/usearch/`, linking the same pre-instantiated `libusearch_static` or `libusearch_shared`, so no index template is instantiated in your build.
+Its headers need a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
 It includes nothing but the C headers and the standard library, throws nothing, and allocates nothing on any call path.
 It exposes dense, sequence, shape and geospatial indexes, and the Apache Arrow converters.
 Every symbol is documented in its header under `cpp/usearch/`, and `usearch/usearch.hpp` includes them all.
@@ -8,7 +10,7 @@ Every symbol is documented in its header under `cpp/usearch/`, and `usearch/usea
 ## Installation
 
 ```sh
-cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_SHARED=1 && cmake --build build_release
+cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_LIBRARIES=1 && cmake --build build_release
 ```
 
 That build compiles the four most common dense storage types, `bf16`, `u1x8`, `i8` and `e4m3`, and an index over any other is refused with `status_code_t::unsupported_k`; `-D USEARCH_DENSE_DTYPES=11` compiles all eleven.
@@ -540,25 +542,24 @@ std::printf("%zu entries under the key\n", entries);
 
 ## Sequence Indexes
 
-A `sequence_index_t` searches byte strings, UTF-8 text, DNA, RNA and proteins under edit distances and alignments.
+A `sequence_index_t` searches proteins by global alignment, DNA and RNA by shifted overlap on either strand, and UTF-8 text by window containment in any case.
 Its sequences cross as one `tape_view<std::uint8_t>`, the Apache Arrow `Binary` layout of bytes end to end around one more 32- or 64-bit offset than entries, so the two runs of an Arrow column pass as they are.
 
 ```cpp
-auto [index, index_status] = us::sequence_index_t::init_ram({.metric = usearch_sequence_metric_levenshtein_utf8_k});
-std::uint8_t const words[] = {'k', 'i', 't', 't', 'e', 'n', 's', 'i', 't', 't',
-                              'i', 'n', 'g', 'm', 'i', 't', 't', 'e', 'n'};
-std::uint64_t const offsets[] = {0, 6, 13, 19};
+auto [index, index_status] = us::sequence_index_t::init_ram({.metric = usearch_sequence_metric_utf8_containment_k});
+std::uint8_t const words[] = {'k', 'i', 't', 't', 'e', 'n', 's', 'i', 't', 't', 'i', 'n', 'g'};
+std::uint64_t const offsets[] = {0, 6, 13};
 us::status_t const inserted = index.insert(keys, {words, offsets});
 
-std::uint8_t const probe[] = {'s', 'i', 't', 't', 'i', 'n'};
-std::uint64_t const probe_offsets[] = {0, 6};
 auto [arena, arena_status] = us::arena_t::make();
-auto [matches, status] = index.search({probe, probe_offsets}, 1, arena);
-assert(matches.scores[0] == 1); // one edit away
+auto [matches, status] = index.search({words + 6, std::span(offsets).first(2)}, 1, arena);
+auto [stored, stored_status] = index.get(keys[1], arena); // stored.entry(0) spans "sitting"
 ```
 
-`usearch_sequence_metric_needleman_wunsch_k` takes `weights`, a 256 × 256 substitution matrix with a gap cost, and `usearch_sequence_metric_overlap_k` takes `window_widths`; every load and view names the weights again, since no checkpoint records them.
-`get` writes a key's sequences into an arena as `sequence_entries_t`, whose `entry(position)` spans one sequence's bytes, and `count` reports a key's entries with their total and largest byte lengths.
+`count` answers a key's entries with their total and largest byte lengths.
+A metric names everything about its sequences; `usearch_sequence_costs_t`, similarities between raw bytes with a gap cost, replaces a metric's own costs, and `utf8_containment` takes none.
+A checkpoint records the costs, so loads and views take none, and a stored text reads back folded.
+Protein alignments and containments keep a sketch of `sketch_bytes` in front of each sequence, 512 when the init names none; searches walk the sketches first and the score from what that walk found, and `sequence_search_config_t::hints` starts a RAM search from an earlier one's matches.
 The receivers, reports and plans work as the dense ones do: `refine` and `reshard` take a `sequence_refine_plan_t` or a `sequence_reshard_plan_t` and answer a `usearch_refine_report_t`.
 
 ## Shape Indexes

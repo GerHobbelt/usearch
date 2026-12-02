@@ -1,13 +1,15 @@
 # USearch for C
 
 This is the C 99 interface every other binding wraps: the headers in `c/usearch/`, compiled into `libusearch_shared` and `libusearch_static`.
-Building the library takes CMake 3.28 and a C++20 compiler, while calling it takes any C99 compiler.
+Building the library needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
+Calling it takes any C99 compiler.
 It exposes all four modalities, each served by the engine in RAM, on NVMe and on NVIDIA, AMD and Apple GPUs, short of geospatial sets and `f32` shapes on Apple; `-D USEARCH_BUILD_STUB=1` adds a brute-force stand-in under the same names.
 
 ## Installation
 
 ```sh
-cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_SHARED=1 -D USEARCH_DENSE_DTYPES=11 && cmake --build build_release --config Release
+cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_LIBRARIES=1 -D USEARCH_DENSE_DTYPES=11 && cmake --build build_release --config Release
 ```
 
 That leaves both libraries in `build_release/`, holding all eleven dense storage types; precompiled ones ship on the [releases page](https://github.com/unum-cloud/USearch/releases).
@@ -20,7 +22,7 @@ It holds both stripped libraries, the C headers, the C++ wrappers in `cpp/usearc
 A top-level build installs by default; the engine headers needing NumKong, ForkUnion, StringZilla or SmashTable never install, so their users vendor USearch through `FetchContent`.
 
 ```sh
-cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_SHARED=1 -D USEARCH_INSTALL=1 -D USEARCH_DENSE_DTYPES=11
+cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_LIBRARIES=1 -D USEARCH_INSTALL=1 -D USEARCH_DENSE_DTYPES=11
 cmake --build build_release --config Release
 cpack --config build_release/CPackConfig.cmake # usearch-<version>-<platform>-sdk.tar.gz, a ZIP on Windows
 ```
@@ -480,7 +482,7 @@ An insertion claims every entry before its first report, so its handler only rep
 
 ### Retrieval and Streaming
 
-`usearch_dense_get` writes every vector stored under one key into an arena, shard by shard and in insertion order within each, as the [Arenas](#arenas) example shows; an absent key leaves `vectors->data` `NULL`.
+`usearch_dense_get` writes every vector stored under one key into an arena, shard by shard and in insertion order within each, as the [Arenas](#arenas) example shows; an absent key leaves `vectors->data` as a null pointer.
 A cursor walks the graph, every entry in storage order or breadth-first from `starts`, its keys and, when asked, each entry's `links` copied into an arena batch by batch:
 
 ```c
@@ -550,7 +552,7 @@ Insertions never overlap a refinement: one running refuses it with `usearch_stat
 Nothing waits, so a service schedules refinements between its insertion bursts and retries a refused call.
 
 Without a plan the index keeps nothing of a stopped round.
-Each long verb has a plan type of its own, `usearch_dense_refine_plan_t` here and `usearch_dense_reshard_plan_t` for [resharding](#resharding), and takes it with an optional `phase` output: a `NULL` `plan` runs to the end, a `NULL` pointee opens a plan that a cancel leaves live, and a live plan continues where the cancel came, or starts the next round from the same root once the last one ended.
+Each long verb has a plan type of its own, `usearch_dense_refine_plan_t` here and `usearch_dense_reshard_plan_t` for [resharding](#resharding), and takes it with an optional `phase` output: a null `plan` runs to the end, a `NULL` pointee opens a plan that a cancel leaves live, and a live plan continues where the cancel came, or starts the next round from the same root once the last one ended.
 `phase` is a `usearch_phase_progress_t`: the `usearch_phase_t` the call stopped in, or `usearch_phase_done_k` once its round ended, with that phase's ordinal and the units it completed of its total.
 `usearch_phase_name` spells a phase as the list above does, and `usearch_phase_from_name` reads the spelling back.
 `usearch_dense_refine_plan_finish` closes the round in hand, reports it and frees the plan, whatever it answers.
@@ -745,13 +747,15 @@ usearch_dense_health(&(usearch_dense_health_t) {
 
 ## Sequence Indexes
 
-A sequence index searches byte strings, UTF-8 text, DNA, RNA and proteins under edit distances and alignments, in RAM, on NVMe or on GPUs.
+A sequence index searches proteins, DNA, RNA and UTF-8 text, in RAM, on NVMe or on GPUs.
 Variable-length entries travel as Apache Arrow tapes, `usearch_tape_view_t`: the elements end to end, and `count + 1` offsets around them, 32-bit or 64-bit as its `layout` says, so sequences are bytes with byte offsets:
 
 ```c
 usearch_sequence_index_t sequences = NULL;
 usearch_sequence_init_ram(&(usearch_sequence_init_ram_t) {
-    .index = &sequences, .outcome = &outcome, .metric = usearch_sequence_metric_levenshtein_utf8_k});
+    .index = &sequences,
+    .outcome = &outcome,
+    .metric = usearch_sequence_metric_utf8_containment_k});
 
 char const tape[] = "kittensittingmitten";
 uint64_t const offsets[4] = {0, 6, 13, 19};
@@ -780,12 +784,22 @@ usearch_sequence_search(&(usearch_sequence_search_t) {.index = sequences,
                                                       .wanted = 3});
 ```
 
-The kinds are Levenshtein over bytes or UTF-8 code points, Needleman-Wunsch with a linear gap, and overlap, the share of fixed-width windows one side misses of the other.
-Needleman-Wunsch takes `usearch_sequence_weights_t`, a 256×256 substitution matrix with a gap cost, and the overlap kind takes `window_widths` in bytes, each refused by every other kind with `usearch_status_config_mismatch_k`.
+| Metric | Sequences | Score |
+| :-- | :-- | :-- |
+| `protein_alignment` | proteins, BLOSUM62 classes | global alignment with linear gaps |
+| `dna_overlap` | DNA and RNA, both strands | aligning one sequence sliding over the other, at the shift most windows vote for |
+| `utf8_containment` | UTF-8 text in any case | the share of the query's distinct windows of 5 and 8 bytes the stored side lacks |
+
+The metric names everything about the sequences, so there is no alphabet to pass; `costs`, 256×256 similarities between raw bytes and a gap, replaces a metric's own where it has them, and `utf8_containment` refuses any with `usearch_status_config_mismatch_k`.
+Inputs are raw bytes, which the library folds itself, and a stored sequence reads back folded: packed class codes for proteins, one class code a byte for DNA, and case-folded UTF-8 for text.
+A checkpoint records the classes and the costs, so loads and views take none.
+Protein alignments and containments keep a sketch in front of every sequence, `sketch_bytes` long: zero on init takes 512, any other multiple of four is kept, the checkpoint records it, and a load or a view may name other bytes, every sketch then written afresh; `dna_overlap` keeps none and refuses any.
+Builds link the graph by sketches, and every search walks twice on every residency: by the sketches first, then by the score from the nearest nodes that walk found, a neighbor list's worth, which `stats.seeding_distances` counts apart.
+`search` takes `hints` from an earlier search on RAM, ahead of the sketch walk's nodes, as shapes do.
 The verbs mirror the dense ones: `init_ram`, `init_vram`, `load_ram`, `load_vram`, `view_ram`, `reserve`, `clear`, `insert`, `refine`, `search` with a predicate, `get` writing tapes into an arena, `cursor_next` writing keys and their links, `reshard`, `save`, `metadata_read`, the `_buffer` forms of `load_ram`, `save` and `metadata_read`, and `describe`, while `count` also reports a key's total and largest byte lengths.
 A key already holding `values_per_key` entries rejects the whole insertion with `usearch_status_overflow_k`.
 The engine serves every kind in RAM, on NVMe and on NVIDIA, AMD and Apple GPUs, and answers `view_ram` with `usearch_status_unsupported_k`; `refine` and `reshard` serve every mutable index, while `sample`, `health` and cursors with `starts` and `links` serve RAM indexes and NVMe views.
-The stand-in serves every kind by textbook dynamic programming, quadratic and unbanded, and reports alignment similarities negated.
+The stand-in serves every score by a full scan over textbook kernels, aligns in quadratic time, and reports costed alignments as negated similarities.
 
 ## Shape Indexes
 

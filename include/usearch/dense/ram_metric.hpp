@@ -34,10 +34,9 @@
  *  @b Trampoline - @c invoke_scores_<fan_out,kit> is the one place the load, update, finalize,
  *  through, prefetch, demote choreography lives, run by @c invoke_under_target_ under the kit's
  *  target, so its kernels inline with no flags on the unit. It reads everything it needs, like
- *  @c scalar_t, @c step_vec_t and @c reduce_accumulators, off the kit. Lane fan-out is unrolled
- *  via @c std::index_sequence so the same body emits clean code for both @b 1-to-1 and @b 1-to-4.
- *  The state array is always sized 4, as NumKong's finalize is hardcoded fan-out-4; for 1-to-1
- *  the bottom three slots hold register noise, and lanes 1-3 are dropped when extracting.
+ *  @c scalar_t, @c step_vec_t and @c reduce_accumulators, off the kit. Lane fan-out is a loop over
+ *  the compile-time count, so one body serves both @b 1-to-1 and @b 1-to-4, and NumKong's finalize
+ *  reads four initialized accumulators even when only lane 0 is returned.
  *
  *  @b Entry-points - free function templates @c distance<kit> and @c distances<kit>, taking the
  *  quads kit an engine was handed and the metric as their first argument. Call sites read
@@ -100,7 +99,7 @@
 #include <limits>      // `std::numeric_limits` - the unit-RMS cast's epsilon
 #include <span>        // `std::span` - the tile an elementwise loop raises in place
 #include <type_traits> // `std::is_same_v` - which scalar a kit takes
-#include <utility>     // `std::index_sequence` - the unrolled fan-out
+#include <utility>     // `std::forward` - the trampolines' arguments
 
 #include <numkong/numkong.h>
 #include <numkong/types.hpp>
@@ -3052,7 +3051,7 @@ nk::matrix_view<scalar_type_> import_rows(rows_view_t source, std::size_t first,
     for (std::size_t row = 0; row != count; ++row)
         import_row<elementwise_kit_type_, rmscast_kit_type_>(source, first + row, kernel, staging.row(row).as_vector(),
                                                              widened);
-    return staging(nk::range(0, count), nk::slice);
+    return staging[nk::range(0, count), nk::slice];
 }
 
 /** Writes @p native, one row in @p native_dtype, as row @p row of @p target in its scalar: a byte
@@ -3602,10 +3601,8 @@ template <a_quads_kit kit_>
 /**
  *  @brief The only place the load, update, finalize, through, prefetch, demote choreography lives.
  *
- *  Lane fan-out is unrolled via @c std::index_sequence so the same body emits clean code
- *  for both @b 1-to-1 and @b 1-to-4. The state array is always sized 4 (NumKong's
- *  finalize is hardcoded fan-out-4); for 1-to-1 the bottom three slots are left as
- *  register noise and the resulting lanes 1-3 are dropped at extract time.
+ *  Lane fan-out is a loop over the compile-time @p fan_out_, so one body serves both @b 1-to-1 and
+ *  @b 1-to-4. NumKong's finalize reads all four accumulators, so all four start initialized.
  */
 template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
 [[gnu::always_inline]] inline scores_result<typename kit_::scalar_t::dot_result_t, fan_out_> invoke_scores_( //
@@ -3614,7 +3611,7 @@ template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
     vector_norms<typename kit_::scalar_t::dot_result_t> query_norms,                                         //
     std::array<nk::vector_view<typename kit_::scalar_t>, fan_out_> candidates,                               //
     std::array<vector_norms<typename kit_::scalar_t::dot_result_t>, fan_out_> candidates_norms,              //
-    std::array<nk::vector_view<typename kit_::scalar_t>, fan_out_> next_candidates,                          //
+    [[maybe_unused]] std::array<nk::vector_view<typename kit_::scalar_t>, fan_out_> next_candidates,         //
     [[maybe_unused]] prefetcher_type_ const& prefetcher) noexcept {
 
     static_assert(fan_out_ == 1 || fan_out_ == quad_lanes_k, "Only 1-to-1 and 1-to-4 fan-outs are supported");
@@ -3633,54 +3630,37 @@ template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
     for (accumulator_t& accumulator : accumulators) kit_::init_accumulator(&accumulator);
 
     auto const* query_base = query.data();
-    auto candidate_bases = [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-        return std::array<decltype(query.data()), fan_out_> {candidates[lane_index].data()...};
-    }(std::make_index_sequence<fan_out_> {});
-    [[maybe_unused]] auto next_bases = [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-        return std::array<decltype(query.data()), fan_out_> {next_candidates[lane_index].data()...};
-    }(std::make_index_sequence<fan_out_> {});
 
     std::size_t const total_dimensions = query.size();
     std::size_t const tail_dimensions = total_dimensions % kit_::step_dimensions;
     std::size_t passed_dimensions = 0;
 
-    alignas(64) step_vec_t query_step_vec;
-    alignas(64) step_vec_t candidate_step_vecs[fan_out_];
+    alignas(64) step_vec_t query_step_vec, candidate_step_vec;
     for (; passed_dimensions + kit_::step_dimensions <= total_dimensions; passed_dimensions += kit_::step_dimensions) {
         std::size_t const value_offset = passed_dimensions / dims_per_value;
         kit_::load_step(query_base + value_offset, &query_step_vec);
-        [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-            (kit_::load_step(candidate_bases[lane_index] + value_offset, &candidate_step_vecs[lane_index]), ...);
-        }(std::make_index_sequence<fan_out_> {});
-
-        [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-            (kit_::update_accumulator(&accumulators[lane_index], query_step_vec, candidate_step_vecs[lane_index],
-                                      passed_dimensions, kit_::step_dimensions),
-             ...);
-        }(std::make_index_sequence<fan_out_> {});
+        for (std::size_t lane = 0; lane != fan_out_; ++lane) {
+            kit_::load_step(candidates[lane].data() + value_offset, &candidate_step_vec);
+            kit_::update_accumulator(&accumulators[lane], query_step_vec, candidate_step_vec, passed_dimensions,
+                                     kit_::step_dimensions);
+        }
 
         // One prefetch per line of the next quad, at the depth this quad has reached.
-        if constexpr (prefetcher_type_::prefetches_k)
-            if (value_offset * sizeof(scalar_t) % default_alignment_k == 0)
-                [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-                    (prefetcher.prefetch(next_bases[lane_index] + value_offset, default_alignment_k), ...);
-                }(std::make_index_sequence<fan_out_> {});
+        if constexpr (prefetcher_type_::prefetches_k) {
+            bool const line_starts = value_offset * sizeof(scalar_t) % default_alignment_k == 0;
+            for (std::size_t lane = 0; line_starts && lane != fan_out_; ++lane)
+                prefetcher.prefetch(next_candidates[lane].data() + value_offset, default_alignment_k);
+        }
     }
 
     if (tail_dimensions) {
         std::size_t const value_offset = passed_dimensions / dims_per_value;
         kit_::load_tail(query_base + value_offset, &query_step_vec, tail_dimensions);
-        [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-            (kit_::load_tail(candidate_bases[lane_index] + value_offset, &candidate_step_vecs[lane_index],
-                             tail_dimensions),
-             ...);
-        }(std::make_index_sequence<fan_out_> {});
-
-        [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-            (kit_::update_accumulator(&accumulators[lane_index], query_step_vec, candidate_step_vecs[lane_index],
-                                      passed_dimensions, tail_dimensions),
-             ...);
-        }(std::make_index_sequence<fan_out_> {});
+        for (std::size_t lane = 0; lane != fan_out_; ++lane) {
+            kit_::load_tail(candidates[lane].data() + value_offset, &candidate_step_vec, tail_dimensions);
+            kit_::update_accumulator(&accumulators[lane], query_step_vec, candidate_step_vec, passed_dimensions,
+                                     tail_dimensions);
+        }
     }
 
     // u8/i8 finalize takes 8 args (DPBUSD bias correction); float-path takes 6.
@@ -3688,9 +3668,7 @@ template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
     alignas(64) finalized_vec_t dot_products_vec;
     if constexpr (quads_compensated<kit_>) {
         alignas(16) quad<dot_result_t> candidates_sums_array {};
-        [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-            ((candidates_sums_array[lane_index] = candidates_norms[lane_index].sum), ...);
-        }(std::make_index_sequence<fan_out_> {});
+        for (std::size_t lane = 0; lane != fan_out_; ++lane) candidates_sums_array[lane] = candidates_norms[lane].sum;
         kit_::reduce_accumulators(
             &accumulators[0], &accumulators[1], &accumulators[2], &accumulators[3], total_dimensions, query_norms.sum,
             reinterpret_cast<finalized_vec_t const*>(candidates_sums_array.data()), &dot_products_vec);
@@ -3702,9 +3680,7 @@ template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
 
     // Now infer the metric's distance from the inner product, in vec form.
     alignas(16) quad<dot_result_t> candidates_sumsqs_array {};
-    [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-        ((candidates_sumsqs_array[lane_index] = candidates_norms[lane_index].sumsq), ...);
-    }(std::make_index_sequence<fan_out_> {});
+    for (std::size_t lane = 0; lane != fan_out_; ++lane) candidates_sumsqs_array[lane] = candidates_norms[lane].sumsq;
     quad<f32_t> const distances_array = convert_to_distances<kit_>(
         kernel, dot_products_vec, query_norms.sumsq,
         *reinterpret_cast<finalized_vec_t const*>(candidates_sumsqs_array.data()));
@@ -3712,10 +3688,10 @@ template <std::size_t fan_out_, a_quads_kit kit_, typename prefetcher_type_>
     static_assert(sizeof(finalized_vec_t) == quad_lanes_k * sizeof(dot_result_t), "A finalize holds four dot lanes");
     quad<dot_result_t> const& dots_array = *reinterpret_cast<quad<dot_result_t> const*>(&dot_products_vec);
     scores_result<dot_result_t, fan_out_> scores;
-    [&]<std::size_t... lane_index>(std::index_sequence<lane_index...>) {
-        ((scores.dots[lane_index] = dots_array[lane_index]), ...);
-        ((scores.distances[lane_index] = distances_array[lane_index]), ...);
-    }(std::make_index_sequence<fan_out_> {});
+    for (std::size_t lane = 0; lane != fan_out_; ++lane) {
+        scores.dots[lane] = dots_array[lane];
+        scores.distances[lane] = distances_array[lane];
+    }
     return scores;
 }
 
@@ -3820,7 +3796,7 @@ struct score_step_loop {
         for (std::size_t row = 0; row != rows; ++row) {
             vector_view_t const row_vector = step.row(row).as_vector();
             norms_t const own_norms = row_norms.empty() ? norms_t {} : row_norms[row];
-            f32_t* const distances = &step_distances(row, 0);
+            f32_t* const distances = &step_distances[row, 0];
             for (std::size_t first = 0; first < columns; first += quad_lanes_k) {
                 std::size_t const lanes = min_of(quad_lanes_k, columns - first);
                 quad<vector_view_t> lane_queries;
@@ -3843,8 +3819,8 @@ struct score_step_loop {
 /** The walks' default rescoring: none, so every node keeps the score the kit gave it. */
 struct dummy_rescoring_t {
     template <typename ids_type_, typename keys_type_, typename norms_type_, typename scores_type_>
-    void operator()(ids_type_ const&, keys_type_ const&, norms_type_ const&, scores_type_&,
-                    std::size_t) const noexcept {}
+    static void operator()(ids_type_ const&, keys_type_ const&, norms_type_ const&, scores_type_&,
+                           std::size_t) noexcept {}
 };
 
 /** The empty tiles kit: the platform has no matrix engine for the scalar, so every scan stays on

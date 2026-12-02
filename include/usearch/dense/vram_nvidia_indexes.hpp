@@ -1468,8 +1468,8 @@ struct vram_nvidia_indexes {
                 return {{}, begun};
             auto search_window = [&](std::size_t first, std::size_t taking) noexcept {
                 nk::range_t const rows = nk::range(first, first + taking);
-                return search_window_(fanout, queries.slice(first, taking), config, matches.keys(rows, nk::slice),
-                                      matches.scores(rows, nk::slice), matches.counts.subspan(first, taking));
+                return search_window_(fanout, queries.slice(first, taking), config, matches.keys[rows, nk::slice],
+                                      matches.scores[rows, nk::slice], matches.counts.subspan(first, taking));
             };
             return for_each_window<search_result_t>(queries.rows, window_rows_k, search_window);
         });
@@ -1515,13 +1515,13 @@ struct vram_nvidia_indexes {
             fanout_t fanout {shards_, executor};
             if (status_t const begun = fanout.begin(widest, config.count, widest, config, heads); failed(begun))
                 return {{}, begun};
-            auto search_window = [&](std::size_t first, std::size_t taking) noexcept {
+            auto search_window = [&, &indexer = heads](std::size_t first, std::size_t taking) noexcept {
                 nk::range_t const rows = nk::range(first, first + taking);
                 indexer_heads<scalar_t> const window_heads {
-                    heads.heads(nk::range(first * heads_count, (first + taking) * heads_count), nk::slice),
-                    heads.weights(rows, nk::slice)};
-                return search_window_(fanout, queries.slice(first, taking), config, matches.keys(rows, nk::slice),
-                                      matches.scores(rows, nk::slice), matches.counts.subspan(first, taking),
+                    indexer.heads[nk::range(first * heads_count, (first + taking) * heads_count), nk::slice],
+                    indexer.weights[rows, nk::slice]};
+                return search_window_(fanout, queries.slice(first, taking), config, matches.keys[rows, nk::slice],
+                                      matches.scores[rows, nk::slice], matches.counts.subspan(first, taking),
                                       window_heads);
             };
             return for_each_window<search_result_t>(queries.rows, window_rows_k, search_window);
@@ -2347,12 +2347,12 @@ struct vram_nvidia_indexes {
             });
 
             cuda_api_t const& api = shards_[0].index->api();
-            int const rows_device = cuda_device_of(api, rows.data);
+            int const rows_device = cuda_device_of(api, rows.start);
             int const target_device = rows_device >= 0 ? rows_device : shards_[0].index->device_specs().ordinal;
             std::size_t const row_bytes = packed_bytes(rows.dtype, dimensions());
             std::size_t const hosted_bytes =
                 rows_device >= 0 ? 0 : round_up_to_multiple<std::size_t>(rows_count * row_bytes, default_alignment_k);
-            rows_span_t gathered {rows.data, rows_count, dimensions(), rows.stride, rows.dtype};
+            rows_span_t gathered {rows.start, rows_count, dimensions(), rows.stride, rows.dtype};
             // The most one shard carves: the first's hosted rows, every listed row, and off the
             // rows' device a staging as tall as the rows.
             std::size_t const widest_outputs_bytes =
@@ -2402,7 +2402,7 @@ struct vram_nvidia_indexes {
             };
             auto bring_to_host = [&](traversal_context_t& first) noexcept -> status_t {
                 if (!hosted_bytes) return status_code_t::success_k;
-                return fanout_t::vendor_t::copy_2d(api, rows.data, rows.stride, gathered.data, row_bytes, row_bytes,
+                return fanout_t::vendor_t::copy_2d(api, rows.start, rows.stride, gathered.start, row_bytes, row_bytes,
                                                    rows_count, first.stream());
             };
             return fanout.await_every_shard(widest_outputs_bytes, gather_shard, bring_to_host).status;

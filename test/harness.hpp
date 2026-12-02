@@ -49,6 +49,7 @@
 
 #include <fmt/format.h>
 
+#include <numkong/cast.h> // `nk_f32_to_f16_best` & kin - the narrow floats a fixture draws
 #include <numkong/tensor.hpp>
 #include <numkong/vector.hpp>
 
@@ -502,13 +503,17 @@ inline int finish_test_run() noexcept {
 inline st::vector<std::int32_t> parse_devices(char const* text) noexcept {
     st::vector<std::int32_t> devices;
     if (!text) return devices;
-    for (std::string_view const item : sz::split(std::string_view {text}, ",")) {
+    for (std::string_view rest = text;;) {
+        std::size_t const comma = rest.find(',');
+        std::string_view const item = rest.substr(0, comma);
         std::uint32_t ordinal = 0;
         auto const [parsed_end, parse_status] = std::from_chars(item.data(), item.data() + item.size(), ordinal);
         if (item.empty() || parse_status != std::errc {} || parsed_end != item.data() + item.size() ||
             ordinal > static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)()))
             exit_unparsed("USEARCH_DEVICES", text, "unsigned integers like 0,1");
         if (st::failed(devices.push_back(static_cast<std::int32_t>(ordinal)))) tools::exit_out_of_memory("the devices");
+        if (comma == std::string_view::npos) break;
+        rest.remove_prefix(comma + 1);
     }
     return devices;
 }
@@ -517,10 +522,14 @@ inline st::vector<std::int32_t> parse_devices(char const* text) noexcept {
 inline st::vector<std::string_view> parse_nvme_paths(char const* text) noexcept {
     st::vector<std::string_view> paths;
     if (!text) return paths;
-    for (std::string_view const path : sz::split(std::string_view {text}, ",")) {
+    for (std::string_view rest = text;;) {
+        std::size_t const comma = rest.find(',');
+        std::string_view const path = rest.substr(0, comma);
         if (path.empty())
             exit_unparsed("USEARCH_NVME_PATHS", text, "comma-separated files, block devices or transport IDs");
         if (st::failed(paths.push_back(std::string_view {path}))) tools::exit_out_of_memory("the NVMe paths");
+        if (comma == std::string_view::npos) break;
+        rest.remove_prefix(comma + 1);
     }
     return paths;
 }
@@ -993,6 +1002,16 @@ using us::tools::spawn_harness_executor;
 /** Every device the C interface numbers, in its order, which @c USEARCH_DEVICES indexes. */
 std::span<util::gpu_device_t const> gpu_devices() noexcept;
 
+/** The class the library lists for @p device, the one its kernels run, matched by vendor and
+ *  ordinal. */
+inline usearch_gpu_class_t listed_class(util::gpu_device_t const& device) noexcept {
+    for (usearch_gpu_device_t const& entry : tools::listed_devices())
+        if (entry.vendor == static_cast<usearch_gpu_vendor_t>(device.vendor) &&
+            entry.vendor_ordinal == device.vendor_ordinal)
+            return entry.gpu_class;
+    return usearch_gpu_class_unknown_k;
+}
+
 /** Registers @p added when it names cases, and answers every suite registered so far. */
 inline std::span<registered_suite_t const> registered_suites(registered_suite_t added = {}) noexcept {
     static registered_suite_t suites[16];
@@ -1109,12 +1128,65 @@ constexpr util::u32_t random_component_levels() noexcept {
     else return 8;
 }
 
-/** Builds a scalar from a small unsigned - sub-byte types go through the raw nibble path,
- *  float wrappers via @c from_f32, byte-or-larger integers via the integral constructor. */
+/** Whether @p scalar_ is a float narrower than 32 bits, which converts only through NumKong's
+ *  dispatched exports. */
+template <typename scalar_>
+constexpr bool is_narrow_float() noexcept {
+    return std::is_same_v<scalar_, nk::f16_t> || std::is_same_v<scalar_, nk::bf16_t> ||
+           std::is_same_v<scalar_, nk::e4m3_t> || std::is_same_v<scalar_, nk::e5m2_t> ||
+           std::is_same_v<scalar_, nk::e2m3_t> || std::is_same_v<scalar_, nk::e3m2_t>;
+}
+
+/** The value of one narrow float as a @c float, through its dispatched conversion export. */
+template <typename scalar_>
+float narrow_to_f32(scalar_ value) noexcept {
+    float result;
+    if constexpr (std::is_same_v<scalar_, nk::f16_t>) nk_f16_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::bf16_t>) nk_bf16_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e4m3_t>) nk_e4m3_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e5m2_t>) nk_e5m2_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e2m3_t>) nk_e2m3_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e3m2_t>) nk_e3m2_to_f32_best(&value.raw_, &result, nk_cap_serial_k);
+    else static_assert(false, "not a narrow float");
+    return result;
+}
+
+/** One @c float rounded into a narrow float, through its dispatched conversion export. */
+template <typename scalar_>
+scalar_ f32_to_narrow(float value) noexcept {
+    scalar_ result;
+    if constexpr (std::is_same_v<scalar_, nk::f16_t>) nk_f32_to_f16_best(&value, &result.raw_, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::bf16_t>) nk_f32_to_bf16_best(&value, &result.raw_, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e4m3_t>) nk_f32_to_e4m3_best(&value, &result.raw_, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e5m2_t>) nk_f32_to_e5m2_best(&value, &result.raw_, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e2m3_t>) nk_f32_to_e2m3_best(&value, &result.raw_, nk_cap_serial_k);
+    else if constexpr (std::is_same_v<scalar_, nk::e3m2_t>) nk_f32_to_e3m2_best(&value, &result.raw_, nk_cap_serial_k);
+    else static_assert(false, "not a narrow float");
+    return result;
+}
+
+/** One element of a @p scalar_ vector as an @c f64: narrow floats through @ref narrow_to_f32, the
+ *  rest through the value their wrapper or bit proxy reads. */
+template <typename scalar_, typename element_type_ = scalar_>
+util::f64_t widened_value(element_type_ const& element) noexcept {
+    if constexpr (is_narrow_float<scalar_>()) return narrow_to_f32<scalar_>(element);
+    else return static_cast<util::f64_t>(element);
+}
+
+/** One @c f64 rounded into @p scalar_: narrow floats through @ref f32_to_narrow, the rest through
+ *  their constructors. */
+template <typename scalar_>
+scalar_ narrowed_value(util::f64_t value) noexcept {
+    if constexpr (is_narrow_float<scalar_>()) return f32_to_narrow<scalar_>(static_cast<float>(value));
+    else return scalar_(value);
+}
+
+/** Builds a scalar from a small unsigned - sub-byte types go through the raw nibble path, narrow
+ *  floats through @ref f32_to_narrow, wider ones and integers through their constructors. */
 template <typename scalar_>
 auto make_scalar(unsigned value) noexcept {
     if constexpr (nk::dimensions_per_value<scalar_>() > 1) return static_cast<util::i8_t>(value);
-    else if constexpr (requires { scalar_::from_f32(0.0f); }) return scalar_::from_f32(static_cast<float>(value));
+    else if constexpr (is_narrow_float<scalar_>()) return f32_to_narrow<scalar_>(static_cast<float>(value));
     else return scalar_(value);
 }
 
@@ -1124,8 +1196,8 @@ auto make_scalar(unsigned value) noexcept {
  *  thread, so a stalled wait stays stalled on every retry until another thread moves the word. */
 struct flaky_waiter_t {
     template <typename value_type_, typename thread_index_type_, typename bound_type_ = util::wait_capped_t>
-    void operator()(value_type_ const* watched, value_type_ observed, thread_index_type_ thread,
-                    bound_type_ = {}) const noexcept {
+    static void operator()(value_type_ const* watched, value_type_ observed, thread_index_type_ thread,
+                           bound_type_ = {}) noexcept {
         split_mix_generator_t draw {reinterpret_cast<util::u64_t>(watched) ^ static_cast<util::u64_t>(observed) ^
                                     (static_cast<util::u64_t>(thread) << 48)};
         std::size_t const yields = util::uniform_below<util::u32_t> {64}(draw) == 0 ? 4096 : 1;
@@ -1222,7 +1294,7 @@ nk::matrix<scalar_> make_vectors(std::size_t count, std::size_t dimensions, util
  *  what @ref make_vectors draws. Only floats of sixteen bits or more hold that spread: an integer
  *  or a byte-wide float folds the short rows into one. */
 template <typename scalar_>
-    requires(sizeof(scalar_) >= 2 && requires { scalar_::from_f32(0.0f); })
+    requires(sizeof(scalar_) >= 2 && is_narrow_float<scalar_>())
 nk::matrix<scalar_> make_spread_vectors(std::size_t count, std::size_t dimensions, util::u64_t seed) {
     auto [made, status] = nk::matrix<scalar_>::zeros({count, dimensions});
     if (nk::failed(status)) std::abort();
@@ -1233,7 +1305,7 @@ nk::matrix<scalar_> make_spread_vectors(std::size_t count, std::size_t dimension
         util::f64_t const length = std::pow(10.0, decades(random_generator));
         auto values = row.as_vector();
         for (std::size_t dimension = 0; dimension != dimensions; ++dimension)
-            values[dimension] = scalar_::from_f32(static_cast<float>(length * centered(random_generator)));
+            values[dimension] = f32_to_narrow<scalar_>(static_cast<float>(length * centered(random_generator)));
     }
     return std::move(made);
 }
@@ -1531,6 +1603,35 @@ usearch_outcome_t walk_recall(handle<verbs_type_>& index, typename verbs_type_::
     return walked;
 }
 
+/** A VRAM index's exact scan of the first @p count queries of @p queries scores every rank as the
+ *  same index, saved under @p stem and reloaded on RAM, scans it, within @p score_band, ties free
+ *  to name other keys; and it scores every query against every entry. */
+template <typename verbs_type_>
+void expect_device_scan(handle<verbs_type_>& index, typename verbs_type_::queries_t queries, std::size_t count,
+                        std::string_view stem, double score_band) {
+    session_t& session = *index.session;
+    sz::string_t const path = formatted("{}.safegraphs", stem);
+    usearch_outcome_t outcome {};
+    verbs_type_::save(index.get(), index.executor(), bytes_view(path), &outcome);
+    if (!expect_success(outcome)) return;
+    st::vector<std::int32_t> placement;
+    typename verbs_type_::index_t copy = nullptr;
+    verbs_type_::load_ram(&copy, session.executor_for(usearch_residency_ram_k), bytes_view(path),
+                          session.ram_options(0, placement), index.geometry, &outcome);
+    for (sz::string_t const& file : files_starting_with(stem)) std::remove(file.c_str());
+    if (!expect_success(outcome)) return;
+    handle<verbs_type_> reloaded {copy, session, usearch_residency_ram_k, index.geometry};
+    copied_matches_t on_device, on_host;
+    usearch_traversal_stats_t device_stats {}, host_stats {};
+    if (!expect_success(search_queries(index, queries, count, cell_batch_k, cell_wanted_k, 0, usearch_traversal_scan_k,
+                                       device_stats, on_device)) ||
+        !expect_success(search_queries(reloaded, queries, count, cell_batch_k, cell_wanted_k, 0,
+                                       usearch_traversal_scan_k, host_stats, on_host)))
+        return;
+    expect_true(equivalent_matches(on_device, on_host, score_band));
+    expect_true(device_stats.computed_distances >= count * describe(index).size);
+}
+
 /** A walk at @p expansion keeps @p floor of the exact scan's top ten over the first @p count
  *  queries of @p queries, as @ref walk_recall judges it; a residency that serves no scan yet has no
  *  oracle to judge by. */
@@ -1538,7 +1639,7 @@ template <typename verbs_type_>
 void expect_walk_recall(handle<verbs_type_>& index, typename verbs_type_::queries_t queries, std::size_t count,
                         std::size_t expansion, double floor) {
     copied_matches_t oracle;
-    usearch_outcome_t const scanned = scan_oracle(index, queries, count, cell_wanted_k, cell_batch_k, oracle);
+    usearch_outcome_t const scanned = scan_reference(index, queries, count, cell_wanted_k, cell_batch_k, oracle);
     if (scanned.status == usearch_status_unsupported_k) return;
     double recall = 0;
     if (!expect_success(scanned) || !expect_success(walk_recall(index, queries, count, expansion, oracle, recall)))
@@ -1562,8 +1663,8 @@ void expect_hints(handle<verbs_type_>& index, typename verbs_type_::queries_t qu
     nk::vector<std::size_t> counts = make_vector<std::size_t>(count);
     std::fill_n(counts.data(), count, 2);
     for (std::size_t query = 0; query != count; ++query) {
-        keys(query, 0) = std::bit_cast<usearch_key_t>(found.keys[offsets[query]]);
-        keys(query, 1) = key_of_offset(index.session->seed, (std::numeric_limits<util::u64_t>::max)() - query);
+        keys[query, 0] = std::bit_cast<usearch_key_t>(found.keys[offsets[query]]);
+        keys[query, 1] = key_of_offset(index.session->seed, (std::numeric_limits<util::u64_t>::max)() - query);
     }
     usearch_matches_view_t const hints {keys.data(), nullptr, counts.data(), 2};
     copied_matches_t hinted;
@@ -1681,9 +1782,9 @@ void expect_sample(handle<verbs_type_>& index, std::size_t count) {
         for (std::size_t draw = 0; draw != keys.size(); ++draw) {
             std::optional<util::u64_t> const offset = offset_of_key(index.session->seed, keys[draw]);
             misdrawn += !offset || *offset >= count || ordinals[draw] != 0 || drawn_before(keys[draw], draw);
-            misdrawn += parented[draw] && !drawn_before(parents(draw, 0), draw);
-            misdrawn += !std::isfinite(coordinates(draw, 0)) || !std::isfinite(coordinates(draw, 1)) ||
-                        !std::isfinite(coordinates(draw, 2));
+            misdrawn += parented[draw] && !drawn_before(parents[draw, 0], draw);
+            misdrawn += !std::isfinite(coordinates[draw, 0]) || !std::isfinite(coordinates[draw, 1]) ||
+                        !std::isfinite(coordinates[draw, 2]);
         }
         expect_true(misdrawn == 0);
     }
@@ -1700,11 +1801,14 @@ void drive_cancelled_plan(plan_type_ const& plan, usearch_outcome_t const& outco
     usearch_progress_t const cancelling {[](std::size_t, std::size_t, void*) noexcept { return usearch_cancel_k; },
                                          nullptr, 0};
     for (std::size_t calls = 0; calls <= limit; ++calls) {
-        usearch_phase_progress_t phase {};
-        call(cancelling, &phase);
+        usearch_phase_progress_t progress {};
+        call(cancelling, &progress);
         if (outcome.status != usearch_status_cancelled_k) break;
-        expect_true(plan != nullptr && phase.phase != usearch_phase_none_k && phase.phase != usearch_phase_done_k &&
-                    phase.completed <= phase.total);
+        expect_true(plan != nullptr && progress.phase != usearch_phase_none_k &&
+                        progress.phase != usearch_phase_done_k && progress.completed <= progress.total,
+                    "Cancelled call {} of {} left a {} plan in phase {} at {} of {}", calls, limit,
+                    plan != nullptr ? "live" : "null", static_cast<int>(progress.phase), progress.completed,
+                    progress.total);
     }
 }
 
@@ -1913,14 +2017,14 @@ void expect_widened(handle<verbs_type_>& index, std::string const& stem) {
         std::size_t const differing = rows_that_differ(original, kept);
         expect_true(differing == 0, "{} of {} rows changed or grew past their stored links on load_ram at {}",
                     differing, original.size(), widened_degree);
-        std::size_t linked_before = 0, linked_after = 0;
-        for (auto const& [offset, row] : kept) linked_before += row.size();
         usearch_refine_report_t report {};
         verbs_type_::refine(widened.get(), widened.executor(), &report, &outcome);
         expect_success(outcome);
-        for (auto const& [offset, row] : links_by_offset(widened)) linked_after += row.size();
-        expect_true(linked_after > linked_before, "refine kept {} links of {} at degree {}", linked_after,
-                    linked_before, widened_degree);
+        // Wider rows re-select, dropping links as well as adding them, yet reach every entry
+        expect_true(report.reachability.audited == original.size() &&
+                        report.reachability.reachable == report.reachability.audited,
+                    "refine at degree {} reached {} of {} entries", widened_degree, report.reachability.reachable,
+                    original.size());
     }
 
     handle<verbs_type_> narrowed;
@@ -1964,25 +2068,27 @@ void expect_widened(handle<verbs_type_>& index, std::string const& stem) {
     for (sz::string_t const& file : files_starting_with(stem)) std::remove(file.c_str());
 }
 
-/** Every metric kind the modality spells reads back by its name, and "unknown" is refused with
- *  @c invalid_argument, leaving the output alone. */
+/** Every metric kind the modality spells reads back by its name, "unknown" included, and
+ *  "unrecognized" is refused with @c invalid_argument, leaving the output alone. */
 template <typename verbs_type_>
 void test_metric_names() {
     using metric_t = typename verbs_type_::metric_t;
-    std::size_t spelled = 0, misread = 0;
-    for (util::u32_t kind = 1; std::string_view {verbs_type_::metric_name(static_cast<metric_t>(kind))} != "unknown";
-         ++kind) {
+    std::size_t misread = 0;
+    expect_true(std::string_view {verbs_type_::metric_name(static_cast<metric_t>(0))} == "unknown");
+    expect_true(std::string_view {verbs_type_::metric_name(static_cast<metric_t>(1))} != "unrecognized");
+    // Every kind fits three bits, and a number no kind takes reads "unrecognized".
+    for (util::u32_t kind = 0; kind != 8; ++kind) {
         metric_t const metric = static_cast<metric_t>(kind);
-        metric_t parsed {};
+        if (std::string_view {verbs_type_::metric_name(metric)} == "unrecognized") continue;
+        metric_t parsed = static_cast<metric_t>(1);
         misread += verbs_type_::metric_from_name(bytes_view(verbs_type_::metric_name(metric)), &parsed) !=
                        usearch_status_success_k ||
                    parsed != metric;
-        ++spelled;
     }
     metric_t untouched = static_cast<metric_t>(1);
-    expect_true(spelled > 0);
     expect_true(misread == 0);
-    expect_true(verbs_type_::metric_from_name(bytes_view("unknown"), &untouched) == usearch_status_invalid_argument_k);
+    expect_true(verbs_type_::metric_from_name(bytes_view("unrecognized"), &untouched) ==
+                usearch_status_invalid_argument_k);
     expect_true(untouched == static_cast<metric_t>(1));
 }
 
@@ -2045,9 +2151,9 @@ void expect_refined(handle<verbs_type_>& index, typename verbs_type_::queries_t 
     double recall_before = 0, recall_after = 0;
     usearch_traversal_stats_t spent_before {}, spent_after {};
     char const* refused = nullptr;
-    usearch_outcome_t oracle_outcome = scan_oracle(index, queries, count, cell_wanted_k, cell_batch_k, oracle);
+    usearch_outcome_t oracle_outcome = scan_reference(index, queries, count, cell_wanted_k, cell_batch_k, oracle);
     usearch_status_t const scanned = oracle_outcome.status;
-    if (scanned != usearch_status_success_k) refused = "scan_oracle";
+    if (scanned != usearch_status_success_k) refused = "scan_reference";
     else if (oracle_outcome = walk_recall(index, queries, count, expansion, oracle, recall_before, &spent_before);
              oracle_outcome.status != usearch_status_success_k)
         refused = "walk_recall";

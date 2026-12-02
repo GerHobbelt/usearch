@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 4.3)
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" usearch_version_name_ LIMIT_COUNT 1)
 # `project()` takes the numeric core alone, so a candidate's suffix stays in the name.
 if (NOT usearch_version_name_ MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)")
@@ -19,11 +19,6 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # the header-only targets, the siblings and the other dependencies, the wiring every compiled target shares, the
 # subdirectories, and the install and export rules.
 
-# Allow CMake 3.13+ to override options when using FetchContent / add_subdirectory
-if (POLICY CMP0077)
-    cmake_policy(SET CMP0077 NEW)
-endif ()
-
 # Options
 option(USEARCH_INSTALL "Install the C ABI, the C++ SDK, both libraries and the dependency-free RAM tier"
        ${PROJECT_IS_TOP_LEVEL}
@@ -31,9 +26,9 @@ option(USEARCH_INSTALL "Install the C ABI, the C++ SDK, both libraries and the d
 
 option(USEARCH_WITH_JEMALLOC "Use JeMalloc for faster memory allocations" OFF)
 
-option(USEARCH_BUILD_TEST "Compile test/, and c/test.c alongside USEARCH_BUILD_SHARED" OFF)
+option(USEARCH_BUILD_TEST "Compile test/, and c/test.c alongside USEARCH_BUILD_LIBRARIES" OFF)
 option(USEARCH_BUILD_BENCH "Compile the benchmarks in bench/" OFF)
-option(USEARCH_BUILD_SHARED "Build and install the shared and static C 99 libraries by default" OFF)
+option(USEARCH_BUILD_LIBRARIES "Build and install the shared and static C 99 libraries by default" OFF)
 option(USEARCH_BUILD_STUB "Compile a brute-force stand-in for the C 99 interface" OFF)
 option(USEARCH_BUILD_WOLFRAM "Compile a native library for the Wolfram Language bindings" OFF)
 option(USEARCH_BUILD_PYTHON "Compile the CPython extension; `scikit-build-core` switches it on" OFF)
@@ -133,9 +128,6 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # interface target, `usearch::cpp`. It links no sibling: the file set names the dependency-free RAM tier, the basic
 # graph index, its sharded index and the utilities they stand on, ten headers on the standard library alone, and it is
 # what installs. The rest of `include/` reaches the siblings, which `usearch_setup_target` hands every compiled unit.
-# Concepts are the main reason C++20 is the base language level, with `std::atomic_ref` and the
-# `<bit>` helpers close behind - and the interface target must say so, or external consumers get an unbuildable
-# contract.
 add_library(usearch_header INTERFACE)
 add_library(${PROJECT_NAME}::header ALIAS usearch_header)
 set_target_properties(usearch_header PROPERTIES EXPORT_NAME header)
@@ -161,7 +153,7 @@ target_sources(
               include/usearch/basic/ram_index.hpp
               include/usearch/basic/ram_indexes.hpp
 )
-target_compile_features(usearch_header INTERFACE cxx_std_20)
+target_compile_features(usearch_header INTERFACE cxx_std_23)
 # A media list draws its identity from `BCryptGenRandom` on Windows.
 target_link_libraries(usearch_header INTERFACE usearch_abi $<$<PLATFORM_ID:Windows>:bcrypt>)
 include(GNUInstallDirs)
@@ -185,6 +177,15 @@ endif ()
 find_package(Threads REQUIRED)
 
 include(cmake/usearch_flags.cmake)
+# NVCC hosts on CUDAHOSTCXX, else on a cached host, else on the C++ compiler, the order CMake's CUDA detection reads,
+# for NumKong's CUDA units fetched next and USearch's own alike.
+if (USEARCH_CUDA_ARCH)
+    if (NOT "$ENV{CUDAHOSTCXX}" STREQUAL "")
+        set(CMAKE_CUDA_HOST_COMPILER "$ENV{CUDAHOSTCXX}")
+    elseif (NOT CMAKE_CUDA_HOST_COMPILER)
+        set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}")
+    endif ()
+endif ()
 include(cmake/usearch_siblings.cmake)
 # The floor lands after the siblings, so MSVC's `native` reads which capabilities NumKong found this host runs. Each
 # class unit picks its own floor and the host-tuned suites override it, so every target applies the floor itself.
@@ -217,9 +218,10 @@ include(cmake/usearch_gpu.cmake)
 # `CMAKE_<LANG>_FLAGS_<CONFIG>`, where a preset or a command-line switch can move them. Only what the code actually
 # depends on - fast math, the diagnostics, the sanitizers - is pinned here, and only for the host languages, so a unit
 # the CUDA driver compiles is not handed flags it rejects. `HOST` tunes for the machine at hand and takes no probe
-# verdict, since the compiler's own feature macros then say exactly what the host has.
+# verdict, since the compiler's own feature macros then say exactly what the host has. `SDK` links NumKong's C++ SDK over
+# its library in place of the inlined kernels, for a unit that calls NumKong's verbs and instantiates no kit.
 function (usearch_setup_target target_)
-    cmake_parse_arguments(PARSE_ARGV 1 arg "HOST" "" "")
+    cmake_parse_arguments(PARSE_ARGV 1 arg "HOST;SDK" "" "")
     # Compiler-specific options List of all possible compiler IDs:
     # https://cmake.org/cmake/help/latest/variable/CMAKE_LANG_COMPILER_ID.html
     if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
@@ -255,7 +257,7 @@ function (usearch_setup_target target_)
                     $<BUILD_INTERFACE:forkunion::cpu_capabilities_compiled>
         )
     endif ()
-    set_target_properties(${target_} PROPERTIES CXX_STANDARD 20)
+    set_target_properties(${target_} PROPERTIES CXX_STANDARD 23)
 
     # Every library holds the `lib` prefix, Windows included, so one file name serves every platform.
     get_target_property(target_type_ ${target_} TYPE)
@@ -265,7 +267,11 @@ function (usearch_setup_target target_)
 
     # Header-only NumKong: each unit inlines the kernels its CPU class runs, and USearch dispatches by CPU class, so no
     # artifact needs NumKong's library or its dispatch points.
-    target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:numkong::header>)
+    if (arg_SDK)
+        target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:numkong::cpp>)
+    else ()
+        target_link_libraries(${target_} PRIVATE $<BUILD_INTERFACE:numkong::header>)
+    endif ()
 
     # SPDK's transports, socket layers and DPDK drivers register from static constructors, so their archives link whole.
     if (USEARCH_WITH_LINUX_SPDK)
@@ -369,8 +375,8 @@ endif ()
 # dependency-free RAM tier `usearch::header`. Only USearch's own targets export: the siblings are inside the archives,
 # and the engine headers needing them are vendored through `FetchContent`. The SDK links the archive, so it installs
 # only beside the libraries.
-if (USEARCH_BUILD_SHARED)
-    set(usearch_install_sdk_targets_ usearch_abi usearch_cpp usearch_header usearch_static usearch_shared)
+if (USEARCH_BUILD_LIBRARIES)
+    set(usearch_install_sdk_targets_ usearch_abi usearch_cpp usearch_header ${usearch_libraries_})
 else ()
     set(usearch_install_sdk_targets_ usearch_abi usearch_header)
 endif ()

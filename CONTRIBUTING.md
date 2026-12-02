@@ -25,10 +25,12 @@ The repository holds its own hooks, gating each staged file against the formatte
 git config core.hooksPath .githooks
 ```
 
-## C++ 20 & C 99
+## C++ 23 & C 99
 
 Our primary C++ implementation uses CMake for builds.
-The headers need C++20, the C interface in `c/usearch/*.h` stays C99, and the Python and JavaScript glue around it compiles as C11.
+The headers need a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, Xcode 26 or VS 2026; CUDA code needs nvcc 13.5.
+Building from source needs CMake 4.3, or 4.4 with CUDA, which `pip install cmake` provides where the system package is older.
+The C interface in `c/usearch/*.h` stays C99, and the Python and JavaScript glue around it compiles as C11.
 If this is your first experience with CMake, use the following commands to get started:
 
 ```sh
@@ -72,9 +74,9 @@ ctest --preset release            # runs the suites
 ```
 
 Every preset writes into `build_<preset name>` and exports a `compile_commands.json` for the language server.
-The development ones build with LLVM through Ninja and link with `lld`; `tsan` uses GCC, and CI rows override the compiler with `-D CMAKE_CXX_COMPILER`.
+The development ones build with LLVM through Ninja and link with `lld`; `tsan` uses GCC, and CI rows pick their compiler once, through `CC` and `CXX`.
 `check` compiles every suite at `-O0` with warnings as errors.
-The rest match CI: `library` for the C library alone, `linux_arm64`, `android_arm64`, `android_armv7`, the three WASM toolchains, and `msvc2026_x64` / `msvc2026_arm64`.
+The rest match CI: `library` for the C library alone, `linux_arm64`, `android_arm64`, `android_armv7`, the three WASM toolchains, and `msvc2026_x64` / `msvc2026_x86` / `msvc2026_arm64`.
 Three of them are about GPUs: `cuda` compiles the CUDA suites for the host GPU alone, which is the fastest way to iterate and the tree the repo's `.clangd` reads, while `cuda_release` emits a fat binary spanning every architecture through both Blackwell lines; `rocm` and `metal` do the same for AMD and Apple.
 `xeon4_hopper`, `xeon6_blackwell`, `grace_hopper` and `vera_rubin` compile the C library for one machine alone: its CPU through `USEARCH_MARCH` in a monoversioned build, `USEARCH_MULTIVERSIONED=OFF`, and its one GPU code through `USEARCH_CUDA_ARCH`.
 `cuda_trace` adds `-ftime-trace`, dropping a profile beside every object for when a translation unit starts dominating the build.
@@ -88,8 +90,10 @@ Machine-specific overrides - a different compiler, `ccache`, a CUDA toolkit outs
             "name": "cuda_local",
             "inherits": "cuda",
             "binaryDir": "${sourceDir}/build_cuda",
+            "environment": {
+                "CUDAHOSTCXX": "clang++-22"
+            },
             "cacheVariables": {
-                "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++-14",
                 "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
             }
         }
@@ -97,15 +101,12 @@ Machine-specific overrides - a different compiler, `ccache`, a CUDA toolkit outs
 }
 ```
 
-The CUDA presets need CMake 3.31 or newer - the release that learned the Blackwell architectures - while the CPU-only build stays on the 3.28 floor.
-Ubuntu's own package predates the former, so [Kitware's repository](https://apt.kitware.com) is the way to get it.
-
 The CMakeLists.txt file has a number of options you can pass:
 
 - What to build:
-  - `USEARCH_BUILD_TEST` - build the C++ test suite, and the C one alongside `USEARCH_BUILD_SHARED`
+  - `USEARCH_BUILD_TEST` - build the C++ test suite, and the C one alongside `USEARCH_BUILD_LIBRARIES`
   - `USEARCH_BUILD_BENCH` - build the C++ benchmark suite
-  - `USEARCH_BUILD_SHARED` - build and install the shared and static C libraries by default; without it they build only for a target that links them
+  - `USEARCH_BUILD_LIBRARIES` - build and install the shared and static C libraries by default; without it they build only for a target that links them
   - `USEARCH_BUILD_STUB` - a brute-force stand-in answering the same verbs over the standard library alone, for isolating a binding from the engine while bisecting one.
     It holds the same library names in a `stub/` subdirectory, so pointing a binding at it is a search path rather than a different link line.
   - `USEARCH_CUDA_ARCH`, `USEARCH_ROCM_ARCH`, `USEARCH_METAL_ARCH` - build the NVIDIA, AMD or Apple variants and suites for the codes they name below, each empty and off unless a preset or `-D` names one
@@ -126,6 +127,7 @@ The CMakeLists.txt file has a number of options you can pass:
     Hopper's `wgmma` and datacenter Blackwell's `tcgen05` need family codes, so their classes hold the `90a` and `100f` cubins instead.
     A native or named code compiles as SASS alone, with no PTX.
     NVCC compiles only device code, into fatbins the binaries embed; nothing links `libcuda` or the CUDA runtime, as the library opens the driver at first use.
+    Outside the FatWheels images, export `CUDAHOSTCXX` once to pick NVCC's host compiler.
     A NumKong GPU tier turns on in the CUDA tests only when every code runs it, so the release set exercises the Ampere one; iterate on one GPU with its family code, like `100f`, to test that generation's kits.
   - `USEARCH_ROCM_ARCH` - the AMD processor: `all` for gfx942, gfx950, gfx1250 and gfx1251, `native` for those `rocm_agent_enumerator` lists, or one like `gfx942`; each class embeds a code object per resolved processor it runs on, and a class with none does not exist.
   - `USEARCH_METAL_ARCH` - the Apple family: `all` for the `apple7`, `apple9` and `apple10` classes, or one of them, as Metal compiles the kernels on the device.
@@ -141,7 +143,7 @@ The language bindings take their headers from the `numkong`, `forkunion`, and `s
 Putting all of this together, compiling all targets on most platforms should work with the following snippet:
 
 ```sh
-cmake -D CMAKE_BUILD_TYPE=Release -D USEARCH_WITH_JEMALLOC=1 -D USEARCH_BUILD_TEST=1 -D USEARCH_BUILD_BENCH=1 -D USEARCH_BUILD_SHARED=1 -B build_release
+cmake -D CMAKE_BUILD_TYPE=Release -D USEARCH_WITH_JEMALLOC=1 -D USEARCH_BUILD_TEST=1 -D USEARCH_BUILD_BENCH=1 -D USEARCH_BUILD_LIBRARIES=1 -B build_release
 
 cmake --build build_release --config Release
 build_release/usearch_test
@@ -159,7 +161,7 @@ cmake \
     -D USEARCH_WITH_JEMALLOC=1 \
     -D USEARCH_BUILD_TEST=1 \
     -D USEARCH_BUILD_BENCH=1 \
-    -D USEARCH_BUILD_SHARED=1 \
+    -D USEARCH_BUILD_LIBRARIES=1 \
     -B build_release
 
 cmake --build build_release --config Release
@@ -255,7 +257,7 @@ Every score, distance and accumulator type comes from NumKong's per-input result
 The dense tier stores `bf16`, `u1`, `i8`, `e4m3`, `f16`, `u8`, `e5m2`, `i4`, `u4`, `e3m2` and `e2m3`, whose inner products answer in `f32`, `i32` or `u32` through `dot_result_t`.
 A sum over many of those products follows NumKong's reductions through `reduce_moments_sum_t`: `f32` for the floating formats, saturating `i64` and `u64` for the integers.
 No dense computation needs `f64`, and widening to the largest type to be safe moves twice the bytes through every hot buffer.
-The C interface's `double` `usearch_distance_t` is where scores land, never what they are computed in.
+The C interface's double-precision `usearch_distance_t` is where scores land, never what they are computed in.
 
 ### Hot Entries
 
@@ -269,9 +271,11 @@ An executor is its threads and their queues, one arena per thread, and its resid
 A `NULL` executor runs the call on the calling thread.
 It creates no pool, thread, ring, SPDK queue pair or stream and probes no topology; its scratch and blocking queues live for that call only.
 Name an executor for calls that allocate nothing once warm.
-Such a call runs on `ram_executor_t::on_calling_thread()`, whose threads are an empty `fu::pool_t` and whose one arena serves that call alone; NVMe reads go through blocking queues over the files the index already holds, and VRAM work goes on each device's null legacy stream.
+Such a call runs on `ram_executor<fu::pool_t>::on_calling_thread()`, whose threads are an empty `fu::pool_t` and whose one arena serves that call alone; NVMe reads go through blocking queues over the files the index already holds, and VRAM work goes on each device's null legacy stream.
 A VRAM executor owns one non-blocking stream per device, opened or adopted at creation; caller streams are checked against their devices before any is adopted, so a refused creation leaves them the caller's.
-Tools and benchmarks open one executor and pass it to every call, and nothing outside `include/usearch/utilities/ram_device.hpp` dispatches on a raw `fu_pool_t`.
+`ram_executor` templates on its threads type, ForkUnion's serial `fu::dummy_pool_t` by default, and its static `spawn` fills ForkUnion's compiled `fu::pool_t` through a dependent call, so `include/` names only `<forkunion/types.hpp>` and the factory instantiates only in units that include ForkUnion's SDK.
+The library adds only its default thread counts and placement policy in `src/ram_spawn.hpp`.
+Tests and benchmarks spawn their executor in one row, `auto [threads, status] = util::ram_executor<fu::pool_t>::spawn(topology, count);`, and pass it to every call, and nothing outside `include/usearch/utilities/ram_device.hpp` dispatches on a raw `fu_pool_t`.
 Every executor creates its own threads and pins them to the first cores the creating thread may run on, so a caller sharing a machine between executors narrows its affinity mask before creating each.
 An NVMe executor serves RAM-resident handles through its threads too, so one executor drives a RAM index beside the views it reads.
 GPU-scheduling types, the runtime, the vendor stream and event owners, `stream_t`, the vendor executors and their concepts, live in the `Shared VRAM` regions of `include/usearch/utilities/vram_device.hpp`, its vendor headers and `src/lib.hpp`, the same text in USearch, UForm and UStore apart from the project prefix, which `.githooks/selftest --siblings` compares.
@@ -517,6 +521,11 @@ A try-only claim is an atomic bit or `fu::spin_mutex_t`, anything that waits is 
   Tools use the C ABI and never include an engine header.
 - In every U* library, a file never includes both a library's SDK umbrella `<X/X.hpp>` and its native umbrella `<X.hpp>`, and nothing under `include/` includes a header that resolves under `cpp/`.
   C headers are the ABI every SDK sits on, so they are free everywhere.
+- Each library keeps its containers in `include/<lib>/*.hpp` behind its `::types` target, which links only the C ABI, carries no define, includes no kernel and calls nothing the library exports.
+  ForkUnion and SmashTable define nothing for header-only builds, so their `::header` is also their container layer.
+- Every operation one of a library's kernels backs is a verb under `cpp/`, which links the library, calls only `_best` exports and includes only C and `::types` headers.
+- No relative header path sits in two of `c/`, `include/` and `cpp/`.
+- A product's `include/` takes a sibling's `::types` and C headers, never its `cpp/` verbs, and no binding calls a `_serial` kernel.
 
 ### CPU Classes
 
@@ -597,6 +606,7 @@ Spell the type, or export it as a member alias where it is defined and read it f
 A `decltype` makes every reader evaluate an expression to learn a type its author already knew.
 Templates take no `_t` or `_k` suffix, whether class, alias or variable templates or concepts, while concrete types end in `_t` and constants in `_k`.
 A concept is a singular noun phrase naming what satisfies it, with `an_` before a vowel sound and `a_` otherwise, like `an_io_queue` or `a_vram_quads_kit`.
+A view or span holds `std::size_t` extents unless its name spells a narrower width after the noun, as `vram_bytes_view_u32_t` does.
 
 ### Vocabulary
 
@@ -723,7 +733,7 @@ cmake -B build_artifacts \
   -D CMAKE_C_FLAGS="--target=armv7-linux-gnueabihf -march=armv7-a" \
   -D CMAKE_CXX_FLAGS="--target=armv7-linux-gnueabihf -march=armv7-a" \
   -D CMAKE_BUILD_TYPE=RelWithDebInfo \
-  -D USEARCH_BUILD_SHARED=1
+  -D USEARCH_BUILD_LIBRARIES=1
 
 cmake --build build_artifacts --config RelWithDebInfo
 file build_artifacts/libusearch_shared.so # Verify the output
@@ -762,6 +772,7 @@ These rules are shared by every sibling library, and the pre-commit hook enforce
 Tests reach the library through its public surface: the C interface in `c/usearch/*.h`, the headers under `include/usearch/`, and each binding's own API.
 The few private includes are listed under [Private Surface Waivers](#private-surface-waivers), each with what the public surface lacks.
 A kernel is never its own oracle: results are held to NumKong's kernels in the index's own metric, to exhaustive scans, or to known answers, and inputs are never drawn through the code under test.
+Tests never read a library's internal layouts, and each family's oracle is the `<verb>_reference` beside it, never a serial kernel or a helper named `_oracle`, `_naive` or `_golden`.
 Oracles never compile out, so a test checks with `expect_true` and its siblings, never `assert`, and every C and C++ test unit opens with `#undef NDEBUG // ! A test's oracle must stay live in every build`.
 Harnesses hold one mutable global, `test_run`, the run in progress.
 Checks fire on worker threads and inside helpers as well as in a case's own body, so the run counts failed checks in one place and `run_test_case` diffs that count around each case, rather than threading a tally through every call.
@@ -908,9 +919,10 @@ Unset, the SPDK suite saves `usearch-nvme-spdk.safegraphs` under `TMPDIR` for a 
 
 These test files include a header from `src/`, which no public header declares, each for what that surface lacks:
 
-- `test/placement.cpp` includes `src/lib.hpp` for `resolve_placement`, `gpu_placement_t` and `gpu_class_bit`, the placement rules the C interface applies but does not export.
-- `test/dense/vram_nvidia.hpp`, `test/shapes/vram_index.cpp` and `test/sequence/vram_index.cpp` include `src/lib.hpp` for `gpu_class_t`, `pick_gpu_class` and `stringzilla_capabilities_of`, the class the library picks a GPU unit by, which the cells compare against.
+- `test/placement.cpp` includes `src/classes.hpp` for `resolve_placement`, `gpu_placement_t` and `gpu_class_bit`, the placement rules the C interface applies but does not export.
+- `test/dense/vram_nvidia.hpp`, `test/shapes/vram_index.cpp` and `test/sequence/vram_index.cpp` include `src/classes.hpp` and their modality's `src/<modality>_kits.hpp` for the class each vendor's cells run and the kit and device code the library declares for it.
 - `test/dense/ram_indexes.hpp` includes `src/dense_specializations.cuh` for `quads_kit_of` and its kin, the kits a CPU class runs a dtype on.
+- `bench/dense/ram_metric.cpp` and `bench/dense/ram_metric_numkong.cpp` include `src/dense_kits.hpp` for `dense_dtypes_t`, the storage dtypes the library compiles.
 
 ## Bindings
 
@@ -1053,7 +1065,7 @@ There is no WebAssembly target of its own — the C library is what crosses, and
 - `cmake/toolchain-wasm32-wasi.cmake` builds `wasm32_v128_k` against the WASI SDK, for Wasmtime, Wasmer and the Rust crate.
 
 ```sh
-emcmake cmake -B build_wasm32_emscripten -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-emscripten.cmake -DUSEARCH_BUILD_SHARED=1 -DUSEARCH_BUILD_TEST=1
+emcmake cmake -B build_wasm32_emscripten -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-emscripten.cmake -DUSEARCH_BUILD_LIBRARIES=1 -DUSEARCH_BUILD_TEST=1
 cmake --build build_wasm32_emscripten --target usearch_static usearch_test_c
 ctest --test-dir build_wasm32_emscripten -R '^usearch_test_c$'
 ```
@@ -1175,7 +1187,7 @@ The Go module sits at the repository root, so cgo reads the headers straight fro
 Compile the C library first, point cgo at it, and run everything from the root.
 
 ```sh
-cmake -B build_release -D USEARCH_BUILD_SHARED=1 -D USEARCH_DENSE_DTYPES=11
+cmake -B build_release -D USEARCH_BUILD_LIBRARIES=1 -D USEARCH_DENSE_DTYPES=11
 cmake --build build_release --config Release --target usearch_static -j
 
 export CGO_LDFLAGS="-L$PWD/build_release" # the archive `golang/types.go` links, NumKong and ForkUnion included
@@ -1237,7 +1249,7 @@ USearch provides CSharp bindings on .NET 10, reaching the C interface through so
 The project drives no CMake of its own, so the shared library is built first and dropped where the runtime probes for it.
 
 ```sh
-cmake -B build_artifacts -D USEARCH_BUILD_SHARED=1
+cmake -B build_artifacts -D USEARCH_BUILD_LIBRARIES=1
 cmake --build build_artifacts --config Release -j
 ```
 
@@ -1298,7 +1310,7 @@ Unpack a [WASI SDK release](https://github.com/WebAssembly/wasi-sdk/releases) an
 
 ```sh
 export WASI_SDK_PATH=/opt/wasi-sdk-34.0-x86_64-linux
-cmake -B build_wasm32_wasi -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-wasi.cmake -DUSEARCH_BUILD_SHARED=1 -DUSEARCH_BUILD_TEST=1
+cmake -B build_wasm32_wasi -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-wasm32-wasi.cmake -DUSEARCH_BUILD_LIBRARIES=1 -DUSEARCH_BUILD_TEST=1
 cmake --build build_wasm32_wasi --target usearch_static usearch_test_c
 ctest --test-dir build_wasm32_wasi -R '^usearch_test_c$'
 ```
@@ -1310,6 +1322,7 @@ The Rust crate hands CMake the same toolchain file on its own, so `cargo build -
 
 unum.cloud renders the reference from a symbol bundle that every release holds as `usearch_docs_<version>.tar.gz`.
 A function's `@par Statuses:` block lists only its contract statuses, the conditions the caller controls or can observe, since the status enum documents once which categories any allocating, device-binding, file-touching or cancellable verb may also return.
+Markdown and Rust doc comments never set two code spans side by side; name one in prose and keep one span, as `.githooks/pre-commit` checks.
 The bundle holds each binding's own tool output: Doxygen XML for C, C++, Java and C#, griffe for Python, rustdoc JSON, a Swift symbol graph and `mojo doc`, plus the sources of the rest:
 
 ```sh
@@ -1340,6 +1353,12 @@ It builds the Swift binaries for that version, stamps every version site and the
 `.github/scripts/check-release.sh` then checks that commit, even in a clone where `core.hooksPath` is unset, before the script tags it and pushes both.
 Then it publishes the GitHub release with the binaries attached, marking `X.Y.Z-rc.N` candidates as prereleases.
 Publishing starts every `release-<binding>.yml` at once, and each runs `check-release.sh` before it builds anything, so each registry trusts only its own binding's file.
+
+## Continuous Integration
+
+CI rows run inside the FatWheels images, pinned by digest, which carry every toolchain: see FatWheels' Scope for the vocabulary.
+A row chooses its compiler once, through the image default or `CC` and `CXX`, and never installs a compiler, edits `PATH` or `LD_LIBRARY_PATH` for one, or repeats it as `-D CMAKE_*_COMPILER`.
+This project's own dependencies, such as liburing, SPDK and jemalloc, install in its CI or vendor in its build, never in an image.
 
 ## Working on Sub-Modules
 

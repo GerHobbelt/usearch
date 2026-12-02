@@ -42,7 +42,7 @@ x86 • Arm • RISC-V • WebAssembly • CUDA • ROCm • Metal
 
 USearch is an open-source proximity-graph index for nearest-neighbor search over dense vectors, sequences, shapes & geospatial sets.
 The same graph serves as a sparse operand, folding sparse matrix products, MaxSim scoring & softmax attention into its traversal, and one checkpoint opens in RAM, VRAM or on NVMe without being rewritten.
-Its core is a header-only C++ 20 library with no external dependencies, a commitment to lightweight systems.
+Its core is a header-only C++ 23 library with no external dependencies, a commitment to lightweight systems.
 [ClickHouse][clickhouse-code], [DuckDB][duckdb-docs], [ScyllaDB](https://github.com/scylladb/vector-store) & [YugabyteDB][yugabyte-code] embed it for vector search.
 
 - ✅ __One Vector Index, Three Goals__ - Search, Sparse Matrix Multiplications, & Flash Attention folded into the graph walk.
@@ -154,7 +154,7 @@ See the [C++ guide](https://github.com/unum-cloud/USearch/blob/main/include/usea
 | Modality            | Inputs                                      | Similarities & Distances                                         | Status                                |
 | :------------------ | :------------------------------------------ | :--------------------------------------------------------------- | :------------------------------------ |
 | __Dense Vectors__   | Equal-width numeric rows or packed bit sets | Inner-Product, Angular, Euclidean, Hamming, & Jaccard            | RAM, VRAM, & NVMe engines             |
-| __Sequences__       | Variable-length byte strings & UTF-8 text   | Levenshtein, overlap, & Needleman-Wunsch global alignment        | Experimental C++ engine & C interface |
+| __Sequences__       | Variable-length byte strings & UTF-8 text   | Global alignment, window containment, & shifted overlap          | Experimental C++ engine & C interface |
 | __Shapes__          | 3D point clouds of any size                 | Chamfer, Hausdorff, Wasserstein-Procrustes, & Gromov-Wasserstein | Experimental C++ engine & C interface |
 | __Geospatial Sets__ | WGS-84 points, point sets, & sampled paths  | Point proximity; declared Overlap, Shape, Coverage, & Route      | Experimental C++ engine & C interface |
 
@@ -286,8 +286,10 @@ Construction & maintenance have their own cost, & neither arbitrary data nor arb
 
 ## Sequence Modality
 
-The C++ RAM index works with variable-length byte sequences & UTF-8 text, using [StringZilla][stringzilla] for Levenshtein & overlap kernels and its own for Needleman-Wunsch global alignment, & the C interface exports it.
+A metric names what the sequences are: `protein_alignment` scores global alignments, `dna_overlap` aligns reads sliding over each other on either strand, & `utf8_containment` finds the text holding most of a query's windows, in any case, & the C interface exports them.
 Sequence search is useful when edit operations & local matches hold more meaning than a dense embedding's geometry.
+Protein alignments & containments keep a sketch in front of every sequence, `sketch_bytes` long, 512 unless the index names another multiple of four.
+Builds link the graph by the sketches, & every search walks twice: first by the sketches, then by the exact score from the nearest nodes that walk found, as many as a neighbor list holds.
 
 ## Geospatial Modality
 
@@ -386,7 +388,7 @@ The C++ core also exposes lower-level kits & custom folds, & each binding's guid
 
 ```bash
 usearch/
-├── include/usearch/  the header-only C++ 20 engine, one folder per layer & modality
+├── include/usearch/  the header-only C++ 23 engine, one folder per layer & modality
 │   ├── utilities/    devices, shards, walks, buffers, sorts & the SafeGraphs format
 │   ├── basic/        the reference graph index the other three modalities instantiate
 │   ├── dense/        dense vectors in RAM, on NVMe & on NVIDIA, AMD & Apple GPUs

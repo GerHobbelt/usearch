@@ -208,17 +208,17 @@ expected<nvme_refine_plan<indexes_type_>> plan_refine(indexes_type_& index, refi
  *  - @c contended_k A refine or reshard holds the writer.
  *  - Any status opening the rewrite answers, as @ref plan_reshard lists them.
  */
-template <typename indexes_type_, typename queue_type_>
-    requires std::is_same_v<nvme_executor<queue_type_>, typename indexes_type_::executor_t>
+template <typename indexes_type_, typename queue_type_, typename threads_type_>
+    requires std::is_same_v<nvme_executor<queue_type_, threads_type_>, typename indexes_type_::executor_t>
 expected<nvme_reshard_plan<indexes_type_>> plan_reshard(std::span<indexes_type_* const> sources,
                                                         std::span<indexes_type_* const> targets,
-                                                        nvme_executor<queue_type_>& executor,
+                                                        nvme_executor<queue_type_, threads_type_>& executor,
                                                         reshard_config_t config = {}) noexcept;
 
 /** Gives a loaded index's writer back as the plan that held it ends. */
 struct end_rewrite_t {
     template <typename indexes_type_>
-    void operator()(indexes_type_* index) const noexcept {
+    static void operator()(indexes_type_* index) noexcept {
         index->end_rewrite();
     }
 };
@@ -297,7 +297,7 @@ struct [[nodiscard]] nvme_reshard_plan {
     /** The phase whose tasks run now. */
     phase_t phase() const noexcept { return phase_; }
 
-    /** The position of the round's phase in hand among its six, from the opening health check to
+    /** The position of the round's phase in hand among its seven, from the opening health check to
      *  the closing one, the write counting as the restitch it applies; zero outside a round. */
     std::size_t ordinal() const noexcept {
         return round_ordinal(phase_ == phase_t::write_k ? phase_t::restitch_k : phase_,
@@ -517,11 +517,11 @@ struct [[nodiscard]] nvme_reshard_plan {
     friend expected<nvme_reshard_plan<other_type_>> plan_build(std::span<std::string_view const>, std::string_view,
                                                                bytes_span_t, reshard_config_t const&,
                                                                save_config_t const&) noexcept;
-    template <typename other_type_, typename queue_type_>
-        requires std::is_same_v<nvme_executor<queue_type_>, typename other_type_::executor_t>
+    template <typename other_type_, typename queue_type_, typename threads_type_>
+        requires std::is_same_v<nvme_executor<queue_type_, threads_type_>, typename other_type_::executor_t>
     friend expected<nvme_reshard_plan<other_type_>> plan_reshard(std::span<other_type_* const>,
                                                                  std::span<other_type_* const>,
-                                                                 nvme_executor<queue_type_>&,
+                                                                 nvme_executor<queue_type_, threads_type_>&,
                                                                  reshard_config_t) noexcept;
 
     /** Opens a freestanding reshard of @p sources into the manifest @p target, as @ref plan_reshard
@@ -717,7 +717,7 @@ struct [[nodiscard]] nvme_reshard_plan {
 
     /** Ends the life of a RAM index built inside the workspace, which keeps its bytes. */
     struct destroy_in_place_t {
-        void operator()(ram_index_t* index) const noexcept { std::destroy_at(index); }
+        static void operator()(ram_index_t* index) noexcept { std::destroy_at(index); }
     };
     using ram_index_ptr_t = std::unique_ptr<ram_index_t, destroy_in_place_t>;
     using ram_cursor_t =
@@ -2560,7 +2560,7 @@ struct [[nodiscard]] nvme_reshard_plan {
         std::size_t const pack_stride = scan_scorer_t::packs_bytes(block_columns, dimensions_());
         for (std::size_t block = 0; block != blocks; ++block) {
             std::size_t const first = block * block_columns;
-            scan_scorer_t::pack(neighborhood(nk::range(first, min_of(first + block_columns, width)), nk::slice),
+            scan_scorer_t::pack(neighborhood[nk::range(first, min_of(first + block_columns, width)), nk::slice],
                                 slices.packs + block * pack_stride);
         }
 
@@ -2589,10 +2589,10 @@ struct [[nodiscard]] nvme_reshard_plan {
                     return farthest_.distance;
                 };
                 scan_scorer_t const scorer {kernel_(),
-                                            neighborhood(nk::range(first_column, first_column + columns), nk::slice),
+                                            neighborhood[nk::range(first_column, first_column + columns), nk::slice],
                                             std::span<vector_norms_t const>(norms).subspan(first_column, columns),
                                             slices.packs + block * pack_stride, share.dots};
-                scan_block(scorer, neighborhood(nk::range(first, first + count), nk::slice),
+                scan_block(scorer, neighborhood[nk::range(first, first + count), nk::slice],
                            static_cast<node_id_t>(first), std::span<vector_norms_t const>(norms).subspan(first, count),
                            thresholds, share.step_distances, admits, keep);
             }
@@ -3316,11 +3316,11 @@ expected<refine_report_t> refine(indexes_type_& index, refine_config_t config,
     return plan.finish(executor);
 }
 
-template <typename indexes_type_, typename queue_type_>
-    requires std::is_same_v<nvme_executor<queue_type_>, typename indexes_type_::executor_t>
+template <typename indexes_type_, typename queue_type_, typename threads_type_>
+    requires std::is_same_v<nvme_executor<queue_type_, threads_type_>, typename indexes_type_::executor_t>
 expected<nvme_reshard_plan<indexes_type_>> plan_reshard(std::span<indexes_type_* const> sources,
                                                         std::span<indexes_type_* const> targets,
-                                                        nvme_executor<queue_type_>& executor,
+                                                        nvme_executor<queue_type_, threads_type_>& executor,
                                                         reshard_config_t config) noexcept {
     nvme_reshard_plan<indexes_type_> plan;
     if (sources.empty() || targets.empty()) return {std::move(plan), status_code_t::invalid_argument_k};
@@ -3341,10 +3341,11 @@ expected<nvme_reshard_plan<indexes_type_>> plan_reshard(std::span<indexes_type_*
  *  - @c cancelled_k @p progress stopped the rewrite.
  *  - Any status @ref plan_reshard, its tasks or its finish answers.
  */
-template <typename indexes_type_, typename queue_type_, typename progress_type_ = dummy_progress_t>
-    requires std::is_same_v<nvme_executor<queue_type_>, typename indexes_type_::executor_t>
+template <typename indexes_type_, typename queue_type_, typename threads_type_,
+          typename progress_type_ = dummy_progress_t>
+    requires std::is_same_v<nvme_executor<queue_type_, threads_type_>, typename indexes_type_::executor_t>
 expected<reshard_report_t> reshard(std::span<indexes_type_* const> sources, std::span<indexes_type_* const> targets,
-                                   nvme_executor<queue_type_>& executor, reshard_config_t config = {},
+                                   nvme_executor<queue_type_, threads_type_>& executor, reshard_config_t config = {},
                                    progress_type_&& progress = {}) noexcept {
     auto [plan, status] = plan_reshard(sources, targets, executor, config);
     if (failed(status)) return {{}, status};

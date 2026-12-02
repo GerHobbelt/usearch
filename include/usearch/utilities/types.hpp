@@ -5,6 +5,10 @@
  *  @brief Vector Search helper structures and types
  */
 #pragma once
+#if !(__cplusplus >= 202302L || (defined(_MSVC_LANG) && _MSVC_LANG > 202002L))
+#error "USearch requires C++23 or later"
+#endif
+
 #include <cassert> // `assert` on the `to_span` and `compact_neighbors` contracts
 #include <cstddef> // `std::byte`
 #include <cstdint> // `std::uint32_t`, `std::uint64_t`
@@ -21,7 +25,7 @@
 #include <span>        // `std::span`
 #include <string_view> // `std::string_view`
 #include <type_traits> // `std::type_identity_t`, `std::conditional_t` - the kit cascades
-#include <utility>     // `std::make_index_sequence` - a round's tail at its static extent
+#include <utility>     // `std::make_index_sequence` - a round's tail at its static extent, `std::to_underlying`
 
 #include "usearch/types.h"                  // `usearch_status_t` and the `USEARCH_OS_*_` identity
 #include "usearch/utilities/sanitizers.hpp" // `annotate_lock_shared_started` - the gate's TSan annotations
@@ -237,6 +241,10 @@ static_assert(default_alignment_k >= 8 && (default_alignment_k & (default_alignm
  *  how many records any one collection can ever place. */
 inline constexpr std::size_t address_bits_k = 48;
 
+/** Who scores a pair: a search ranking results, or a builder linking nodes. A score alike for both
+ *  serves either; a sequence kit builds by its sketches and searches by its canonical score. */
+enum class score_role_t : bool { search_k, build_k };
+
 /** How one step of a walk - a batch of landmarks or one expansion round - left it, in every tier. */
 enum class walk_step_t : u32_t {
 
@@ -271,6 +279,16 @@ struct dummy_fold_t {
     constexpr walk_demand_t absorb(batch_types_ const&...) const noexcept {
         return walk_demand_t::continue_k;
     }
+};
+
+/** No seeding walk: a search walks once, by its canonical score. */
+struct unseeded_t {};
+
+/** A seeding walk's query and the metric scoring it, both held for one search. */
+template <typename query_type_, typename metric_type_>
+struct seeding_walk {
+    query_type_ query;
+    metric_type_& metric;
 };
 
 /**
@@ -503,6 +521,15 @@ struct [[nodiscard]] expected<value_type_&, status_type_> {
 
     value_type_& value() const noexcept { return *address; }
     explicit operator bool() const noexcept { return status == status_code_t::success_k; }
+};
+
+/** The factory of no seeding metric, over any allocator, for a search that walks once by its
+ *  canonical score. */
+struct unseeded_factory_t {
+    template <typename allocator_type_>
+    static expected<unseeded_t> operator()(allocator_type_ const&, std::size_t) noexcept {
+        return {{}, status_code_t::success_k};
+    }
 };
 
 /** A half-open interval of integer identifiers, iterable like the standard views -
@@ -1007,6 +1034,10 @@ struct traversal_stats_t {
     /** Hint keys no shard held an entry under. */
     std::size_t missing_hints = 0;
 
+    /** Subset of @c computed_distances a search's seeding walk spent on sketches, ahead of its walk
+     *  by the canonical score. */
+    std::size_t computed_distances_in_seeding = 0;
+
     traversal_stats_t operator-(traversal_stats_t const& before) const noexcept {
         return {computed_distances - before.computed_distances,
                 visited_members - before.visited_members,
@@ -1014,7 +1045,8 @@ struct traversal_stats_t {
                 saturated_walks - before.saturated_walks,
                 computed_distances_in_refines - before.computed_distances_in_refines,
                 computed_distances_in_reverse_refines - before.computed_distances_in_reverse_refines,
-                missing_hints - before.missing_hints};
+                missing_hints - before.missing_hints,
+                computed_distances_in_seeding - before.computed_distances_in_seeding};
     }
 
     /** Folds another walk's or thread's counters in, every one a spend that adds. */
@@ -1026,8 +1058,15 @@ struct traversal_stats_t {
         computed_distances_in_refines += other.computed_distances_in_refines;
         computed_distances_in_reverse_refines += other.computed_distances_in_reverse_refines;
         missing_hints += other.missing_hints;
+        computed_distances_in_seeding += other.computed_distances_in_seeding;
         return *this;
     }
+};
+
+/** Whether @p telemetry_type_ counts the distances a search's seeding walk spent on sketches. */
+template <typename telemetry_type_>
+concept a_seeding_telemetry_holder = requires(telemetry_type_ const& telemetry) {
+    telemetry.computed_distances_in_seeding;
 };
 
 /** What one refinement round concluded, valued as the C verdicts are. */
@@ -1082,6 +1121,9 @@ enum class phase_t : u8_t {
 
     /** Every neighborhood re-stitched in one core's cache. */
     restitch_k,
+
+    /** Island entries linked by walks from the root. */
+    reach_k,
 
     /** What the moves or rounds produced, filed where it lands: a split's keys, or NVMe parts. */
     write_k,
@@ -1153,7 +1195,7 @@ struct [[nodiscard]] refine_report_t {
         // and a report no round filled yields to any that one did.
         auto const rank = [](refine_verdict_t verdict) noexcept {
             constexpr u8_t ranks_k[] = {0, 3, 1, 2, 4};
-            return ranks_k[static_cast<u8_t>(verdict)];
+            return ranks_k[std::to_underlying(verdict)];
         };
         if (rank(other.verdict) > rank(verdict)) verdict = other.verdict;
         opening += other.opening;
@@ -1210,13 +1252,15 @@ constexpr refine_verdict_t concluded_verdict(refine_report_t const& report) noex
     return report.changed_nodes ? refine_verdict_t::improved_k : refine_verdict_t::converged_k;
 }
 
-/** The position of a round's @p phase among its six, from the opening health check to the closing
- *  one: a health check following no phase opens the round, one following any other closes it; zero
- *  outside a round's phases. */
+/** The position of a round's @p phase among its seven, from the opening health check through the
+ *  closing one to the reach and heals past it: a health check following no phase opens the round,
+ *  one following any other closes it; zero outside a round's phases. */
 constexpr std::size_t round_ordinal(phase_t phase, phase_t swept_after) noexcept {
     std::size_t const health = static_cast<std::size_t>(phase_t::health_k);
-    if (phase == phase_t::health_k)
-        return swept_after == phase_t::none_k ? 1 : static_cast<std::size_t>(phase_t::restitch_k) - health + 2;
+    std::size_t const closing = static_cast<std::size_t>(phase_t::restitch_k) - health + 2;
+    bool const opening = swept_after == phase_t::none_k;
+    if (phase == phase_t::health_k) return opening ? 1 : closing;
+    if (phase == phase_t::reach_k || (!opening && phase == phase_t::heal_k)) return closing + 1;
     if (phase < phase_t::heal_k || phase > phase_t::restitch_k) return 0;
     return static_cast<std::size_t>(phase) - health + 1;
 }
@@ -1481,7 +1525,7 @@ struct wait_capped_t {};
  */
 struct dummy_waiter_t {
     template <typename value_type_, typename thread_index_type_, typename bound_type_ = wait_capped_t>
-    void operator()(value_type_ const*, value_type_, thread_index_type_, bound_type_ = {}) const noexcept {}
+    static void operator()(value_type_ const*, value_type_, thread_index_type_, bound_type_ = {}) noexcept {}
 };
 
 /** The compiled-out cache hints, the default everywhere: a prefetcher over them hints nothing. */
@@ -1675,7 +1719,7 @@ struct standard_atomic_ref<value_type_ const> {
  *  observer: accepts any arguments and does nothing. */
 struct dummy_callback_t {
     template <typename... args_types_>
-    void operator()(args_types_&&...) const noexcept {}
+    static void operator()(args_types_&&...) noexcept {}
 };
 
 /** The compiled-out default filter: admits anything it is asked about. Walks key on its
@@ -1683,13 +1727,13 @@ struct dummy_callback_t {
  *  answers the same. */
 struct dummy_predicate_t {
     template <typename... args_types_>
-    constexpr admission_t operator()(args_types_&&...) const noexcept {
+    static constexpr admission_t operator()(args_types_&&...) noexcept {
         return admission_t::admit_k;
     }
 
     template <typename item_type_, std::size_t extent_>
-    constexpr void operator()(std::span<item_type_ const, extent_>,
-                              std::span<admission_t, extent_> admissions) const noexcept {
+    static constexpr void operator()(std::span<item_type_ const, extent_>,
+                                     std::span<admission_t, extent_> admissions) noexcept {
         for (admission_t& admission : admissions) admission = admission_t::admit_k;
     }
 };
@@ -1867,7 +1911,7 @@ struct node_predicate {
  *  verb runs to completion with no cancellation checks surviving inlining. */
 struct dummy_progress_t {
     template <typename... args_types_>
-    constexpr continuation_t operator()(args_types_&&...) const noexcept {
+    static constexpr continuation_t operator()(args_types_&&...) noexcept {
         return continuation_t::continue_k;
     }
 };
@@ -2124,8 +2168,8 @@ struct alignas(sizeof(u64_t)) shard_node {
     friend constexpr std::strong_ordering operator<=>(shard_node const&, shard_node const&) noexcept = default;
 };
 
-/** Warps per thread block across every kernel of the VRAM design - four schedulers per
- *  multiprocessor on every modern GPU, one lane group each. */
+/** Warps per thread block of every kernel of the VRAM design but a block of one walker, whose width
+ *  the host picks - four schedulers per multiprocessor on every modern GPU, one lane group each. */
 inline constexpr u32_t vram_warps_per_block_k = 4;
 
 /** Ceiling on concurrently in-flight candidate gathers per lane - the memory-parallelism window
@@ -2181,6 +2225,9 @@ struct vram_telemetry_block_t {
 
     /** Re-selected nodes whose neighbor set gained a member it lacked; order never counts. */
     u64_t changed_nodes;
+
+    /** Distances a search's seeding walks scored by sketch, apart from @c scored. */
+    u64_t sketched;
 };
 
 /**
@@ -2376,7 +2423,7 @@ namespace util = utilities;
  *  half into the other, then mix again - @ref unum::usearch::utilities::mix_bits twice. */
 template <>
 struct std::hash<unum::usearch::utilities::uuid128_t> {
-    std::size_t operator()(unum::usearch::utilities::uuid128_t const& key) const noexcept {
+    static std::size_t operator()(unum::usearch::utilities::uuid128_t const& key) noexcept {
         namespace util = unum::usearch::utilities;
         struct halves_t {
             util::u64_t low, high;
