@@ -3,7 +3,8 @@
 Molecules, conformers and protein backbones arrive as a `TapeView` of points, every shape's `x`,
 `y` and `z` end to end between Apache Arrow offsets that count points, and score under Chamfer,
 Hausdorff, Gromov-Wasserstein or Wasserstein-Procrustes, invariant to rotation, reflection,
-translation and point order.
+translation and point order, or under Warping-Procrustes or protein and RNA superposition, which keep
+the order and the handedness.
 
 The verbs mirror the dense ones, and so do the receivers: verbs on the index run on the calling
 thread, `index.on(executor)` blocks on that executor, and `index.deferred(executor)` submits there
@@ -88,7 +89,7 @@ from usearch.types import (
 
 @fieldwise_init
 struct ShapesMetric(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """How two shapes compare, with no correspondence between their points - `usearch_shapes_metric_t`.
+    """How two shapes compare, with no given correspondence between their points - `usearch_shapes_metric_t`.
     `Library.shapes_metric_name` spells each one as the engine does."""
 
     var code: c_int
@@ -103,6 +104,12 @@ struct ShapesMetric(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     """Transport over each side's internal geometry: the best ranker, and the costliest."""
     comptime WASSERSTEIN_PROCRUSTES = Self(4)
     """The residual after the best rigid motion and the best matching of the points."""
+    comptime WARPING_PROCRUSTES = Self(5)
+    """The least residual found by alternating an anchored monotone path with a proper rigid fit."""
+    comptime PROTEIN_SUPERPOSITION = Self(6)
+    """Ordered C-alpha backbones superposed by proper rotations, scored like TM-score."""
+    comptime RNA_SUPERPOSITION = Self(7)
+    """Ordered RNA C3' traces, as the protein kind at US-align's RNA scale."""
 
 
 @fieldwise_init
@@ -1257,8 +1264,8 @@ struct ShapesIndex(Movable, ShapesVerbs):
             The new index.
 
         Raises:
-            `Error` with `UNSUPPORTED` for a kind other than Chamfer or Hausdorff, or if no device can
-            be selected or claimed.
+            `Error` with `UNSUPPORTED` if no device can be
+            selected or claimed.
         """
         var created = stack_allocation[1, Address]()
         created[unsafe_offset=0] = NULL_ADDRESS

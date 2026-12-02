@@ -17,6 +17,7 @@ That build compiles the four most common dense storage types, `bf16`, `u1x8`, `i
 `-D USEARCH_DENSE_DTYPES` lists the dense types to compile, and `-D USEARCH_SHAPES_METRICS`, `-D USEARCH_SEQUENCE_METRICS` and `-D USEARCH_GEOSPATIAL_RELATIONS` list the members of the modalities the default leaves out.
 `cmake --install build_release --component sdk` places `usearch/*.hpp` beside the C headers and both libraries, and `find_package(usearch)` or a `FetchContent` or `add_subdirectory` of this repository names the SDK `usearch::cpp`.
 `usearch::cpp` carries the `cpp/` include path, the C headers of `usearch::abi` and the archive `usearch::static`, and nothing of the engine's headers.
+Every SDK header refuses `USEARCH_HEADER_ONLY`, so a unit linking `usearch::header` instead fails to compile.
 
 `-D USEARCH_BUILD_STUB=1` builds `usearch::static_stub`, a brute-force stand-in that answers the same verbs over the standard library alone, with exact search, seconds to build and no submodules, for testing a caller and never for shipping.
 `cpp/test.cpp` runs against both, as `usearch_test_cpp` and `usearch_test_cpp_stub`.
@@ -565,7 +566,7 @@ The receivers, reports and plans work as the dense ones do: `refine` and `reshar
 
 ## Shape Indexes
 
-A `shapes_index_t` searches 3D point clouds of any size, like molecules, conformers and protein backbones, invariant to rotation, reflection, translation and point order.
+A `shapes_index_t` searches 3D point clouds of any size, like molecules, conformers and protein backbones, invariant to rotation and translation, and the unordered kinds to reflection and point order too.
 Its tape holds `[x, y, z]` points end to end, with offsets that count points, as an Arrow `List` column lays them out:
 
 ```cpp
@@ -581,7 +582,8 @@ auto [arena, arena_status] = us::arena_t::make();
 auto [matches, status] = index.search<float>({&probe[0][0], probe_offsets}, 1, arena);
 ```
 
-The metrics are Chamfer, Hausdorff, Gromov-Wasserstein and Wasserstein-Procrustes, over `f16` or `f32` storage, whatever scalar the points arrive in.
+The metrics are Chamfer, Hausdorff, Gromov-Wasserstein, Wasserstein-Procrustes and Warping-Procrustes, over `f16` or `f32` storage, whatever scalar the points arrive in.
+`protein-superposition` and `rna-superposition` compare ordered backbones, tell mirror images and reversed chains apart.
 A non-zero `points` in `usearch_shapes_init_ram_t` freezes every shape's point count.
 `get<T>` converts each shape to the scalar it is asked for and answers it in its inserted pose, and `count` reports a key's total and largest point counts.
 

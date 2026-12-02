@@ -11,12 +11,12 @@
  *  scores against a 60-atom molecule, without padding, truncation, or resampling anywhere in the
  *  interface.
  *
- *  Points are unordered and hold no identity, so no kind pairs point @c i with point @c i of
- *  the other side: each finds its own matching. Every kind is invariant to rotation, reflection
- *  and translation, so a shape scores zero against any rigid motion of itself - and against its
- *  mirror image, which is why enantiomers compare as equals. Sets of embeddings scored by late
- *  interaction belong to the dense modality's @c usearch_dense_maxsim, and chains whose order
- *  holds meaning to the sequence modality.
+ *  Chamfer, Hausdorff and both transports treat points as unordered: each finds its own matching,
+ *  invariant to rotation, reflection and translation, so enantiomers compare as equals.
+ *  Warping-Procrustes compares ordered chains, such as curves, rigs and poses: point @c i may only
+ *  match a point at or after its predecessor's match, both ends stay anchored, and the fit is a
+ *  proper rotation, which preserves handedness. Sets of embeddings scored by late interaction
+ *  belong to the dense modality's @c usearch_dense_maxsim.
  *
  *  Handles are created by a lifecycle verb naming both an action and a residency, each spelled
  *  @c usearch_shapes_ and the suffix below:
@@ -58,17 +58,22 @@
  *  points - and never the coordinates, so it needs no superposition at all. It starts from the
  *  best Wasserstein-Procrustes plans and ranks shapes best of the four, at the highest cost.
  *
- *  All four kinds are symmetric bit for bit, which is what lets them weigh a graph edge.
+ *  Warping-Procrustes keeps the order: dynamic time warping pairs the points monotonically with both
+ *  ends anchored, the proper rotation that best superposes those pairs follows from them, and the
+ *  two alternate from each of the four proper flips. It suits CAD curves and rigs in any pose.
+ *
+ *  Every kind is symmetric bit for bit within a backend, which is what lets it weigh a graph edge;
+ *  the ordered kind canonicalizes the pair, by point count then pack order, before aligning.
  *
  *  @section shapes_index_determinism Determinism
  *
- *  The transport kinds iterate, so the modality pins every source of variation a graph index
- *  cannot tolerate: fixed starts from the eight flips, a Wasserstein-Procrustes descent that
+ *  The transport and ordered kinds iterate, so the modality pins every source of variation a graph
+ *  index cannot tolerate: fixed starts from the eight flips, a Wasserstein-Procrustes descent that
  *  stops only when its cost stops falling, a fixed Gromov-Wasserstein step budget rather than a
- *  convergence-tolerance early exit, and a canonical ordering of each unordered pair before it
- *  is solved. Without that last step a solver can settle in two different local optima
- *  depending on argument order, and the graph would disagree with itself about an edge it had
- *  already inserted.
+ *  convergence-tolerance early exit, three Warping-Procrustes rounds from each of its four proper
+ *  flips, and a canonical ordering of each unordered pair before it is solved. Without that last
+ *  step a solver can settle in two different local optima depending on argument order, and the
+ *  graph would disagree with itself about an edge it had already inserted.
  *
  *  A checkpoint keeps every shape in the pose it was inserted in, and loading turns it onto its
  *  principal axes again, so distances after a reload agree with those before it to the precision
@@ -146,7 +151,7 @@ typedef struct usearch_shapes_refine_plan_handle_t* usearch_shapes_refine_plan_t
 typedef struct usearch_shapes_reshard_plan_handle_t* usearch_shapes_reshard_plan_t;
 
 /**
- *  @brief How two shapes compare, with no correspondence between their points.
+ *  @brief How two shapes compare, with no given correspondence between their points.
  *
  *  Writes @c d for the distance between two points, @c S for one of the eight sign flips
  *  @b diag(±1,±1,±1), and @c P for a transport plan: a non-negative @b [|A|,|B|] matrix whose
@@ -155,6 +160,8 @@ typedef struct usearch_shapes_reshard_plan_handle_t* usearch_shapes_reshard_plan
  *  @ref shapes_index_scoring
  */
 typedef enum usearch_shapes_metric_t {
+
+    /** No kind named - an unset field, refused by every constructor. */
     usearch_shapes_metric_unknown_k = 0,
 
     /**
@@ -228,6 +235,77 @@ typedef enum usearch_shapes_metric_t {
      *  @endcode
      */
     usearch_shapes_metric_wasserstein_procrustes_k = 4,
+
+    /**
+     *  @brief The least residual found by alternating an anchored monotone path with a proper
+     *      rigid fit - Warping-Procrustes, for CAD curves, rigs and poses.
+     *
+     *  Point order holds meaning: dynamic time warping pairs the points with both ends anchored, so
+     *  point @c i may only match a point at or after its predecessor's match, and the proper
+     *  rotation that best superposes those pairs comes out of their @b [3,3] covariance. The two
+     *  alternate three times from each of the four proper flips, and the distance is the least
+     *  residual among those twelve fits - a fixed schedule, not a global optimum over every
+     *  rotation and path. The fit preserves handedness and anchors both ends. Two empty chains
+     *  score zero, an empty chain against any other positive infinity, and a NaN or infinite
+     *  coordinate on either side NaN. Twelve passes over the @b [|A|,|B|] pairs, unordered pairs
+     *  canonicalized first.
+     *
+     *  DP(A,B) = min over the 4 flips × 3 rounds of √( Σ_{(i,j) ∈ W} ‖aᵢ − R × bⱼ − t‖² )
+     *
+     *  @code{.py}
+     *  for S in proper_flips:                            # the four flips of determinant +1
+     *      R, t = S, 0
+     *      for _ in range(3):
+     *          W = dtw(cdist(A, B @ R.T + t) ** 2)       # monotone path, both ends anchored
+     *          R, t = kabsch(A[W.rows], B[W.columns])    # proper rotation over the path's pairs
+     *          best = min(best, ((A[W.rows] - B[W.columns] @ R.T - t) ** 2).sum())
+     *  warping_procrustes = sqrt(best)
+     *  @endcode
+     */
+    usearch_shapes_metric_warping_procrustes_k = 5,
+
+    /**
+     *  @brief Ordered superposition of protein Cα backbones, with no knobs to tune.
+     *
+     *  Pairs residue @c i of one chain with at most one residue of the other, keeping their order,
+     *  and fits the proper rotation that best superposes the pairs; the saturating score forgives
+     *  the loops that differ between relatives. A mirror image or a reversed chain is another
+     *  shape. Alignment and fit alternate on a pyramid of segment centroids, from the 4 proper
+     *  flips and a path of local features, banded ±32 at each finer level and polished at full
+     *  resolution. It scores f32 and f16 on CPUs and GPUs, with TM-score's d₀ at the mean length L
+     *  of both chains.
+     *
+     *  PS(A,B) = 1 − Σ_{(i,j) ∈ path} 1 / (1 + ‖R × bⱼ + t − aᵢ‖² / d₀²) / L, for the best path,
+     *  rotation R and translation t the schedule's alignments and fits reach, not a global optimum.
+     *
+     *  @code{.py}
+     *  L = (A.shape[0] + B.shape[0]) / 2
+     *  d0 = max(0.5, 1.24 * cbrt(L - 15) - 1.8)                # Å
+     *  best = 0
+     *  for R, t in seeds:                                      # 4 proper flips, local features
+     *      for round in rounds:
+     *          S = 1 / (1 + (cdist(A, B @ R.T + t) / d0) ** 2)  # [|A|,|B|]
+     *          path = align(S, gap=0.6)                          # order-keeping, free ends
+     *          best = max(best, S[path].sum())
+     *          R, t = kabsch(B[path.j], A[path.i])               # proper rotation
+     *  superposition = 1 - best / L
+     *  @endcode
+     */
+    usearch_shapes_metric_protein_superposition_k = 6,
+
+    /**
+     *  @brief Ordered superposition of RNA C3′ traces, at US-align's RNA distance scale.
+     *
+     *  The alignment, fit and schedule of the protein kind, on CPUs and GPUs alike, where only d₀
+     *  changes: from 0.3 Å for the shortest traces to 0.6 × √(L − 0.5) − 2.5 from 30 nucleotides
+     *  up, in f32 and f16 both.
+     *
+     *  @code{.py}
+     *  d0 = 0.3 if L <= 11 else 0.4 if L <= 15 else 0.5 if L <= 19 else 0.6 if L <= 23 \
+     *      else 0.7 if L < 30 else 0.6 * sqrt(L - 0.5) - 2.5
+     *  @endcode
+     */
+    usearch_shapes_metric_rna_superposition_k = 7,
 } usearch_shapes_metric_t;
 
 /** The spelling a checkpoint records for a kind, as @c usearch_shapes_metric_chamfer_k spells
@@ -317,9 +395,9 @@ typedef struct usearch_shapes_init_vram_t {
  *  @par Statuses:
  *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes.
  *  - @c usearch_status_unknown_kind_k An unknown @c metric.
- *  - @c usearch_status_unsupported_k A kind other than Chamfer or Hausdorff, a @c quantization
- *    other than an @c f16 or @c f32 the build keeps, a @c values_per_key bound, devices that load
- *    no class under @c gpu_class_ceiling, or @c f32 on Apple GPUs, short of the f32 contract.
+ *  - @c usearch_status_unsupported_k A @c quantization other than an @c f16 or @c f32 the build
+ *    keeps, a @c values_per_key bound, devices that load no class under @c gpu_class_ceiling, or
+ *    @c f32 on Apple GPUs, short of the f32 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes.
  *  - @c usearch_status_device_k A device past the listing, one this build holds no kernels for,
  *    or a build without GPU kernels.
@@ -481,9 +559,9 @@ typedef struct usearch_shapes_load_vram_t {
  *  - @c usearch_status_malformed_k The checkpoint lists no part, or a part, its header, columns or
  *    sums do not parse.
  *  - @c usearch_status_unknown_kind_k A checkpoint of an unknown metric.
- *  - @c usearch_status_unsupported_k A checkpoint of a kind other than Chamfer or Hausdorff or
- *    storing points other than @c f16 or @c f32, a @c values_per_key bound, devices that load no
- *    class under @c gpu_class_ceiling, or @c f32 points on Apple GPUs, short of the f32 contract.
+ *  - @c usearch_status_unsupported_k A checkpoint storing points other than @c f16 or @c f32, a
+ *    @c values_per_key bound, devices that load no class under @c gpu_class_ceiling, or @c f32
+ *    points on Apple GPUs, short of the f32 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes, a @c connectivity narrower than
  *    the checkpoint's or not a power of two, the executor driving no stream on some shard's
  *    device, or the checkpoint's columns differing from the shards' in dtype, shape or key width.
@@ -536,9 +614,9 @@ typedef struct usearch_shapes_load_vram_buffer_t {
  *  - @c usearch_status_malformed_k The manifest lists no part, or a part, its header, columns or
  *    sums do not parse.
  *  - @c usearch_status_unknown_kind_k A checkpoint of an unknown metric.
- *  - @c usearch_status_unsupported_k A @c buffer in device memory, a checkpoint of a kind other
- *    than Chamfer or Hausdorff or storing points other than @c f16 or @c f32, a @c values_per_key
- *    bound, devices that load no class under @c gpu_class_ceiling, or @c f32 points on Apple GPUs.
+ *  - @c usearch_status_unsupported_k A @c buffer in device memory, a checkpoint storing points
+ *    other than @c f16 or @c f32, a @c values_per_key bound, devices that load no class under
+ *    @c gpu_class_ceiling, or @c f32 points on Apple GPUs.
  *  - @c usearch_status_config_mismatch_k Devices of two classes, a @c connectivity narrower than
  *    the checkpoint's or not a power of two, the executor driving no stream on some shard's
  *    device, or the checkpoint's columns differing from the shards' in dtype, shape or key width.

@@ -18,8 +18,8 @@ One header, `usearch/usearch.h`, pulls in every modality: `dense_index.h`, `sequ
 `ctest --test-dir build_release -R usearch_test_c` runs the smoke test in `c/test.c`.
 
 `-D USEARCH_INSTALL=1` adds the CMake package and a `.pc` file, and `cpack` then archives the preview SDK.
-It holds both stripped libraries, the C headers, the C++ wrappers in `cpp/usearch/`, the dependency-free RAM tier of `include/usearch/basic/`, the package, the `.pc` and the license.
-A top-level build installs by default; the engine headers needing NumKong, ForkUnion, StringZilla or SmashTable never install, so their users vendor USearch through `FetchContent`.
+It holds both stripped libraries, the C headers, the C++ wrappers in `cpp/usearch/`, the package, the `.pc` and the license.
+A top-level build installs by default; `-D USEARCH_INSTALL_HEADER=1` adds the engine headers of `include/usearch/`.
 
 ```sh
 cmake -B build_release -D CMAKE_BUILD_TYPE=Release -D USEARCH_BUILD_LIBRARIES=1 -D USEARCH_INSTALL=1
@@ -28,7 +28,7 @@ cpack --config build_release/CPackConfig.cmake # usearch-<version>-<platform>-sd
 ```
 
 Consumers link `usearch::shared` or `usearch::static` after `find_package(usearch)`, `usearch::abi` for the C headers alone, and `usearch::cpp` for the C++ wrappers, or go through `pkg-config --cflags --libs usearch`.
-`usearch::header` is that RAM tier alone, `basic::ram_index` and `basic::ram_indexes` over the standard library, with no sibling behind it.
+`find_package(usearch REQUIRED COMPONENTS header)` asks for the header-only engine, `usearch::header`, finding the installed NumKong, StringZilla, ForkUnion and SmashTable it includes, and fails where it was not installed.
 
 `-D USEARCH_BUILD_STUB=1` adds a brute-force stand-in under the same library names in `build_release/stub/`.
 It answers every verb of every modality by exhaustive scan with the C++ standard library alone, so a binding links and runs its suite in seconds without building the engine.
@@ -829,11 +829,13 @@ usearch_shapes_insert(&(usearch_shapes_insert_t) {.index = conformers,
 Chamfer and Hausdorff pair every point with its nearest partner after aligning the principal axes under all eight sign flips, keeping the best.
 Wasserstein-Procrustes pairs points by an exact transport plan, alternated with the best rotation or reflection.
 Gromov-Wasserstein compares each side's internal distances.
-All four are invariant to rotation, reflection, translation and point order.
+These four are invariant to rotation, reflection, translation and point order.
+Warping-Procrustes pairs the points of two ordered chains along a monotone path, alternated with the best proper rotation; the fit preserves handedness and anchors both ends.
+`protein-superposition` and `rna-superposition` score one minus the TM-score of ordered C-alpha backbones and C3' traces, telling mirror images and reversed chains apart.
 A non-zero `points` freezes the count, rejecting insertions of any other with `usearch_status_shape_mismatch_k`.
 The verbs are the sequence ones, where `get` converts to an `outputs_scalar` and returns each shape in its inserted pose, and `count` reports a key's total and largest point counts.
-The engine serves all four kinds in RAM and on NVMe over `f16` or `f32` points, refusing other quantizations and `view_ram` with `usearch_status_unsupported_k`, and Chamfer and Hausdorff on NVIDIA, AMD and Apple GPUs, where Apple stores `f16` points alone; `sample`, `health` and cursors with `starts` and `links` serve RAM indexes and NVMe views.
-The stand-in scores Chamfer and Hausdorff in the frame the points arrive in, refuses the two transport kinds with `usearch_status_unknown_kind_k`, refuses quantizations other than `f16` and `f32` with `usearch_status_unsupported_k`, and refuses every VRAM verb with `usearch_status_device_k`.
+The engine serves Chamfer, Hausdorff, both transports and both superpositions in RAM and on NVMe over `f16` or `f32` points, refusing other quantizations and `view_ram` with `usearch_status_unsupported_k`, and all six on NVIDIA, AMD and Apple GPUs, where Apple stores `f16` points alone; `sample`, `health` and cursors with `starts` and `links` serve RAM indexes and NVMe views.
+The stand-in scores Chamfer and Hausdorff in the frame the points arrive in, refuses the transport and ordered kinds and quantizations other than `f16` and `f32` with `usearch_status_unsupported_k`, and refuses every VRAM verb with `usearch_status_device_k`.
 
 ## Geospatial Indexes
 

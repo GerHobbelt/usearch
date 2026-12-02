@@ -898,7 +898,7 @@ if (usearch_GEOSPATIAL_RELATIONS_kept_)
     usearch_variants(geospatial cpu cpu ${usearch_basic_cpu_classes_} GATE BASIC LIBRARIES stringzilla::header)
 endif ()
 # The GPU rows of sequence and shapes compile the kernel units of the families their selections keep; a shapes family
-# without device units, as the transport walks have yet, keeps no shapes row.
+# without device units, as the ordered ones have yet, keeps no shapes row.
 if (USEARCH_MULTIVERSIONED)
     set(usearch_basic_nvidia_classes_ nvidia_ampere)
     set(usearch_shapes_nvidia_f16_classes_ nvidia_blackwell)
@@ -914,27 +914,38 @@ if (usearch_SEQUENCE_METRICS_kept_)
         LIBRARIES stringzilla::header
     )
 endif ()
-# A shapes width `USEARCH_SHAPES_DTYPES` leaves out compiles no bundle, so a class table holds the kept widths alone,
-# f16 before f32, where the class units find them by `shapes_dtype_compiled`.
+# A width `USEARCH_SHAPES_DTYPES` leaves out compiles no bundle, so a class table holds each kept family's kept widths
+# alone, f16 before f32, where the class units find them by `shapes_dtype_compiled`. Multiversioned Blackwell's packed
+# f16 kits walk the nearest family alone, so its row compiles those units alone.
 set(usearch_shapes_bundles_)
-set(usearch_shapes_f16_bundles_)
-if ("f16" IN_LIST usearch_SHAPES_DTYPES_kept_)
-    set(usearch_shapes_f16_bundles_ ${usearch_SHAPES_METRICS_f16_bundles_})
-    list(APPEND usearch_shapes_bundles_ ${usearch_SHAPES_METRICS_f16_bundles_})
-endif ()
-if ("f32" IN_LIST usearch_SHAPES_DTYPES_kept_)
-    list(APPEND usearch_shapes_bundles_ ${usearch_SHAPES_METRICS_f32_bundles_})
-endif ()
+set(usearch_shapes_nearest_bundles_)
+set(usearch_shapes_nearest_f16_bundles_)
+foreach (family_ IN LISTS usearch_SHAPES_METRICS_families_)
+    foreach (width_ IN LISTS usearch_SHAPES_DTYPES_kept_)
+        foreach (unit_ IN LISTS usearch_SHAPES_METRICS_${family_}_${width_}_bundles_)
+            if (NOT unit_ IN_LIST usearch_SHAPES_METRICS_bundles_)
+                continue()
+            endif ()
+            list(APPEND usearch_shapes_bundles_ ${unit_})
+            if (family_ STREQUAL "nearest")
+                list(APPEND usearch_shapes_nearest_bundles_ ${unit_})
+            endif ()
+            if (family_ STREQUAL "nearest" AND width_ STREQUAL "f16")
+                list(APPEND usearch_shapes_nearest_f16_bundles_ ${unit_})
+            endif ()
+        endforeach ()
+    endforeach ()
+endforeach ()
 if (usearch_shapes_bundles_)
     usearch_variants(
         shapes vram nvidia ${usearch_basic_nvidia_classes_} GATE BASIC
         KERNELS ${usearch_shapes_bundles_}
     )
 endif ()
-if (usearch_shapes_f16_bundles_ AND usearch_shapes_nvidia_f16_classes_)
+if (usearch_shapes_nearest_f16_bundles_ AND usearch_shapes_nvidia_f16_classes_)
     usearch_variants(
         shapes vram nvidia ${usearch_shapes_nvidia_f16_classes_} GATE BASIC
-        KERNELS ${usearch_shapes_f16_bundles_}
+        KERNELS ${usearch_shapes_nearest_f16_bundles_}
     )
 endif ()
 if (usearch_GEOSPATIAL_RELATIONS_kept_)
@@ -963,8 +974,8 @@ endif ()
 usearch_variants(basic vram amd ${usearch_amd_classes_})
 # On Apple GPUs the sequence and f16 shapes kits need nothing past the Apple7 floor, so both compile for it alone, and a
 # monoversioned build keeping a newer Apple class holds none; geospatial and f32 shapes have no Apple kernel meeting
-# their numerics contract. The units splice StringZilla's and NumKong's Metal sources, which those headers embed by their
-# include paths.
+# their numerics contract. Every kept shapes family walks there, each compiling its own library at its first use. The
+# units splice StringZilla's and NumKong's Metal sources, which those headers embed by their include paths.
 if (usearch_SEQUENCE_METRICS_kept_)
     usearch_variants(
         sequence vram apple apple_metal7 GATE BASIC
@@ -972,7 +983,7 @@ if (usearch_SEQUENCE_METRICS_kept_)
         LIBRARIES stringzilla::header
     )
 endif ()
-if (usearch_shapes_f16_bundles_)
+if (usearch_SHAPES_METRICS_bundles_ AND "f16" IN_LIST usearch_SHAPES_DTYPES_kept_)
     usearch_variants(
         shapes vram apple apple_metal7 GATE BASIC
         DEFINITIONS "NUMKONG_ARCH_METAL_=1"
@@ -1014,6 +1025,86 @@ set(USEARCH_PUNNED_OBJECTS)
 foreach (library_ IN LISTS USEARCH_PUNNED_LIBRARIES)
     list(APPEND USEARCH_PUNNED_OBJECTS $<TARGET_OBJECTS:${library_}>)
 endforeach ()
+
+# This article discusses a better way to allow building either static or shared libraries:
+# https://alexreinking.com/blog/building-a-dual-shared-and-static-library-with-cmake.html
+#
+# Both flavors are the punned objects under another name. The shared one links the object libraries and inherits their
+# dependencies; the archive takes the objects themselves, since an archive links nothing - and linking a library instead
+# would drop every symbol nothing inside referenced, which is the entire C interface.
+#
+# For the same reason the archive holds its dependencies' objects: one leaving yyjson or ForkUnion undefined makes every
+# consumer hunt more archives out of the dependency tree to link one of ours. NumKong's kernels are inlined, so its
+# library holds nothing the archive needs.
+#
+# Each flavor joins an export set, which the root's install lists name, so `find_package(usearch)` names them
+# `usearch::shared` and `usearch::static`.
+add_library(usearch_static STATIC ${USEARCH_PUNNED_OBJECTS} $<TARGET_OBJECTS:yyjson> $<TARGET_OBJECTS:forkunion_static>)
+add_library(${PROJECT_NAME}::static ALIAS usearch_static)
+set_target_properties(usearch_static PROPERTIES LINKER_LANGUAGE CXX EXPORT_NAME static)
+# Installs name the include directory through `INCLUDES DESTINATION`; `FetchContent` consumers need the source tree's.
+target_include_directories(usearch_static INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/c>)
+# MSVC reads BOM-less UTF-8 in the system code page, so consumers of these Unicode-commented headers need `/utf-8`.
+target_compile_options(
+    usearch_static INTERFACE "$<$<OR:$<COMPILE_LANG_AND_ID:C,MSVC>,$<COMPILE_LANG_AND_ID:CXX,MSVC>>:/utf-8>"
+)
+usearch_setup_target(usearch_static)
+
+# WASI SDK's `libc++.a` is not position-independent, so WASI builds the static flavor alone.
+if (CMAKE_SYSTEM_NAME STREQUAL "WASI")
+    set(usearch_libraries_ usearch_static)
+else ()
+    add_library(usearch_shared SHARED)
+    target_link_libraries(usearch_shared PRIVATE ${USEARCH_PUNNED_LIBRARIES})
+    add_library(${PROJECT_NAME}::shared ALIAS usearch_shared)
+    set_target_properties(usearch_shared PROPERTIES LINKER_LANGUAGE CXX EXPORT_NAME shared)
+    target_include_directories(usearch_shared INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/c>)
+    # Consumers of the shared flavor import its entry points on Windows; the archive needs no decoration.
+    target_compile_definitions(usearch_shared INTERFACE USEARCH_SHARED=1)
+    target_compile_options(
+        usearch_shared INTERFACE "$<$<OR:$<COMPILE_LANG_AND_ID:C,MSVC>,$<COMPILE_LANG_AND_ID:CXX,MSVC>>:/utf-8>"
+    )
+    usearch_setup_target(usearch_shared)
+
+    # The objects compile with hidden visibility, so the shared flavor exports the `USEARCH_EXPORT` entry points alone,
+    # and the static siblings it links, ForkUnion and yyjson, stay inside it too.
+    set_target_properties(
+        usearch_shared
+        PROPERTIES C_VISIBILITY_PRESET hidden
+                   CXX_VISIBILITY_PRESET hidden
+                   VISIBILITY_INLINES_HIDDEN ON
+    )
+    if (APPLE)
+        target_link_options(usearch_shared PRIVATE "LINKER:-exported_symbol,_usearch_*")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
+        # `wasm-ld` has no `--exclude-libs`.
+    elseif (CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android|FreeBSD)$")
+        # The standard library's inline definitions, like `std::bad_variant_access`, keep default visibility under any
+        # preset, so only a version script keeps them in.
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/usearch_shared.map" "{ global: usearch_*; local: *; };\n")
+        target_link_options(
+            usearch_shared PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_BINARY_DIR}/usearch_shared.map"
+        )
+    elseif (NOT MSVC)
+        target_link_options(usearch_shared PRIVATE "LINKER:--exclude-libs,ALL")
+    endif ()
+
+    # The shared flavor brings JeMalloc into the processes that load it, as `usearch_setup_target` does for executables;
+    # an archive links nothing.
+    if (USEARCH_WITH_JEMALLOC)
+        target_link_libraries(usearch_shared PRIVATE ${USEARCH_JEMALLOC_LIBRARY})
+    endif ()
+
+    # `SOVERSION` holds the major alone, the only break the C ABI admits.
+    set_target_properties(usearch_shared PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+    set(usearch_libraries_ usearch_static usearch_shared)
+endif ()
+# Like the objects, both libraries build only for the targets that link them, unless `USEARCH_BUILD_LIBRARIES` puts them
+# in the default build and the install.
+if (USEARCH_BUILD_LIBRARIES)
+    set_target_properties(${usearch_libraries_} PROPERTIES EXCLUDE_FROM_ALL OFF)
+endif ()
+
 # The behavior tests compile their class cells with the classes' own flags, so every class's variables reach the parent.
 set(usearch_class_variables_)
 foreach (class_ IN LISTS usearch_cpu_classes_ usearch_nvidia_classes_)
@@ -1025,6 +1116,7 @@ return(
     PROPAGATE
     USEARCH_PUNNED_LIBRARIES
     USEARCH_PUNNED_OBJECTS
+    usearch_libraries_
     usearch_cpu_classes_
     usearch_nvidia_classes_
     usearch_gpu_gates_

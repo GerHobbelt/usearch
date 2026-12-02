@@ -68,7 +68,7 @@ import "C"
 
 // region: Geometry
 
-// ShapesMetric names how two shapes compare, with no correspondence between their points.
+// ShapesMetric names how two shapes compare, with no given correspondence between their points.
 type ShapesMetric int32
 
 const (
@@ -84,6 +84,15 @@ const (
 	// ShapesMetricWassersteinProcrustes pairs the points by an exact transport plan and superposes
 	// the shapes by the rotation or reflection that plan implies.
 	ShapesMetricWassersteinProcrustes ShapesMetric = C.usearch_shapes_metric_wasserstein_procrustes_k
+	// ShapesMetricWarpingProcrustes pairs the points of two ordered chains along a monotone path and
+	// superposes them by the proper rotation that path implies.
+	ShapesMetricWarpingProcrustes ShapesMetric = C.usearch_shapes_metric_warping_procrustes_k
+	// ShapesMetricProteinSuperposition superposes ordered C-alpha backbones by proper rotations,
+	// scored like TM-score.
+	ShapesMetricProteinSuperposition ShapesMetric = C.usearch_shapes_metric_protein_superposition_k
+	// ShapesMetricRNASuperposition scores ordered RNA C3' traces as the protein kind does, at
+	// US-align's RNA scale.
+	ShapesMetricRNASuperposition ShapesMetric = C.usearch_shapes_metric_rna_superposition_k
 )
 
 // String renders the metric as the library spells it.

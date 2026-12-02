@@ -17,7 +17,8 @@ namespace Cloud.Unum.USearch;
 #region Options
 
 /// <summary>
-/// How two shapes compare, invariant to rotation, reflection, translation and point order. Mirrors
+/// How two shapes compare, invariant to rotation and translation, the unordered kinds to reflection
+/// and point order as well. Mirrors
 /// <c>usearch_shapes_metric_t</c>.
 /// </summary>
 public enum ShapesMetric : int
@@ -32,6 +33,12 @@ public enum ShapesMetric : int
     GromovWasserstein = 3,
     /// <summary>An exact transport plan pairing the points, alternated with the best superposition.</summary>
     WassersteinProcrustes = 4,
+    /// <summary>A monotone path along two ordered chains, alternated with the best proper rotation.</summary>
+    WarpingProcrustes = 5,
+    /// <summary>Ordered C-alpha backbones superposed by proper rotations, scored like TM-score.</summary>
+    ProteinSuperposition = 6,
+    /// <summary>Ordered RNA C3' traces, as the protein kind at US-align's RNA scale.</summary>
+    RnaSuperposition = 7,
 }
 
 /// <summary>The shapes spellings of <see cref="Names"/>.</summary>
@@ -145,7 +152,8 @@ public readonly record struct ShapesKeyStats(ulong Entries, ulong TotalPoints, u
 
 /// <summary>
 /// A Similarity Search Index over 3D point clouds of any size - molecules, conformers and protein
-/// backbones - invariant to rotation, reflection, translation and point order.
+/// backbones - invariant to rotation and translation, and the unordered kinds to reflection and
+/// point order too.
 /// </summary>
 /// <remarks>
 /// Every batch is a <see cref="TapeView{TElement}"/> of points, so a single shape is a tape of one.

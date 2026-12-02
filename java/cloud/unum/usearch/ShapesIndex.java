@@ -47,8 +47,8 @@ import cloud.unum.usearch.Types.Verb;
 
 /**
  * A Similarity Search Index over 3D point clouds of any size - molecules, conformers and protein
- * backbones - under Chamfer, Hausdorff, Gromov-Wasserstein and Wasserstein-Procrustes, with the
- * modality's own options, metric and per-call settings as nested types.
+ * backbones - under Chamfer, Hausdorff, Gromov-Wasserstein, Wasserstein-Procrustes and
+ * Warping-Procrustes, with the modality's own options, metric and per-call settings as nested types.
  *
  * <p>
  * Every batch is a {@link Tape}: the points of every shape end to end, {@code x}, {@code y} and
@@ -70,7 +70,10 @@ import cloud.unum.usearch.Types.Verb;
  */
 public final class ShapesIndex implements AutoCloseable {
 
-    /** How two shapes compare, each invariant to rotation, reflection, translation and point order. */
+    /**
+     * How two shapes compare, each invariant to rotation and translation, the unordered kinds to
+     * reflection and point order as well.
+     */
     public enum ShapesMetric {
 
         /** A kind the library could not name. */
@@ -82,7 +85,13 @@ public final class ShapesIndex implements AutoCloseable {
         /** How each side's internal distances compare, needing no superposition at all. */
         GROMOV_WASSERSTEIN(3),
         /** Points paired by an exact transport plan, alternated with the best rotation or reflection. */
-        WASSERSTEIN_PROCRUSTES(4);
+        WASSERSTEIN_PROCRUSTES(4),
+        /** Ordered chains paired along a monotone path, alternated with a proper rotation. */
+        WARPING_PROCRUSTES(5),
+        /** Ordered C-alpha backbones superposed by proper rotations, scored like TM-score. */
+        PROTEIN_SUPERPOSITION(6),
+        /** Ordered RNA C3' traces, as the protein kind at US-align's RNA scale. */
+        RNA_SUPERPOSITION(7);
 
         private final int code;
 

@@ -4,7 +4,7 @@
 # `src/CMakeLists.txt` read.
 
 # Declares @p name_ a member of @p selection_, at bit `VALUE` of its mask, compiled by the units of its `FAMILY`. A
-# member declared before its C enum value omits `VALUE`: a list may name it, and it sets no bit.
+# member declared before its walks omits `VALUE`: a list may name it, and it sets no bit.
 function (usearch_member selection_ name_)
     cmake_parse_arguments(PARSE_ARGV 2 arg "" "VALUE;FAMILY" "")
     set(usearch_${selection_}_members_
@@ -46,8 +46,7 @@ endfunction ()
 # Declares the cache list `USEARCH_<SELECTION>` of the members of @p selection_ to compile, seeded from the environment
 # at the first configure, else @p default_; an empty list is a real choice. A count, a comma, or an unknown or repeated
 # name stops configure. Leaves the kept members in table order in `usearch_<SELECTION>_kept_`, their mask in
-# `usearch_<SELECTION>_mask_`, and their families' units in table order in `usearch_<SELECTION>_bundles_`, with the f16
-# and f32 ones alone in `usearch_<SELECTION>_f16_bundles_` and `usearch_<SELECTION>_f32_bundles_`.
+# `usearch_<SELECTION>_mask_`, and their families' units in table order in `usearch_<SELECTION>_bundles_`.
 function (usearch_members_option selection_ default_ description_)
     if (DEFINED ENV{USEARCH_${selection_}})
         set(default_ "$ENV{USEARCH_${selection_}}")
@@ -92,13 +91,9 @@ function (usearch_members_option selection_ default_ description_)
         endif ()
     endforeach ()
     set(bundles_)
-    set(f16_bundles_)
-    set(f32_bundles_)
     foreach (family_ IN LISTS usearch_${selection_}_families_)
         if (family_ IN_LIST kept_families_)
             list(APPEND bundles_ ${usearch_${selection_}_${family_}_bundles_})
-            list(APPEND f16_bundles_ ${usearch_${selection_}_${family_}_f16_bundles_})
-            list(APPEND f32_bundles_ ${usearch_${selection_}_${family_}_f32_bundles_})
         endif ()
     endforeach ()
     set(usearch_${selection_}_kept_
@@ -111,14 +106,6 @@ function (usearch_members_option selection_ default_ description_)
     )
     set(usearch_${selection_}_bundles_
         ${bundles_}
-        PARENT_SCOPE
-    )
-    set(usearch_${selection_}_f16_bundles_
-        ${f16_bundles_}
-        PARENT_SCOPE
-    )
-    set(usearch_${selection_}_f32_bundles_
-        ${f32_bundles_}
         PARENT_SCOPE
     )
 endfunction ()
@@ -147,20 +134,19 @@ usearch_family(DENSE_DTYPES u4 BUNDLE u4)
 usearch_family(DENSE_DTYPES e3m2 BUNDLE e3m2)
 usearch_family(DENSE_DTYPES e2m3 BUNDLE e2m3)
 
-# Shapes metrics, at their `usearch_shapes_metric_t` values, by walk family; only `nearest` has device units yet, and
-# the last three have no enum value yet.
+# Shapes metrics, at their `usearch_shapes_metric_t` values, by walk family.
 usearch_member(SHAPES_METRICS chamfer VALUE 1 FAMILY nearest)
 usearch_member(SHAPES_METRICS hausdorff VALUE 2 FAMILY nearest)
 usearch_member(SHAPES_METRICS gromov-wasserstein VALUE 3 FAMILY gromov_wasserstein)
 usearch_member(SHAPES_METRICS wasserstein-procrustes VALUE 4 FAMILY wasserstein_procrustes)
-usearch_member(SHAPES_METRICS warping-procrustes FAMILY warping_procrustes)
-usearch_member(SHAPES_METRICS protein-superposition FAMILY superposition)
-usearch_member(SHAPES_METRICS rna-superposition FAMILY superposition)
+usearch_member(SHAPES_METRICS warping-procrustes VALUE 5 FAMILY warping_procrustes)
+usearch_member(SHAPES_METRICS protein-superposition VALUE 6 FAMILY superposition)
+usearch_member(SHAPES_METRICS rna-superposition VALUE 7 FAMILY superposition)
 usearch_family(SHAPES_METRICS nearest F16 f16 F32 f32)
-usearch_family(SHAPES_METRICS gromov_wasserstein)
-usearch_family(SHAPES_METRICS wasserstein_procrustes)
-usearch_family(SHAPES_METRICS warping_procrustes)
-usearch_family(SHAPES_METRICS superposition)
+usearch_family(SHAPES_METRICS gromov_wasserstein F16 gromov_wasserstein_f16 F32 gromov_wasserstein_f32)
+usearch_family(SHAPES_METRICS wasserstein_procrustes F16 wasserstein_procrustes_f16 F32 wasserstein_procrustes_f32)
+usearch_family(SHAPES_METRICS warping_procrustes F16 warping_procrustes_f16 F32 warping_procrustes_f32)
+usearch_family(SHAPES_METRICS superposition F16 superposition_f16 F32 superposition_f32)
 
 # Shapes storage widths, at their `usearch_scalar_t` values; a kept width keeps its own units of every kept walk family.
 usearch_member(SHAPES_DTYPES f16 VALUE 4 FAMILY f16)

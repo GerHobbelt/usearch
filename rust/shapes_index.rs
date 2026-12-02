@@ -422,7 +422,8 @@ unsafe extern "C" {
 
 // region: Geometry
 
-/// The shape kinds, every one invariant to rotation, reflection, translation and point order.
+/// The shape kinds, every one invariant to rotation and translation, the unordered ones to
+/// reflection and point order as well.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 #[non_exhaustive]
@@ -437,6 +438,12 @@ pub enum ShapesMetric {
     GromovWasserstein = 3,
     /// An exact transport plan between the points, alternated with the best rotation or reflection.
     WassersteinProcrustes = 4,
+    /// A monotone path along two ordered chains, alternated with the best proper rotation.
+    WarpingProcrustes = 5,
+    /// Ordered C-alpha backbones superposed by proper rotations, scored like TM-score.
+    ProteinSuperposition = 6,
+    /// Ordered RNA C3' traces, as the protein kind at US-align's RNA scale.
+    RnaSuperposition = 7,
 }
 
 impl ShapesMetric {
@@ -446,6 +453,9 @@ impl ShapesMetric {
             2 => ShapesMetric::Hausdorff,
             3 => ShapesMetric::GromovWasserstein,
             4 => ShapesMetric::WassersteinProcrustes,
+            5 => ShapesMetric::WarpingProcrustes,
+            6 => ShapesMetric::ProteinSuperposition,
+            7 => ShapesMetric::RnaSuperposition,
             _ => return None,
         };
         Some(metric)
@@ -2148,6 +2158,9 @@ mod tests {
             ShapesMetric::Hausdorff,
             ShapesMetric::GromovWasserstein,
             ShapesMetric::WassersteinProcrustes,
+            ShapesMetric::WarpingProcrustes,
+            ShapesMetric::ProteinSuperposition,
+            ShapesMetric::RnaSuperposition,
         ] {
             assert_eq!(metric.to_string().parse(), Ok(metric), "the library spells it back");
         }

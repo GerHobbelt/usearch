@@ -1,5 +1,6 @@
 //! The shapes modality - Shape Search over 3D point clouds of any size, like molecules, conformers
-//! and protein backbones, invariant to rotation, reflection, translation and point order.
+//! and protein backbones, invariant to rotation and translation, and the unordered kinds to
+//! reflection and point order too.
 //!
 //! `ShapesIndex` is the handle; `TapeView` is the batch currency every verb reads, the `[x, y, z]`
 //! points of every shape end to end around one more point offset than entries, as an Apache Arrow
@@ -61,8 +62,8 @@ const usearch_vram_options_t = types.abi.vram_options_t;
 extern fn usearch_shapes_metric_name(metric: ShapesMetric) [*:0]const u8;
 extern fn usearch_shapes_metric_from_name(name: BytesView, metric: *ShapesMetric) Status;
 
-/// The shape kinds: nearest-point distances, and two transport distances aligning the shapes
-/// first. Mirrors `usearch_shapes_metric_t`.
+/// The shape kinds: nearest-point distances, two transport distances aligning the shapes first,
+/// and an ordered-chain distance. Mirrors `usearch_shapes_metric_t`.
 ///
 /// Non-exhaustive, so a kind a newer engine reports arrives intact rather than coerced.
 pub const ShapesMetric = enum(c_int) {
@@ -77,6 +78,14 @@ pub const ShapesMetric = enum(c_int) {
     /// The transport between the points under the best rotation or reflection - for conformers
     /// and pockets.
     wasserstein_procrustes = 4,
+    /// The least residual found by alternating an anchored monotone path with a proper rigid fit -
+    /// for CAD curves and poses.
+    warping_procrustes = 5,
+    /// Ordered C-alpha backbones superposed by proper rotations, scored like TM-score.
+    protein_superposition = 6,
+    /// One minus the TM-score of two ordered C3' traces on the RNA distance scale, under proper
+    /// rotations only.
+    rna_superposition = 7,
     _,
 
     /// The canonical spelling, as `.chamfer` spells "chamfer". Calls `usearch_shapes_metric_name`.
@@ -1421,7 +1430,7 @@ pub const ShapesCursor = struct {
 
 test "metrics keep the values the linked library spells them by" {
     try std.testing.expectEqualStrings("chamfer", ShapesMetric.chamfer.name());
-    inline for (1..5) |value| {
+    inline for (1..8) |value| {
         const metric: ShapesMetric = @enumFromInt(value);
         try std.testing.expectEqual(@as(?ShapesMetric, metric), ShapesMetric.fromName(metric.name()));
     }

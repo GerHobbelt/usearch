@@ -67,6 +67,12 @@ export enum ShapesMetric {
   GromovWasserstein = "gromov-wasserstein",
   /** Transport after the best rotation or reflection superposes the clouds. */
   WassersteinProcrustes = "wasserstein-procrustes",
+  /** A monotone path along two ordered chains, alternated with the best proper rotation. */
+  WarpingProcrustes = "warping-procrustes",
+  /** Ordered C-alpha backbones superposed by proper rotations, scored like TM-score. */
+  ProteinSuperposition = "protein-superposition",
+  /** Ordered RNA C3' traces, as the protein kind at US-align's RNA scale. */
+  RnaSuperposition = "rna-superposition",
 }
 
 /** The geometry every shapes index freezes at initialization, whatever its residency. */

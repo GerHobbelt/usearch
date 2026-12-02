@@ -641,6 +641,9 @@ inline std::string_view token_of(usearch_shapes_metric_t metric) noexcept {
     case usearch_shapes_metric_hausdorff_k: return "hausdorff";
     case usearch_shapes_metric_gromov_wasserstein_k: return "gromov-wasserstein";
     case usearch_shapes_metric_wasserstein_procrustes_k: return "wasserstein-procrustes";
+    case usearch_shapes_metric_warping_procrustes_k: return "warping-procrustes";
+    case usearch_shapes_metric_protein_superposition_k: return "protein-superposition";
+    case usearch_shapes_metric_rna_superposition_k: return "rna-superposition";
     default: return {};
     }
 }
@@ -649,7 +652,9 @@ inline std::string_view token_of(usearch_shapes_metric_t metric) noexcept {
 inline usearch_shapes_metric_t shapes_metric_of(std::string_view token) noexcept {
     for (usearch_shapes_metric_t metric :
          {usearch_shapes_metric_chamfer_k, usearch_shapes_metric_hausdorff_k,
-          usearch_shapes_metric_gromov_wasserstein_k, usearch_shapes_metric_wasserstein_procrustes_k})
+          usearch_shapes_metric_gromov_wasserstein_k, usearch_shapes_metric_wasserstein_procrustes_k,
+          usearch_shapes_metric_warping_procrustes_k, usearch_shapes_metric_protein_superposition_k,
+          usearch_shapes_metric_rna_superposition_k})
         if (token == token_of(metric)) return metric;
     return usearch_shapes_metric_unknown_k;
 }
@@ -749,7 +754,7 @@ struct shapes_traits_t {
         return status;
     }
 
-    /** Refuses the kinds the build leaves out and the kinds and scalars no CPU variant serves. */
+    /** Refuses the kinds the build leaves out and the kinds and scalars no variant serves. */
     template <typename arguments_type_>
     static bool admits(geometry_t const& geometry, arguments_type_ const&, usearch_outcome_t* outcome) noexcept {
         if (token_of(geometry.metric).empty())
@@ -757,30 +762,6 @@ struct shapes_traits_t {
         if (!shapes_metric_compiled(geometry.metric))
             return propagate_error(usearch_status_unsupported_k, outcome,
                                    "This build's USEARCH_SHAPES_METRICS leaves the metric out");
-        if (!shapes_dtype_compiled(geometry.quantization))
-            return propagate_error(usearch_status_unsupported_k, outcome,
-                                   "This build's USEARCH_SHAPES_DTYPES leaves the width out");
-        return true;
-    }
-
-    /** Refuses the kinds the build leaves out and the kinds and scalars no device kit serves, for a
-     *  call placing on a device. */
-    template <typename arguments_type_>
-        requires requires(arguments_type_ const& arguments) { arguments.vram; }
-    static bool admits(geometry_t const& geometry, arguments_type_ const&, usearch_outcome_t* outcome) noexcept {
-        if (token_of(geometry.metric).empty())
-            return propagate_error(usearch_status_unknown_kind_k, outcome, "Unknown shapes metric");
-        if (!shapes_metric_compiled(geometry.metric))
-            return propagate_error(usearch_status_unsupported_k, outcome,
-                                   "This build's USEARCH_SHAPES_METRICS leaves the metric out");
-        switch (geometry.metric) {
-        case usearch_shapes_metric_chamfer_k:
-        case usearch_shapes_metric_hausdorff_k: break;
-        case usearch_shapes_metric_gromov_wasserstein_k:
-        case usearch_shapes_metric_wasserstein_procrustes_k:
-            return propagate_error(usearch_status_unsupported_k, outcome, "Only Chamfer and Hausdorff serve a GPU yet");
-        default: return propagate_error(usearch_status_unknown_kind_k, outcome, "Unknown shapes metric");
-        }
         if (!shapes_dtype_compiled(geometry.quantization))
             return propagate_error(usearch_status_unsupported_k, outcome,
                                    "This build's USEARCH_SHAPES_DTYPES leaves the width out");

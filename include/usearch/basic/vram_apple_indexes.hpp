@@ -694,7 +694,7 @@ struct vram_apple_indexes {
                 std::size_t const entries = graph.size();
                 if (!entries) continue;
                 if (!graph.connectivity()) return {{}, status_code_t::uninitialized_k};
-                auto const layout = graph.round_layout_(entries, {});
+                auto const layout = graph.round_layout_(entries, {}, 0, 0);
                 if (status_t const carved = graph_t::carve_round_(traversals[shard], layout.bytes); failed(carved))
                     return {{}, carved};
                 checks.back().rebind(graph, static_cast<node_id_t>(entries), layout, traversals[shard].round_.host);
@@ -1079,7 +1079,8 @@ struct vram_apple_indexes {
             std::size_t advanced = 0;
             for (auto& plan : plans) advanced += plan.advance();
             advancing = advanced != 0;
-            if (advancing && units.total && on_visited(units.completed, units.total) == continuation_t::cancel_k)
+            if (succeeded(outcome) && units.total &&
+                on_visited(units.completed, units.total) == continuation_t::cancel_k)
                 return status_code_t::cancelled_k;
         }
         return outcome;

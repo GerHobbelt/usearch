@@ -3,7 +3,8 @@
  *  @author Ash Vardanian
  *  @date November 16, 2026
  *  @brief Similarity search over 3D point clouds of any size - molecules, conformers and protein
- *      backbones - under Chamfer, Hausdorff, Gromov-Wasserstein and Wasserstein-Procrustes.
+ *      backbones - under Chamfer, Hausdorff, Gromov-Wasserstein, Wasserstein-Procrustes and
+ *      Warping-Procrustes.
  *
  *  Every batch crosses as one tape of points, so a shape is its coordinates, `x`, `y` and `z` of
  *  each point in turn, and a batch an array of them; the scalar is each call's own type parameter.
@@ -14,8 +15,8 @@ import USearchC
 
 // MARK: - Options
 
-/// A shape distance kind, spelled as the library spells it. Each is invariant to rotation,
-/// reflection, translation and point order.
+/// A shape distance kind, spelled as the library spells it. Each is invariant to rotation and
+/// translation, the unordered kinds to reflection and point order as well.
 public struct ShapesMetric: Hashable, Sendable, CustomStringConvertible {
     /// The engine's own value.
     let raw: usearch_shapes_metric_t
@@ -32,6 +33,12 @@ public struct ShapesMetric: Hashable, Sendable, CustomStringConvertible {
     public static let gromovWasserstein = ShapesMetric(raw: usearch_shapes_metric_gromov_wasserstein_k)
     /// An exact transport plan alternated with the best rotation or reflection.
     public static let wassersteinProcrustes = ShapesMetric(raw: usearch_shapes_metric_wasserstein_procrustes_k)
+    /// A monotone path along two ordered chains alternated with the best proper rotation.
+    public static let warpingProcrustes = ShapesMetric(raw: usearch_shapes_metric_warping_procrustes_k)
+    /// Ordered C-alpha backbones superposed by proper rotations, scored like TM-score.
+    public static let proteinSuperposition = ShapesMetric(raw: usearch_shapes_metric_protein_superposition_k)
+    /// Ordered RNA C3' traces, as the protein kind at US-align's RNA scale.
+    public static let rnaSuperposition = ShapesMetric(raw: usearch_shapes_metric_rna_superposition_k)
 
     /// The metric rendered as the library spells it.
     public var description: String { String(cString: usearch_shapes_metric_name(raw)) }
