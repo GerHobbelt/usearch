@@ -822,6 +822,8 @@ public struct CPUClass: Hashable, Sendable, CustomStringConvertible {
     public static let nvidiaVera = CPUClass(raw: usearch_cpu_class_nvidia_vera_k)
     /// Alibaba C930-class RISC-V: RVA23 vectors.
     public static let alibabaC930 = CPUClass(raw: usearch_cpu_class_alibaba_c930_k)
+    /// IBM POWER10-class Power: VSX vectors and MMA accumulators.
+    public static let ibmPower10 = CPUClass(raw: usearch_cpu_class_ibm_power10_k)
     /// WebAssembly with fixed-width simd128.
     public static let wasm32V128 = CPUClass(raw: usearch_cpu_class_wasm32_v128_k)
     /// WebAssembly with relaxed SIMD, threads and 64-bit addressing.
@@ -834,7 +836,7 @@ public struct CPUClass: Hashable, Sendable, CustomStringConvertible {
 
     /// Reads a spelling back, and nil for one no class carries.
     public init?(name: String) {
-        guard let raw = parsed(name, usearch_cpu_class_from_name, usearch_cpu_class_name),
+        guard let raw = parsed(name, usearch_cpu_class_from_name, usearch_cpu_class_unknown_k),
             raw != usearch_cpu_class_unknown_k
         else { return nil }
         self.raw = raw
@@ -878,9 +880,7 @@ public struct GPUClass: Hashable, Sendable, CustomStringConvertible {
 
     /// Reads a spelling back, and nil for one no class carries.
     public init?(name: String) {
-        guard let raw = parsed(name, usearch_gpu_class_from_name, usearch_gpu_class_name),
-            raw != usearch_gpu_class_unknown_k
-        else { return nil }
+        guard let raw = parsed(name, usearch_gpu_class_from_name, usearch_gpu_class_unknown_k) else { return nil }
         self.raw = raw
     }
 

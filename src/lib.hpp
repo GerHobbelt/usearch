@@ -19,6 +19,7 @@
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
 #include <memory>           // `std::unique_ptr` - the executor's topology
 #include <mutex>            // `std::lock_guard` over the ticks' lock
+#include <new>              // `std::nothrow` - the plan handle a long verb opens
 #include <span>             // `std::span` - key batches crossing the ABI
 #include <string_view>      // `std::string_view` - checkpoint paths
 #include <thread>           // `std::this_thread::get_id` - the thread running the holding call's body
@@ -29,7 +30,7 @@
 #include <forkunion/atomics.hpp>      // `fu::standard_atomic_ref` & kin - the classes' atomic references
 #include <forkunion/capabilities.hpp> // `fu::x86_pause_t`, `fu::arm64_wfe_t` & waiter kin
 #include <forkunion/types.hpp>        // `fu::spin_mutex_t` - the ticks' lock
-#include <numkong/capabilities.h>     // `nk_capability_t`, `nk_cpu_configure_thread` - compute masks, AMX grant
+#include <numkong/capabilities.h>     // `nk_capability_t`, `nk_configure_thread_cpu` - compute masks, AMX grant
 #include <stringzilla/capabilities.h> // `sz_capability_t` - the basic modalities' kit masks
 #include <numkong/vector.hpp>         // `nk::vector_view` - the rows a value lookup resolves
 
@@ -383,13 +384,20 @@ struct expensive_predicates {
 };
 
 /** One call's reports: the C handler, serialized for the executor's threads, which the contract
- *  promises it never sees concurrently, thinned to the caller's steps, and the slice a batch verb
- *  hands its engine whole. */
+ *  promises it never sees concurrently; per-unit ticks thinned to the caller's steps, every barrier
+ *  a self-counting verb reaches forwarded, and the slice a batch verb hands its engine whole. */
 struct progress_ticks_t {
     usearch_progress_t progress;
     std::size_t total;
-    std::size_t done = 0;   // Counted under the mutex that already serializes the handler.
-    std::size_t closed = 0; // The last step a forwarded tick closed.
+
+    /** Units finished as last counted or reported, under the mutex that serializes the handler. */
+    std::size_t done = 0;
+
+    /** The last step a forwarded per-unit tick closed. */
+    std::size_t closed = 0;
+
+    /** The population the last forwarded barrier tick named. */
+    std::size_t reported_population = 0;
     fu::spin_mutex_t mutex;
 
     progress_ticks_t(usearch_progress_t progress, std::size_t total) noexcept : progress(progress), total(total) {}
@@ -400,29 +408,35 @@ struct progress_ticks_t {
         return progress.callback ? divide_round_up<std::size_t>(total, steps_()) : total;
     }
 
+    /** One unit finished; a tick per entry or query reaches the handler only when it closes a new
+     *  step, or the last one. */
     continuation_t operator()(std::size_t) noexcept {
         if (!progress.callback) return continuation_t::continue_k;
         std::lock_guard guard {mutex};
-        return forward_(++done, total);
+        std::size_t const finished = ++done;
+        std::size_t const step = finished >= total ? steps_() : finished / divide_round_up(total, steps_());
+        if (step <= closed) return continuation_t::continue_k;
+        closed = step;
+        return forward_(finished, total);
     }
 
     /** The sibling for verbs that count their own units and know their own population - a
-     *  refinement ticks the nodes visited so far, which no counter here could derive. */
+     *  refinement ticks each barrier with its phase's units, which no counter here could derive,
+     *  and the handler hears every barrier that finished more or some of another population. */
     continuation_t operator()(std::size_t finished, std::size_t population) noexcept {
         if (!progress.callback) return continuation_t::continue_k;
         std::lock_guard guard {mutex};
+        if (finished == done && (population == reported_population || !finished)) return continuation_t::continue_k;
+        done = finished;
+        reported_population = population;
         return forward_(finished, population);
     }
 
   private:
     std::size_t steps_() const noexcept { return progress.steps ? progress.steps : default_progress_steps_k; }
 
-    /** Hands the C handler a tick that closes a new step, or the last one; the caller holds the
-     *  mutex. */
+    /** Hands the C handler a tick; the caller holds the mutex. */
     continuation_t forward_(std::size_t finished, std::size_t population) noexcept {
-        std::size_t const step = finished >= population ? steps_() : finished / divide_round_up(population, steps_());
-        if (step <= closed) return continuation_t::continue_k;
-        closed = step;
         return progress.callback(finished, population, progress.state) == usearch_cancel_k ? continuation_t::cancel_k
                                                                                            : continuation_t::continue_k;
     }
@@ -448,7 +462,7 @@ inline refine_config_t refine_config_of(usearch_refine_options_t options) noexce
     return {static_cast<candidates_count_t>(options.expansion_factor), options.memory_limit};
 }
 
-/** The variants behind a call's other handles, a split's receivers or a refinement's donors, read
+/** The variants behind a call's other handles, a split's receivers or an absorb's donors, read
  *  through the caller's own array, so a verb builds its one typed list straight from them. */
 struct variants_view_t {
     void const* handles = nullptr;
@@ -486,6 +500,22 @@ inline constexpr arena_residency_t vram_residency(std::size_t device) noexcept {
     return {usearch_residency_vram_k, static_cast<u32_t>(device)};
 }
 
+/** The C spelling of an engine's reachability @p audit. */
+template <typename audit_type_>
+inline usearch_reachability_t reachability_of(audit_type_ const& audit) noexcept {
+    usearch_reachability_t reachability {audit.audited_nodes, audit.reachable_nodes, audit.depth_from_root,
+                                         audit.depth_to_root};
+    if constexpr (requires { audit.unlinked; }) {
+        reachability.unlinked = audit.unlinked;
+        reachability.underlinked = audit.underlinked;
+        reachability.beyond_most_populated_depth = audit.beyond_most_populated_depth;
+        reachability.unreached_islands = audit.unreached_islands;
+        reachability.stranded_islands = audit.stranded_islands;
+        reachability.components = audit.components;
+    }
+    return reachability;
+}
+
 /** Writes what a refinement @p refined counts into the caller's @p report, if it names one. */
 template <typename refined_type_>
 inline void write_refine_report(usearch_refine_report_t* report, refined_type_ const& refined) noexcept {
@@ -494,8 +524,15 @@ inline void write_refine_report(usearch_refine_report_t* report, refined_type_ c
     report->changed = refined.changed_nodes;
     report->islands_found = refined.islands_found;
     report->islands_reconnected = refined.islands_reconnected;
-    report->reachability = {refined.reachability.audited_nodes, refined.reachability.reachable_nodes,
-                            refined.reachability.sweeps, refined.reachability.back_sweeps};
+    if constexpr (requires { refined.verdict; }) {
+        report->neighborhoods = refined.neighborhoods;
+        report->widest_neighborhood = refined.widest_neighborhood;
+        report->added_links = refined.added_links;
+        report->dropped_links = refined.dropped_links;
+        report->verdict = static_cast<usearch_refine_verdict_t>(refined.verdict);
+        report->opening = reachability_of(refined.opening);
+    }
+    report->reachability = reachability_of(refined.reachability);
 }
 
 #pragma endregion Composites
@@ -543,13 +580,20 @@ struct first_dtypes_of<count_, dtype_list<taken_...>, next_, rest_...> {
     using type = typename first_dtypes_of<count_ - 1, dtype_list<taken_..., next_>, rest_...>::type;
 };
 
-/** The leading @p count_ dtypes of the pack, as a @c dtype_list. */
+/** The leading @p count_ dtypes of @p list_type_, as a @c dtype_list. */
+template <std::size_t count_, typename list_type_>
+struct first_dtypes;
 template <std::size_t count_, nk_dtype_t... dtypes_>
-using first_dtypes = typename first_dtypes_of<count_, dtype_list<>, dtypes_...>::type;
+struct first_dtypes<count_, dtype_list<dtypes_...>> {
+    using type = typename first_dtypes_of<count_, dtype_list<>, dtypes_...>::type;
+};
+
+/** Every dense storage dtype, in the order the variants cover them from the front. */
+using dense_ladder_dtypes_t = dtype_list<nk_bf16_k, nk_u1_k, nk_i8_k, nk_e4m3_k, nk_f16_k, nk_u8_k, nk_e5m2_k, nk_i4_k,
+                                         nk_u4_k, nk_e3m2_k, nk_e2m3_k>;
 
 /** The dense storage dtypes this build compiles variants for. */
-using dense_dtypes_t = first_dtypes<USEARCH_DENSE_DTYPES, nk_bf16_k, nk_u1_k, nk_i8_k, nk_e4m3_k, nk_f16_k, nk_u8_k,
-                                    nk_e5m2_k, nk_i4_k, nk_u4_k, nk_e3m2_k, nk_e2m3_k>;
+using dense_dtypes_t = typename first_dtypes<USEARCH_DENSE_DTYPES, dense_ladder_dtypes_t>::type;
 
 #pragma endregion Type Lists
 
@@ -565,82 +609,86 @@ enum class cpu_class_t : u32_t {
     /** No class detected yet, or none of the classes below. */
     unknown_k = 0,
 
-    // Portable floor
+    // Portable classes
 
     /** The portable floor: no SIMD assumptions, standard yields. */
-    serial_k,
+    serial_k = usearch_cpu_class_serial_k,
+
+    /** The one class of a monoversioned build: every capability @c USEARCH_MARCH implies or a
+     *  preset vouches for, as the libraries compiled them. */
+    monoversioned_k = usearch_cpu_class_monoversioned_k,
 
     // x86 classes
 
     /** Haswell-class x86: AVX2 & FMA, the 256-bit floor. */
-    intel_haswell_k,
+    intel_haswell_k = usearch_cpu_class_intel_haswell_k,
 
     /** Sierra Forest-class x86 - the E-core Xeons: AVX-VNNI & its INT8 / IFMA / NE-CONVERT
      *  successors without AVX-512, @c TPAUSE waits, @c CMPCCXADD conditional adds. */
-    intel_sierra_k,
+    intel_sierra_k = usearch_cpu_class_intel_sierra_k,
 
     /** Skylake-class x86: the AVX-512 foundation tier. */
-    intel_skylake_k,
+    intel_skylake_k = usearch_cpu_class_intel_skylake_k,
 
     /** Icelake-class x86: AVX-512 VNNI & VPOPCNT - the integer & bit workhorse. */
-    intel_icelake_k,
+    intel_icelake_k = usearch_cpu_class_intel_icelake_k,
 
     /** Genoa-class x86 - Zen 4 and newer: native @c bf16 dot products over AVX-512. */
-    amd_genoa_k,
+    amd_genoa_k = usearch_cpu_class_amd_genoa_k,
 
     /** Sapphire Rapids-class x86: the Genoa bundle plus AVX-512 FP16 and the AMX-BF16 &
      *  AMX-INT8 tiles. */
-    intel_sapphire_k,
+    intel_sapphire_k = usearch_cpu_class_intel_sapphire_k,
 
     /** Granite Rapids-class x86: the Sapphire Rapids bundle plus the AMX-FP16 tiles. */
-    intel_granite_k,
+    intel_granite_k = usearch_cpu_class_intel_granite_k,
 
     /** Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions and
      *  the Sierra vector bundle, @c TPAUSE waits, @c CMPCCXADD conditional adds. */
-    intel_diamond_k,
+    intel_diamond_k = usearch_cpu_class_intel_diamond_k,
 
     // Arm classes
 
     /** Graviton2-class Arm - Neoverse N1, the bare NEON floor; pre-Armv8.6 phones fall
      *  here too. */
-    aws_g2_k,
+    aws_g2_k = usearch_cpu_class_aws_g2_k,
 
     /** Armv8.6+ NEON: dot products, @c bf16 & @c f16 fused multiplies. Named for Apple M2;
      *  Cortex-A710 & X2 - Snapdragon 8 Gen 1, AmpereOne - carry the same. */
-    apple_m2_k,
+    apple_m2_k = usearch_cpu_class_apple_m2_k,
 
     /** Apple M4-class Arm: the @c apple_m2_k bundle plus the SME outer-product tiles,
      *  @c BMOPA among them, without plain SVE. */
-    apple_m4_k,
+    apple_m4_k = usearch_cpu_class_apple_m4_k,
 
     /** Graviton5-class Arm - Neoverse V3, Armv9.2: the @c apple_m2_k bundle with waits that
      *  monitor through @c WFE instead of spinning; no build compiles it yet. */
-    aws_g5_k,
+    aws_g5_k = usearch_cpu_class_aws_g5_k,
 
     /** Vera-class Arm - NVIDIA's Armv9.2+ cores with @c FEAT_FP8 dot products. */
-    nvidia_vera_k,
+    nvidia_vera_k = usearch_cpu_class_nvidia_vera_k,
 
     // RISC-V classes
 
     /** Alibaba C930-class RISC-V - T-Head's XuanTie core, RVA23: the vector extension with
      *  @c Zvbb, @c Zawrs monitored waits, @c Zacas single-instruction compare-and-swap. */
-    alibaba_c930_k,
+    alibaba_c930_k = usearch_cpu_class_alibaba_c930_k,
+
+    // Power classes
+
+    /** IBM POWER10-class Power, ISA 3.1: VSX vectors, the MMA outer-product accumulators and
+     *  @c pause_short waits. */
+    ibm_power10_k = usearch_cpu_class_ibm_power10_k,
 
     // WebAssembly classes
 
     /** WebAssembly every engine loads: 32-bit, one caller-inclusive thread, the fixed-width
      *  @c simd128 tier, so it runs on WebKit and in pages served without cross-origin isolation. */
-    wasm32_v128_k,
+    wasm32_v128_k = usearch_cpu_class_wasm32_v128_k,
 
     /** WebAssembly with relaxed SIMD, a shared memory for Web Worker pools and 64-bit addressing,
      *  bundled because every engine that ships one ships the other two. */
-    wasm64_extended_k,
-
-    // Monoversioned builds
-
-    /** The one class of a monoversioned build: every capability @c USEARCH_MARCH implies or a
-     *  preset vouches for, as the libraries compiled them. */
-    monoversioned_k,
+    wasm64_extended_k = usearch_cpu_class_wasm64_extended_k,
 };
 
 /** The GPU families USearch ships tuned variants for, the device twin of @c cpu_class_t: one
@@ -655,47 +703,85 @@ enum class gpu_class_t : u32_t {
     // NVIDIA classes
 
     /** Ampere-class NVIDIA and every GPU without a class of its own - A100, A10 & RTX 30. */
-    nvidia_ampere_k,
+    nvidia_ampere_k = usearch_gpu_class_nvidia_ampere_k,
 
     /** Ada-class NVIDIA - L4, L40S & RTX 40: the fp8 conversions. */
-    nvidia_ada_k,
+    nvidia_ada_k = usearch_gpu_class_nvidia_ada_k,
 
     /** Hopper-class NVIDIA - H100 & H200: no TMA gather, DPX instructions. */
-    nvidia_hopper_k,
+    nvidia_hopper_k = usearch_gpu_class_nvidia_hopper_k,
 
     /** Blackwell-class NVIDIA - B200, B300 & GB300: TMA @c gather4 scattered fetches
      *  and @c tcgen05 tensor-core GEMMs. */
-    nvidia_blackwell_k,
+    nvidia_blackwell_k = usearch_gpu_class_nvidia_blackwell_k,
 
     /** Consumer Blackwell NVIDIA - RTX 50, RTX PRO 6000 & DGX Spark: Blackwell's conversions
      *  without @c tcgen05. */
-    nvidia_blackwellrtx_k,
+    nvidia_blackwellrtx_k = usearch_gpu_class_nvidia_blackwellrtx_k,
 
     /** Rubin-class NVIDIA - the Vera-Rubin platform's device half. */
-    nvidia_rubin_k,
+    nvidia_rubin_k = usearch_gpu_class_nvidia_rubin_k,
 
     // AMD classes
 
     /** CDNA3 AMD - MI300X & MI325X: gfx942, 64-wide waves, FNUZ fp8. */
-    amd_cdna3_k,
+    amd_cdna3_k = usearch_gpu_class_amd_cdna3_k,
 
     /** CDNA4 AMD - MI350X & MI355X: gfx950, OCP fp8. */
-    amd_cdna4_k,
+    amd_cdna4_k = usearch_gpu_class_amd_cdna4_k,
 
     /** CDNA5 AMD - MI400: gfx1250, 32-wide waves. */
-    amd_cdna5_k,
+    amd_cdna5_k = usearch_gpu_class_amd_cdna5_k,
 
     // Apple classes
 
     /** Apple7-family GPUs and every Apple GPU without a class of its own - M1 & M2. */
-    apple_metal7_k,
+    apple_metal7_k = usearch_gpu_class_apple_metal7_k,
 
     /** Apple9-family GPUs - M3 & M4. */
-    apple_metal9_k,
+    apple_metal9_k = usearch_gpu_class_apple_metal9_k,
 
     /** Apple10-family GPUs - M5: the Neural Accelerator matrix units. */
-    apple_metal10_k,
+    apple_metal10_k = usearch_gpu_class_apple_metal10_k,
 };
+
+static_assert(usearch_cpu_class_serial_k == 1 && usearch_cpu_class_monoversioned_k == 2 &&
+              usearch_cpu_class_ibm_power10_k == 18);
+
+/** Every CPU class the C enum names, in value order: the one table pins are checked against and
+ *  names are read back from, so a value naming no class this build has is never one. */
+constexpr usearch_cpu_class_t cpu_classes_k[] {
+    usearch_cpu_class_serial_k,          usearch_cpu_class_monoversioned_k,  usearch_cpu_class_intel_haswell_k,
+    usearch_cpu_class_intel_sierra_k,    usearch_cpu_class_intel_skylake_k,  usearch_cpu_class_intel_icelake_k,
+    usearch_cpu_class_amd_genoa_k,       usearch_cpu_class_intel_sapphire_k, usearch_cpu_class_intel_granite_k,
+    usearch_cpu_class_intel_diamond_k,   usearch_cpu_class_aws_g2_k,         usearch_cpu_class_apple_m2_k,
+    usearch_cpu_class_apple_m4_k,        usearch_cpu_class_aws_g5_k,         usearch_cpu_class_nvidia_vera_k,
+    usearch_cpu_class_alibaba_c930_k,    usearch_cpu_class_ibm_power10_k,    usearch_cpu_class_wasm32_v128_k,
+    usearch_cpu_class_wasm64_extended_k,
+};
+
+/** Every GPU class the C enum names, in value order. */
+constexpr usearch_gpu_class_t gpu_classes_k[] {
+    usearch_gpu_class_nvidia_ampere_k,    usearch_gpu_class_nvidia_ada_k,          usearch_gpu_class_nvidia_hopper_k,
+    usearch_gpu_class_nvidia_blackwell_k, usearch_gpu_class_nvidia_blackwellrtx_k, usearch_gpu_class_nvidia_rubin_k,
+    usearch_gpu_class_amd_cdna3_k,        usearch_gpu_class_amd_cdna4_k,           usearch_gpu_class_amd_cdna5_k,
+    usearch_gpu_class_apple_metal7_k,     usearch_gpu_class_apple_metal9_k,        usearch_gpu_class_apple_metal10_k,
+};
+
+/** Every NVMe class the C enum names, in value order. */
+constexpr usearch_nvme_class_t nvme_classes_k[] {
+    usearch_nvme_class_posix_k,       usearch_nvme_class_linux_aio_k,
+    usearch_nvme_class_linux_uring_k, usearch_nvme_class_linux_uring_passthrough_k,
+    usearch_nvme_class_linux_spdk_k,  usearch_nvme_class_windows_ioring_k,
+};
+
+/** Whether @p value is one of the entries of @p table. */
+template <typename value_type_, std::size_t count_>
+constexpr bool listed(value_type_ const (&table)[count_], value_type_ value) noexcept {
+    for (value_type_ const entry : table)
+        if (entry == value) return true;
+    return false;
+}
 
 /** Lowers one CPU class onto NumKong's compute mask - cumulative within a platform, so the chains
  *  pick their best row per dtype under it. */
@@ -722,8 +808,9 @@ constexpr nk_capability_t numkong_capabilities_of(cpu_class_t cpu_class) noexcep
     case cpu_class_t::apple_m4_k:
         return numkong_capabilities_of(cpu_class_t::apple_m2_k) | nk_cap_sme_k | nk_cap_smebi32_k;
     case cpu_class_t::nvidia_vera_k: return numkong_capabilities_of(cpu_class_t::apple_m2_k) | nk_cap_neonfp8_k;
-    case cpu_class_t::monoversioned_k: return nk_cpu_capabilities_compiled_();
+    case cpu_class_t::monoversioned_k: return nk_capabilities_compiled_cpu_mask();
     case cpu_class_t::alibaba_c930_k: return nk_cap_serial_k | nk_cap_rvv_k | nk_cap_rvvbb_k;
+    case cpu_class_t::ibm_power10_k: return nk_cap_serial_k | nk_cap_powervsx_k | nk_cap_powermma_k;
     case cpu_class_t::wasm32_v128_k: return nk_cap_serial_k | nk_cap_v128_k;
     case cpu_class_t::wasm64_extended_k:
         return numkong_capabilities_of(cpu_class_t::wasm32_v128_k) | nk_cap_v128relaxed_k;
@@ -766,6 +853,8 @@ constexpr sz_capability_t stringzilla_capabilities_of(cpu_class_t cpu_class) noe
         return stringzilla_capabilities_of(cpu_class_t::intel_haswell_k) | sz_cap_goldmont_k;
     case cpu_class_t::aws_g2_k:
     case cpu_class_t::apple_m2_k: return sz_cap_serial_k | sz_cap_neon_k | sz_cap_neonaes_k | sz_cap_neonsha_k;
+    case cpu_class_t::alibaba_c930_k: return sz_cap_serial_k | sz_cap_rvv_k;
+    case cpu_class_t::ibm_power10_k: return sz_cap_serial_k | sz_cap_powervsx_k;
     case cpu_class_t::monoversioned_k: return sz_capabilities_compiled_cpu_mask();
     default: return stringzilla_capabilities_of(parent_class_of(cpu_class));
     }
@@ -844,6 +933,12 @@ struct waiter_for_cpu_class<cpu_class_t::nvidia_vera_k> {
 template <>
 struct waiter_for_cpu_class<cpu_class_t::alibaba_c930_k> {
     using type = fu::riscv64_wrs_t;
+};
+#endif
+#if FORKUNION_TARGET_PPC64_PAUSE
+template <>
+struct waiter_for_cpu_class<cpu_class_t::ibm_power10_k> {
+    using type = fu::ppc64_pause_t;
 };
 #endif
 #if FORKUNION_TARGET_WASM_WAIT
@@ -931,6 +1026,13 @@ template <>
 struct atomic_ref_for_cpu_class<cpu_class_t::alibaba_c930_k> {
     template <typename value_type_>
     using type = fu::riscv64_zacas_atomic_ref<value_type_>;
+};
+#endif
+#if FORKUNION_TARGET_PPC64_AMO
+template <>
+struct atomic_ref_for_cpu_class<cpu_class_t::ibm_power10_k> {
+    template <typename value_type_>
+    using type = fu::ppc64_amo_atomic_ref<value_type_>;
 };
 #endif
 #if FORKUNION_TARGET_WASM_WAIT
@@ -1033,10 +1135,11 @@ inline std::size_t machine_cache_line_bytes() noexcept {
     return machine_line_bytes ? machine_line_bytes : default_alignment_k;
 }
 
-/** The spin hints every core of an architecture carries - PAUSE, YIELD, Zihintpause: the runtime
- *  confirms nothing about them, and a class differing by one alone earns no rung. */
+/** The spin hints every core of an architecture carries - PAUSE, YIELD, Zihintpause and Power's
+ *  priority nops: the runtime confirms nothing about them, and a class that differs from another by
+ *  one of them alone earns no rung. */
 inline constexpr fu::capabilities_t baseline_hints_k = fu::capability_x86_pause_k | fu::capability_arm64_yield_k |
-                                                       fu::capability_riscv64_pause_k;
+                                                       fu::capability_riscv64_pause_k | fu::capability_ppc64_yield_k;
 
 /** Lowers one CPU class onto ForkUnion's mask - the bits the runtime must confirm before the
  *  class's waiter and atomic reference are trusted, read off the two types themselves. */
@@ -1096,6 +1199,9 @@ constexpr bool cpu_class_compiled(cpu_class_t cpu_class) noexcept {
 #if USEARCH_TARGET_ALIBABA_C930
     case cpu_class_t::alibaba_c930_k: return true;
 #endif
+#if USEARCH_TARGET_IBM_POWER10
+    case cpu_class_t::ibm_power10_k: return true;
+#endif
 #if USEARCH_TARGET_WASM32_V128
     case cpu_class_t::wasm32_v128_k: return true;
 #endif
@@ -1126,6 +1232,7 @@ constexpr fu::capabilities_t forkunion_capabilities_of(cpu_class_t cpu_class) no
     case cpu_class_t::aws_g5_k: return forkunion_capabilities_of<cpu_class_t::aws_g5_k>();
     case cpu_class_t::nvidia_vera_k: return forkunion_capabilities_of<cpu_class_t::nvidia_vera_k>();
     case cpu_class_t::alibaba_c930_k: return forkunion_capabilities_of<cpu_class_t::alibaba_c930_k>();
+    case cpu_class_t::ibm_power10_k: return forkunion_capabilities_of<cpu_class_t::ibm_power10_k>();
     case cpu_class_t::wasm32_v128_k: return forkunion_capabilities_of<cpu_class_t::wasm32_v128_k>();
     case cpu_class_t::wasm64_extended_k: return forkunion_capabilities_of<cpu_class_t::wasm64_extended_k>();
     case cpu_class_t::monoversioned_k: return forkunion_capabilities_of<cpu_class_t::monoversioned_k>();
@@ -1136,8 +1243,7 @@ constexpr fu::capabilities_t forkunion_capabilities_of(cpu_class_t cpu_class) no
 /** The C enum's class as the engines name it; @c usearch_cpu_class_unknown_k derives nothing, so
  *  it names the serial floor. */
 constexpr cpu_class_t cpu_class_of(usearch_cpu_class_t cpu_class) noexcept {
-    if (cpu_class == usearch_cpu_class_unknown_k || cpu_class > usearch_cpu_class_monoversioned_k)
-        return cpu_class_t::serial_k;
+    if (!listed(cpu_classes_k, cpu_class)) return cpu_class_t::serial_k;
     return static_cast<cpu_class_t>(cpu_class);
 }
 
@@ -1171,49 +1277,56 @@ struct cpu_ladder {};
 template <gpu_class_t... classes_>
 struct gpu_ladder {};
 
-/** This architecture's ladder, the serial floor last, or the one class of a monoversioned build; a
- *  rung the build left out is skipped by the walk, never by the list. */
+/** Rungs of a ladder this build compiled; a monoversioned build compiles at most one. */
+template <cpu_class_t... classes_>
+consteval std::size_t compiled_rungs(cpu_ladder<classes_...>) noexcept {
+    return (std::size_t {cpu_class_compiled(classes_)} + ... + 0);
+}
+
+/** Every class carrying variants, each lineage newest first and the serial floor last, or the one
+ *  class of a monoversioned build; the walk, never the list, skips a rung the build left out. */
 #if USEARCH_TARGET_MONOVERSIONED
 using cpu_ladder_t = cpu_ladder<cpu_class_t::monoversioned_k>;
-#elif NUMKONG_ARCH_X8664_
+inline constexpr cpu_class_t cpu_ladder_floor_k = cpu_class_t::monoversioned_k;
+static_assert(compiled_rungs(cpu_ladder_t {}) <= 1);
+#else
 using cpu_ladder_t =
     cpu_ladder<cpu_class_t::intel_diamond_k, cpu_class_t::intel_granite_k, cpu_class_t::intel_sapphire_k,
                cpu_class_t::amd_genoa_k, cpu_class_t::intel_icelake_k, cpu_class_t::intel_skylake_k,
-               cpu_class_t::intel_sierra_k, cpu_class_t::intel_haswell_k, cpu_class_t::serial_k>;
-#elif NUMKONG_ARCH_ARM64_
-using cpu_ladder_t = cpu_ladder<cpu_class_t::nvidia_vera_k, cpu_class_t::apple_m4_k, cpu_class_t::aws_g5_k,
-                                cpu_class_t::apple_m2_k, cpu_class_t::aws_g2_k, cpu_class_t::serial_k>;
-#elif NUMKONG_ARCH_RISCV64_
-using cpu_ladder_t = cpu_ladder<cpu_class_t::alibaba_c930_k, cpu_class_t::serial_k>;
-#elif NUMKONG_ARCH_WASM_
-using cpu_ladder_t = cpu_ladder<cpu_class_t::wasm64_extended_k, cpu_class_t::wasm32_v128_k, cpu_class_t::serial_k>;
-#else
-using cpu_ladder_t = cpu_ladder<cpu_class_t::serial_k>;
+               cpu_class_t::intel_sierra_k, cpu_class_t::intel_haswell_k, cpu_class_t::nvidia_vera_k,
+               cpu_class_t::apple_m4_k, cpu_class_t::aws_g5_k, cpu_class_t::apple_m2_k, cpu_class_t::aws_g2_k,
+               cpu_class_t::alibaba_c930_k, cpu_class_t::ibm_power10_k, cpu_class_t::wasm64_extended_k,
+               cpu_class_t::wasm32_v128_k, cpu_class_t::serial_k>;
+inline constexpr cpu_class_t cpu_ladder_floor_k = cpu_class_t::serial_k;
 #endif
 
 /** The ceiling of a handle pinned to @p pinned, the one caller of NumKong's, StringZilla's and
- *  ForkUnion's detection; @c unsupported_k when this machine lacks the pinned class's masks, or
- *  when the build compiled no class under the ceiling, as a monoversioned build on an older CPU or
- *  under a pin below its one class. */
+ *  ForkUnion's detection and of the AMX grant, whose refusal clears the AMX bits. Answers
+ *  @c invalid_argument_k for a value no class takes, and @c unsupported_k when this machine lacks
+ *  the pinned class's masks or the build compiled no class under the ceiling, as a monoversioned
+ *  build on an older CPU or under a pin below its one class. */
 inline expected<cpu_ceiling_t> pick_cpu_ceiling(usearch_cpu_class_t pinned) noexcept {
+    if (pinned != usearch_cpu_class_unknown_k && !listed(cpu_classes_k, pinned))
+        return {{}, status_t::invalid_argument_k};
     cpu_ceiling_t ceiling;
-    if (nk_cpu_capabilities_enabled(&ceiling.compute) != nk_success_k) ceiling.compute = nk_cap_serial_k;
-    if (sz_capabilities_enabled_cpu(&ceiling.strings) != sz_success_k) ceiling.strings = sz_cap_serial_k;
+    if (nk_capabilities_detected_cpu(&ceiling.compute) != nk_success_k) ceiling.compute = nk_cap_serial_k;
+    if (sz_capabilities_detected_cpu(&ceiling.strings) != sz_success_k) ceiling.strings = sz_cap_serial_k;
     ceiling.sync = fu::cpu_capabilities();
-    if (pinned > usearch_cpu_class_monoversioned_k) return {ceiling, status_t::unsupported_k};
-    bool runs = true;
+    nk_capability_t const tiles = ceiling.compute & (nk_cap_sapphireamx_k | nk_cap_graniteamx_k | nk_cap_diamondamx_k);
+    if (tiles && nk_configure_thread_cpu(tiles) != nk_success_k) ceiling.compute &= ~tiles;
     if (pinned != usearch_cpu_class_unknown_k) {
         cpu_class_t const pinned_class = cpu_class_of(pinned);
         cpu_ceiling_t const wanted {numkong_capabilities_of(pinned_class), stringzilla_capabilities_of(pinned_class),
                                     forkunion_capabilities_of(pinned_class)};
-        runs = (ceiling.compute & wanted.compute) == wanted.compute &&
-               (ceiling.strings & wanted.strings) == wanted.strings && (ceiling.sync & wanted.sync) == wanted.sync;
+        if ((ceiling.compute & wanted.compute) != wanted.compute ||
+            (ceiling.strings & wanted.strings) != wanted.strings || (ceiling.sync & wanted.sync) != wanted.sync)
+            return {ceiling, status_t::unsupported_k};
         ceiling = wanted;
     }
     bool const compiled = []<cpu_class_t... classes_>(cpu_ladder<classes_...>, cpu_ceiling_t under) noexcept {
         return ((cpu_class_compiled(classes_) && cpu_rung_fits(classes_, under)) || ...);
     }(cpu_ladder_t {}, ceiling);
-    return {ceiling, runs && compiled ? status_t::success_k : status_t::unsupported_k};
+    return {ceiling, compiled ? status_t::success_k : status_t::unsupported_k};
 }
 
 /** One class's outcome row: its reference over the status, the claim and the named-call counts,
@@ -1265,11 +1378,11 @@ outcome_verbs_t outcome_verbs_of() noexcept {
 inline outcome_verbs_t const& host_outcome_verbs() noexcept {
     static outcome_verbs_t const picked = []<cpu_class_t... classes_>(cpu_ladder<classes_...>) noexcept {
         cpu_ceiling_t const ceiling = pick_cpu_ceiling(usearch_cpu_class_unknown_k).value;
-        outcome_verbs_t row = outcome_verbs_of<cpu_class_t::serial_k>();
+        outcome_verbs_t row = outcome_verbs_of<cpu_ladder_floor_k>();
         bool found = false;
         auto rung = [&]<cpu_class_t class_>() noexcept {
-            if (!found && cpu_class_compiled(class_) && cpu_rung_fits(class_, ceiling))
-                row = outcome_verbs_of<class_>(), found = true;
+            if constexpr (cpu_class_compiled(class_))
+                if (!found && cpu_rung_fits(class_, ceiling)) row = outcome_verbs_of<class_>(), found = true;
         };
         (rung.template operator()<classes_>(), ...);
         return row;
@@ -1323,6 +1436,9 @@ constexpr bool nvme_class_compiled(cpu_class_t cpu_class) noexcept {
 #if USEARCH_TARGET_NVME_NVIDIA_VERA
     case cpu_class_t::nvidia_vera_k: return true;
 #endif
+#if USEARCH_TARGET_NVME_IBM_POWER10
+    case cpu_class_t::ibm_power10_k: return true;
+#endif
 #if USEARCH_TARGET_NVME_MONOVERSIONED
     case cpu_class_t::monoversioned_k: return true;
 #endif
@@ -1353,6 +1469,9 @@ constexpr bool basic_class_compiled(cpu_class_t cpu_class) noexcept {
 #endif
 #if USEARCH_TARGET_BASIC_ALIBABA_C930
     case cpu_class_t::alibaba_c930_k: return true;
+#endif
+#if USEARCH_TARGET_BASIC_IBM_POWER10
+    case cpu_class_t::ibm_power10_k: return true;
 #endif
 #if USEARCH_TARGET_BASIC_WASM64_EXTENDED
     case cpu_class_t::wasm64_extended_k: return true;
@@ -1436,77 +1555,24 @@ inline constexpr vendored_residency_t vendored_residency_of =
     : std::is_same_v<executor_type_, hip_executor_t>     ? vendored_residency_t::vram_amd_k
                                                          : vendored_residency_t::vram_apple_k;
 
-/** The first compute capability one class's cubins run on; the class covers the rest of that major
- *  version up to the next row, the family its @c f or @c a target covers. */
-struct nvidia_class_span_t {
-    gpu_class_t gpu_class;
-    cuda_arch_t first;
-};
+/** A set of GPU classes, one bit per C enum value. */
+using gpu_class_mask_t = u32_t;
 
-/** Every NVIDIA class and the GPUs its unit runs natively; a new family is a new row. */
-inline constexpr nvidia_class_span_t nvidia_class_spans_k[] = {
-    {gpu_class_t::nvidia_ampere_k, cuda_arch_ampere_k},
-    {gpu_class_t::nvidia_ada_k, cuda_arch_ada_k},
-    {gpu_class_t::nvidia_hopper_k, cuda_arch_hopper_k},
-    {gpu_class_t::nvidia_blackwell_k, cuda_arch_blackwell_k},
-    {gpu_class_t::nvidia_blackwellrtx_k, cuda_arch_blackwellrtx_k},
-};
-
-/** The class whose unit carries cubins for compute capability @p arch: the last row of its major
- *  version at or below it, else the Ampere unit, whose PTX JIT-compiles for any newer GPU, and none
- *  older than Ampere. */
-constexpr gpu_class_t nvidia_class_of(cuda_arch_t arch) noexcept {
-    if (arch < cuda_arch_ampere_k) return gpu_class_t::unknown_k;
-    gpu_class_t picked = gpu_class_t::nvidia_ampere_k;
-    for (nvidia_class_span_t const& span : nvidia_class_spans_k)
-        if (span.first <= arch && span.first / 100 == arch / 100) picked = span.gpu_class;
-    return picked;
+constexpr gpu_class_mask_t gpu_class_bit(gpu_class_t gpu_class) noexcept {
+    return gpu_class_mask_t {1} << static_cast<u32_t>(gpu_class);
 }
 
-/** The class whose kernels run on an AMD GPU of @c gfx version @p major. @p minor: 9.4 is MI300's
- *  @c gfx942, 9.5 is MI350's @c gfx950, and 12.5 is MI400's @c gfx1250 and @c gfx1251; any other
- *  has no code object to load. */
-constexpr gpu_class_t amd_class_of(u32_t major, u32_t minor) noexcept {
-    if (major == 9 && minor == 4) return gpu_class_t::amd_cdna3_k;
-    if (major == 9 && minor == 5) return gpu_class_t::amd_cdna4_k;
-    if (major == 12 && minor == 5) return gpu_class_t::amd_cdna5_k;
-    return gpu_class_t::unknown_k;
-}
-
-/** The class whose unit runs on an Apple GPU of the newest family @p family: Apple7 and Apple8
- *  share the floor, and a GPU older than Apple7 runs none. */
-constexpr gpu_class_t apple_class_of(u32_t family) noexcept {
-    if (family >= 10) return gpu_class_t::apple_metal10_k;
-    if (family == 9) return gpu_class_t::apple_metal9_k;
-    if (family >= 7) return gpu_class_t::apple_metal7_k;
-    return gpu_class_t::unknown_k;
-}
-
-/** The class whose unit runs on @p device, read off the architecture its driver reported; unknown
- *  where no unit does. */
-constexpr gpu_class_t gpu_class_of(gpu_device_t const& device) noexcept {
-    switch (device.vendor) {
-    case gpu_vendor_t::nvidia_k:
-        return nvidia_class_of(cuda_arch_of(device.architecture_major, device.architecture_minor));
-    case gpu_vendor_t::amd_k: return amd_class_of(device.architecture_major, device.architecture_minor);
-    case gpu_vendor_t::apple_k: return apple_class_of(device.architecture_major);
-    default: return gpu_class_t::unknown_k;
-    }
-}
-
-/** The GPU side of the process, built at its first VRAM call: every vendor's driver, and the
- *  devices some class runs on, NVIDIA first, then AMD, then Apple, a device's position here being
- *  its USearch ordinal. */
+/** The GPU side of the process, built at its first VRAM call: every vendor's driver, and every
+ *  device they report, NVIDIA first, then AMD, then Apple, a device's position here being its
+ *  USearch ordinal, beside the classes whose units its loader took; a device no class runs on is
+ *  listed too, and refuses work. */
 struct gpu_runtime_t {
     gpu_drivers_t drivers;
     gpu_device_t devices[3 * gpu_devices_capacity_k];
+    gpu_class_mask_t loaded[3 * gpu_devices_capacity_k] = {};
     std::size_t devices_count = 0;
 
-    gpu_runtime_t() noexcept {
-        std::size_t const reported = list_gpu_devices(drivers, devices);
-        for (std::size_t position = 0; position != reported; ++position)
-            if (gpu_class_of(devices[position]) != gpu_class_t::unknown_k) devices[devices_count++] = devices[position];
-    }
+    gpu_runtime_t() noexcept;
 };
 
 /** The one runtime every VRAM call passes its drivers down from. */
@@ -1518,99 +1584,16 @@ inline gpu_runtime_t& gpu_runtime() noexcept {
 /** Every vendor's driver, loaded at the first VRAM call. */
 inline gpu_drivers_t& gpu_drivers() noexcept { return gpu_runtime().drivers; }
 
-/** Every GPU some class runs on, as the ABI numbers them. */
+/** Every GPU the drivers report, as the ABI numbers them. */
 inline std::span<gpu_device_t const> gpu_devices() noexcept {
     gpu_runtime_t const& runtime = gpu_runtime();
     return {runtime.devices, runtime.devices_count};
 }
 
-/** The checkpoint in @p bytes and where it sits: on the NVIDIA or AMD device whose memory holds it,
- *  which no host read reaches, or on the host, as host pages and Apple's unified memory are. */
-inline checkpoint_source_t checkpoint_source_of(bytes_view_t bytes) noexcept {
-    gpu_drivers_t const& drivers = gpu_drivers();
-    int const nvidia = cuda_device_of(drivers.cuda, bytes.data());
-    return {bytes, nvidia >= 0 ? nvidia : hip_device_of(drivers.hip, bytes.data())};
-}
-
-/** Copies the NVIDIA or AMD device bytes @p source into the host's @p destination through the
- *  driver whose device holds them, returning once they arrived, as a checkpoint's headers cross. */
-inline status_t copy_off_device(bytes_span_t destination, bytes_view_t source) noexcept {
-    if (destination.size() != source.size()) return status_t::config_mismatch_k;
-    gpu_drivers_t const& drivers = gpu_drivers();
-    if (int const nvidia = cuda_device_of(drivers.cuda, source.data()); nvidia >= 0)
-        return cuda_set_device(drivers.cuda, nvidia) == cuda_success_k &&
-                       cuda_copy(drivers.cuda, destination.data(), source.data(), source.size()) == cuda_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
-    if (int const amd = hip_device_of(drivers.hip, source.data()); amd >= 0)
-        return hip_set_device(drivers.hip, amd) == hip_success_k &&
-                       drivers.hip.copy(destination.data(), source.data(), source.size(), hip_copy_device_to_host_k) ==
-                           hip_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
-    return status_t::device_error_k;
-}
-
-/** Lowers one GPU class onto NumKong's GPU capabilities. On NVIDIA, the Ampere & Ada bits
- *  accumulate, while Hopper, Blackwell & RTX Blackwell each run only their own kits, and Rubin
- *  rides the Blackwell kits until its own land. AMD and Apple generations accumulate over their
- *  vendor's floor. */
-constexpr nk_capability_t numkong_capabilities_of(gpu_class_t gpu_class) noexcept {
-    nk_capability_t const ampere = nk_cap_cuda_k | nk_cap_ampere_k, ada = ampere | nk_cap_ada_k;
-    nk_capability_t const cdna3 = nk_cap_rocm_k | nk_cap_cdna3_k, cdna4 = cdna3 | nk_cap_cdna4_k;
-    nk_capability_t const metal9 = nk_cap_metal_k | nk_cap_apple9_k;
-    switch (gpu_class) {
-    case gpu_class_t::nvidia_ada_k: return ada;
-    case gpu_class_t::nvidia_hopper_k: return ada | nk_cap_hopper_k;
-    case gpu_class_t::nvidia_blackwell_k:
-    case gpu_class_t::nvidia_rubin_k: return ada | nk_cap_blackwell_k;
-    case gpu_class_t::nvidia_blackwellrtx_k: return ada | nk_cap_blackwellrtx_k;
-    case gpu_class_t::amd_cdna3_k: return cdna3;
-    case gpu_class_t::amd_cdna4_k: return cdna4;
-    case gpu_class_t::amd_cdna5_k: return cdna4 | nk_cap_cdna5_k;
-    case gpu_class_t::apple_metal7_k: return nk_cap_metal_k;
-    case gpu_class_t::apple_metal9_k: return metal9;
-    case gpu_class_t::apple_metal10_k: return metal9 | nk_cap_apple10_k;
-    case gpu_class_t::nvidia_ampere_k: return ampere;
-    case gpu_class_t::unknown_k: return nk_cap_serial_k;
-    }
-    return nk_cap_serial_k;
-}
-
-/** The ceiling an NVIDIA device pass instantiates: its class's, read off the one NumKong target the
- *  class compiles under. */
-inline constexpr nk_capability_t cuda_class_capabilities_k = numkong_capabilities_of(
-    NUMKONG_TARGET_BLACKWELLRTX ? gpu_class_t::nvidia_blackwellrtx_k
-    : NUMKONG_TARGET_BLACKWELL  ? gpu_class_t::nvidia_blackwell_k
-    : NUMKONG_TARGET_HOPPER     ? gpu_class_t::nvidia_hopper_k
-    : NUMKONG_TARGET_ADA        ? gpu_class_t::nvidia_ada_k
-                                : gpu_class_t::nvidia_ampere_k);
-
-/** Devices @p vram names, one when it names none. */
-inline std::size_t named_count(usearch_vram_options_t const& vram) noexcept {
-    return vram.devices && vram.devices_count ? vram.devices_count : 1;
-}
-
-/** The USearch device ordinal shard @p shard of @p vram sits on: the named devices taken
- *  round-robin, device zero when it names none. */
-inline std::size_t named_ordinal(usearch_vram_options_t const& vram, std::size_t shard) noexcept {
-    return vram.devices && vram.devices_count ? static_cast<std::size_t>(vram.devices[shard % vram.devices_count]) : 0;
-}
-
-/** Whether a device of @p available capabilities runs every kit one GPU class lowers onto. */
-constexpr bool numkong_admits(nk_capability_t available, gpu_class_t gpu_class) noexcept {
-    nk_capability_t const wanted = numkong_capabilities_of(gpu_class);
-    return (available & wanted) == wanted;
-}
-
-/** The capabilities a GPU ladder walks under: the devices' class @p device_class, narrowed to
- *  @p pinned when a caller names one; zero when the devices do not run the pinned class. */
-constexpr nk_capability_t gpu_pin_capabilities(gpu_class_t device_class, usearch_gpu_class_t pinned) noexcept {
-    nk_capability_t const device = numkong_capabilities_of(device_class);
-    if (pinned == usearch_gpu_class_unknown_k) return device;
-    if (pinned > usearch_gpu_class_apple_metal10_k) return 0;
-    gpu_class_t const pinned_class = static_cast<gpu_class_t>(pinned);
-    return numkong_admits(device, pinned_class) ? numkong_capabilities_of(pinned_class) : 0;
+/** The classes whose units load on each device @ref gpu_devices lists, asked once at listing. */
+inline std::span<gpu_class_mask_t const> gpu_classes_loaded() noexcept {
+    gpu_runtime_t const& runtime = gpu_runtime();
+    return {runtime.loaded, runtime.devices_count};
 }
 
 /** Whether the build compiled device code for @p gpu_class, as CMake decided and told the dispatch
@@ -1654,16 +1637,337 @@ constexpr bool gpu_class_compiled(gpu_class_t gpu_class) noexcept {
     }
 }
 
-/** Whether the basic modalities compiled device code for @p gpu_class: their Ampere rung is the
- *  vendor-wide @c nvidia unit, which CMake gates as @c USEARCH_TARGET_NVIDIA. */
-constexpr bool basic_gpu_class_compiled(gpu_class_t gpu_class) noexcept {
-    if (gpu_class != gpu_class_t::nvidia_ampere_k) return gpu_class_compiled(gpu_class);
-#if USEARCH_TARGET_NVIDIA
-    return true;
-#else
-    return false;
+/** The bundle tables of the GPU class units, two addresses per dtype, which CMake writes beside
+ *  each class's dense unit. */
+extern "C" byte_t const* const dense_nvidia_ampere_bundles[];
+extern "C" byte_t const* const dense_nvidia_ada_bundles[];
+extern "C" byte_t const* const dense_nvidia_hopper_bundles[];
+extern "C" byte_t const* const dense_nvidia_blackwell_bundles[];
+extern "C" byte_t const* const dense_nvidia_blackwellrtx_bundles[];
+extern "C" byte_t const* const dense_amd_cdna3_bundles[];
+extern "C" byte_t const* const dense_amd_cdna4_bundles[];
+extern "C" byte_t const* const dense_amd_cdna5_bundles[];
+
+/** The device code the loader is asked about for @p gpu_class: its dense unit's first bundle, empty
+ *  where the build has none. */
+inline bytes_view_t gpu_class_probe_of(gpu_class_t gpu_class) noexcept {
+    byte_t const* const* bounds = nullptr;
+    switch (gpu_class) {
+#if USEARCH_TARGET_NVIDIA_AMPERE
+    case gpu_class_t::nvidia_ampere_k: bounds = dense_nvidia_ampere_bundles; break;
 #endif
+#if USEARCH_TARGET_NVIDIA_ADA
+    case gpu_class_t::nvidia_ada_k: bounds = dense_nvidia_ada_bundles; break;
+#endif
+#if USEARCH_TARGET_NVIDIA_HOPPER
+    case gpu_class_t::nvidia_hopper_k: bounds = dense_nvidia_hopper_bundles; break;
+#endif
+#if USEARCH_TARGET_NVIDIA_BLACKWELL
+    case gpu_class_t::nvidia_blackwell_k: bounds = dense_nvidia_blackwell_bundles; break;
+#endif
+#if USEARCH_TARGET_NVIDIA_BLACKWELLRTX
+    case gpu_class_t::nvidia_blackwellrtx_k: bounds = dense_nvidia_blackwellrtx_bundles; break;
+#endif
+#if USEARCH_TARGET_AMD_CDNA3
+    case gpu_class_t::amd_cdna3_k: bounds = dense_amd_cdna3_bundles; break;
+#endif
+#if USEARCH_TARGET_AMD_CDNA4
+    case gpu_class_t::amd_cdna4_k: bounds = dense_amd_cdna4_bundles; break;
+#endif
+#if USEARCH_TARGET_AMD_CDNA5
+    case gpu_class_t::amd_cdna5_k: bounds = dense_amd_cdna5_bundles; break;
+#endif
+    default: return {};
+    }
+    return {bounds[0], bounds[1]};
 }
+
+/** The vendor whose devices @p gpu_class serves, read off the C enum's per-vendor value ranges. */
+constexpr gpu_vendor_t gpu_vendor_of(gpu_class_t gpu_class) noexcept {
+    u32_t const value = static_cast<u32_t>(gpu_class);
+    return value == usearch_gpu_class_unknown_k         ? gpu_vendor_t::unknown_k
+           : value <= usearch_gpu_class_nvidia_rubin_k  ? gpu_vendor_t::nvidia_k
+           : value <= usearch_gpu_class_amd_cdna5_k     ? gpu_vendor_t::amd_k
+           : value <= usearch_gpu_class_apple_metal10_k ? gpu_vendor_t::apple_k
+                                                        : gpu_vendor_t::unknown_k;
+}
+
+/** The newest Apple GPU family an Apple class needs, Apple7 and Apple8 sharing the floor. */
+constexpr u32_t apple_family_of(gpu_class_t gpu_class) noexcept {
+    return gpu_class == gpu_class_t::apple_metal10_k ? 10 : gpu_class == gpu_class_t::apple_metal9_k ? 9 : 7;
+}
+
+/** Whether @p device runs @p gpu_class, as the loader of @p drivers answers: the driver loads a
+ *  class's device code only where some code it holds runs there, and an Apple class runs from the
+ *  Apple family it needs on. */
+inline bool gpu_class_serves(gpu_class_t gpu_class, gpu_device_t const& device, gpu_drivers_t const& drivers) noexcept {
+    if (gpu_vendor_of(gpu_class) != device.vendor || !gpu_class_compiled(gpu_class)) return false;
+    int const ordinal = static_cast<int>(device.vendor_ordinal);
+    switch (device.vendor) {
+    case gpu_vendor_t::nvidia_k:
+        return succeeded(cuda_module_t::load(drivers.cuda, ordinal, gpu_class_probe_of(gpu_class)).status);
+    case gpu_vendor_t::amd_k:
+        return succeeded(hip_module_t::load(drivers.hip, ordinal, gpu_class_probe_of(gpu_class)).status);
+    case gpu_vendor_t::apple_k: return device.architecture_major >= apple_family_of(gpu_class);
+    default: return false;
+    }
+}
+
+inline gpu_runtime_t::gpu_runtime_t() noexcept {
+    devices_count = list_gpu_devices(drivers, devices);
+    for (std::size_t position = 0; position != devices_count; ++position)
+        for (usearch_gpu_class_t const gpu_class : gpu_classes_k)
+            if (gpu_class_serves(static_cast<gpu_class_t>(gpu_class), devices[position], drivers))
+                loaded[position] |= gpu_class_bit(static_cast<gpu_class_t>(gpu_class));
+}
+
+/** The class a GPU class extends, the next one down its own lineage, or @c unknown_k past the
+ *  lineage's root: the oldest class of each vendor, and CDNA5, which roots its own lineage on the
+ *  ROCm floor, since it drops instructions CDNA3 and CDNA4 keep. */
+constexpr gpu_class_t parent_class_of(gpu_class_t gpu_class) noexcept {
+    switch (gpu_class) {
+    case gpu_class_t::nvidia_rubin_k: return gpu_class_t::nvidia_blackwell_k;
+    case gpu_class_t::nvidia_blackwell_k:
+    case gpu_class_t::nvidia_blackwellrtx_k:
+    case gpu_class_t::nvidia_hopper_k: return gpu_class_t::nvidia_ada_k;
+    case gpu_class_t::nvidia_ada_k: return gpu_class_t::nvidia_ampere_k;
+    case gpu_class_t::amd_cdna4_k: return gpu_class_t::amd_cdna3_k;
+    case gpu_class_t::apple_metal10_k: return gpu_class_t::apple_metal9_k;
+    case gpu_class_t::apple_metal9_k: return gpu_class_t::apple_metal7_k;
+    default: return gpu_class_t::unknown_k;
+    }
+}
+
+/** Whether @p gpu_class sits on the lineage of @p pinned, the pin or one of its ancestors, every
+ *  class when nothing is pinned. */
+constexpr bool gpu_class_under_pin(gpu_class_t gpu_class, usearch_gpu_class_t pinned) noexcept {
+    if (pinned == usearch_gpu_class_unknown_k) return true;
+    for (gpu_class_t rung = static_cast<gpu_class_t>(pinned); rung != gpu_class_t::unknown_k;
+         rung = parent_class_of(rung))
+        if (rung == gpu_class) return true;
+    return false;
+}
+
+/** NVIDIA classes newest first, Rubin's unit to come. */
+using nvidia_ladder_t =
+    gpu_ladder<gpu_class_t::nvidia_rubin_k, gpu_class_t::nvidia_blackwellrtx_k, gpu_class_t::nvidia_blackwell_k,
+               gpu_class_t::nvidia_hopper_k, gpu_class_t::nvidia_ada_k, gpu_class_t::nvidia_ampere_k>;
+
+/** AMD classes newest first. */
+using amd_ladder_t = gpu_ladder<gpu_class_t::amd_cdna5_k, gpu_class_t::amd_cdna4_k, gpu_class_t::amd_cdna3_k>;
+
+/** Apple classes newest first. */
+using apple_ladder_t =
+    gpu_ladder<gpu_class_t::apple_metal10_k, gpu_class_t::apple_metal9_k, gpu_class_t::apple_metal7_k>;
+
+/** A basic modality's multiversioned ladder, or the vendor ladder in a monoversioned build, whose
+ *  one kept class carries every modality. */
+#if USEARCH_TARGET_MONOVERSIONED
+template <typename multiversioned_ladder_type_>
+using basic_gpu_ladder = nvidia_ladder_t;
+#else
+template <typename multiversioned_ladder_type_>
+using basic_gpu_ladder = multiversioned_ladder_type_;
+#endif
+
+/** The newest class of @p ladder at or under @p pinned among @p loaded, or @c unknown_k. */
+template <gpu_class_t... classes_>
+gpu_class_t pick_gpu_class(gpu_ladder<classes_...>, gpu_class_mask_t loaded, usearch_gpu_class_t pinned) noexcept {
+    gpu_class_t picked = gpu_class_t::unknown_k;
+    auto rung = [&]<gpu_class_t class_>() noexcept {
+        if (picked == gpu_class_t::unknown_k && gpu_class_under_pin(class_, pinned) && (loaded & gpu_class_bit(class_)))
+            picked = class_;
+    };
+    (rung.template operator()<classes_>(), ...);
+    return picked;
+}
+
+/** The class a device of @p vendor whose loader took @p loaded takes under @p pinned, walking
+ *  its own vendor's ladder; @c unknown_k when no unit this build carries runs on it, or none at
+ *  or under the pin does. */
+inline gpu_class_t pick_gpu_class(gpu_vendor_t vendor, gpu_class_mask_t loaded, usearch_gpu_class_t pinned) noexcept {
+    switch (vendor) {
+    case gpu_vendor_t::nvidia_k: return pick_gpu_class(nvidia_ladder_t {}, loaded, pinned);
+    case gpu_vendor_t::amd_k: return pick_gpu_class(amd_ladder_t {}, loaded, pinned);
+    case gpu_vendor_t::apple_k: return pick_gpu_class(apple_ladder_t {}, loaded, pinned);
+    default: return gpu_class_t::unknown_k;
+    }
+}
+
+/** The class @p device takes under @p pinned, from what the listing entry of its vendor and
+ *  ordinal loaded. */
+inline gpu_class_t pick_gpu_class(gpu_device_t const& device, usearch_gpu_class_t pinned) noexcept {
+    std::span<gpu_device_t const> const devices = gpu_devices();
+    std::span<gpu_class_mask_t const> const loaded = gpu_classes_loaded();
+    for (std::size_t position = 0; position != devices.size(); ++position)
+        if (devices[position].vendor == device.vendor && devices[position].vendor_ordinal == device.vendor_ordinal)
+            return pick_gpu_class(device.vendor, loaded[position], pinned);
+    return gpu_class_t::unknown_k;
+}
+
+/** The devices one index places its shards on: their one vendor, the best class all of them load
+ *  under the pin, every class they all load, and their positions in the listing @c table. */
+struct gpu_placement_t {
+    gpu_vendor_t vendor = gpu_vendor_t::unknown_k;
+    gpu_class_t gpu_class = gpu_class_t::unknown_k;
+    gpu_class_mask_t loaded = 0;
+    std::span<gpu_device_t const> table;
+    std::span<std::int32_t const> positions;
+
+    gpu_device_t const& first() const noexcept { return table[static_cast<std::size_t>(positions[0])]; }
+};
+
+/**
+ *  @brief Resolves the devices @p vram names, device zero when it names none, against the listing
+ *      @p table, whose classes @p loaded holds as the loader answered at listing.
+ *
+ *  An index spans one vendor, since its shards merge through peer copies, and runs the best class
+ *  all its devices load, never above the pin, as a CPU executor runs what all its cores share.
+ *
+ *  @par Statuses:
+ *  - @c invalid_argument_k The pin is a value no class takes.
+ *  - @c device_error_k An ordinal is past the listing.
+ *  - @c config_mismatch_k The devices span vendors.
+ *  - @c unsupported_k The devices share no class this build carries at or under the pin.
+ */
+inline expected<gpu_placement_t> resolve_placement(std::span<gpu_device_t const> table,
+                                                   std::span<gpu_class_mask_t const> loaded,
+                                                   usearch_vram_options_t const& vram) noexcept {
+    static constexpr std::int32_t device_zero_k[] {0};
+    if (vram.gpu_class != usearch_gpu_class_unknown_k && !listed(gpu_classes_k, vram.gpu_class))
+        return {{}, status_t::invalid_argument_k};
+    gpu_placement_t placement;
+    placement.table = table, placement.loaded = ~gpu_class_mask_t {0};
+    placement.positions = vram.devices && vram.devices_count
+                              ? std::span<std::int32_t const> {vram.devices, vram.devices_count}
+                              : std::span<std::int32_t const> {device_zero_k};
+    for (std::int32_t const ordinal : placement.positions) {
+        std::size_t const position = static_cast<std::size_t>(ordinal);
+        if (ordinal < 0 || position >= table.size()) return {{}, status_t::device_error_k};
+        gpu_vendor_t const vendor = table[position].vendor;
+        if (placement.vendor != gpu_vendor_t::unknown_k && vendor != placement.vendor)
+            return {{}, status_t::config_mismatch_k};
+        placement.vendor = vendor, placement.loaded &= loaded[position];
+    }
+    placement.gpu_class = pick_gpu_class(placement.vendor, placement.loaded, vram.gpu_class);
+    if (placement.gpu_class == gpu_class_t::unknown_k) return {{}, status_t::unsupported_k};
+    return {placement, status_t::success_k};
+}
+
+/** Resolves the devices @p vram names against this process's listing. */
+inline expected<gpu_placement_t> resolve_placement(usearch_vram_options_t const& vram) noexcept {
+    return resolve_placement(gpu_devices(), gpu_classes_loaded(), vram);
+}
+
+/** The checkpoint in @p bytes and where it sits: on the NVIDIA or AMD device whose memory holds it,
+ *  which no host read reaches, or on the host, as host pages and Apple's unified memory are. */
+inline checkpoint_source_t checkpoint_source_of(bytes_view_t bytes) noexcept {
+    gpu_drivers_t const& drivers = gpu_drivers();
+    int const nvidia = cuda_device_of(drivers.cuda, bytes.data());
+    return {bytes, nvidia >= 0 ? nvidia : hip_device_of(drivers.hip, bytes.data())};
+}
+
+/** Copies the NVIDIA or AMD device bytes @p source into the host's @p destination through the
+ *  driver whose device holds them, returning once they arrived, as a checkpoint's headers cross. */
+inline status_t copy_off_device(bytes_span_t destination, bytes_view_t source) noexcept {
+    if (destination.size() != source.size()) return status_t::config_mismatch_k;
+    gpu_drivers_t const& drivers = gpu_drivers();
+    if (int const nvidia = cuda_device_of(drivers.cuda, source.data()); nvidia >= 0)
+        return cuda_set_device(drivers.cuda, nvidia) == cuda_success_k &&
+                       cuda_copy(drivers.cuda, destination.data(), source.data(), source.size()) == cuda_success_k
+                   ? status_t::success_k
+                   : status_t::device_error_k;
+    if (int const amd = hip_device_of(drivers.hip, source.data()); amd >= 0)
+        return hip_set_device(drivers.hip, amd) == hip_success_k &&
+                       drivers.hip.copy(destination.data(), source.data(), source.size(), hip_copy_device_to_host_k) ==
+                           hip_success_k
+                   ? status_t::success_k
+                   : status_t::device_error_k;
+    return status_t::device_error_k;
+}
+
+/** Lowers one GPU class onto NumKong's GPU capabilities. On NVIDIA, the Ampere & Ada bits
+ *  accumulate, while Hopper, Blackwell & RTX Blackwell each run only their own kits, and Rubin
+ *  rides the Blackwell kits until its own land. On AMD, CDNA4 accumulates over CDNA3, while CDNA5
+ *  drops the half and byte dots and roots its own lineage on the ROCm floor, so each kit lists the
+ *  classes it runs on. Apple generations accumulate over their vendor's floor. */
+constexpr nk_capability_t numkong_capabilities_of(gpu_class_t gpu_class) noexcept {
+    nk_capability_t const ampere = nk_cap_cuda_k | nk_cap_ampere_k, ada = ampere | nk_cap_ada_k;
+    nk_capability_t const cdna3 = nk_cap_rocm_k | nk_cap_cdna3_k, cdna4 = cdna3 | nk_cap_cdna4_k;
+    nk_capability_t const cdna5 = nk_cap_rocm_k | nk_cap_cdna5_k;
+    nk_capability_t const metal9 = nk_cap_metal_k | nk_cap_apple9_k;
+    switch (gpu_class) {
+    case gpu_class_t::nvidia_ada_k: return ada;
+    case gpu_class_t::nvidia_hopper_k: return ada | nk_cap_hopper_k;
+    case gpu_class_t::nvidia_blackwell_k:
+    case gpu_class_t::nvidia_rubin_k: return ada | nk_cap_blackwell_k;
+    case gpu_class_t::nvidia_blackwellrtx_k: return ada | nk_cap_blackwellrtx_k;
+    case gpu_class_t::amd_cdna3_k: return cdna3;
+    case gpu_class_t::amd_cdna4_k: return cdna4;
+    case gpu_class_t::amd_cdna5_k: return cdna5;
+    case gpu_class_t::apple_metal7_k: return nk_cap_metal_k;
+    case gpu_class_t::apple_metal9_k: return metal9;
+    case gpu_class_t::apple_metal10_k: return metal9 | nk_cap_apple10_k;
+    case gpu_class_t::nvidia_ampere_k: return ampere;
+    case gpu_class_t::unknown_k: return nk_cap_serial_k;
+    }
+    return nk_cap_serial_k;
+}
+
+/** Lowers one NVIDIA class onto StringZilla's GPU capabilities: every class reaches @c ampere , and
+ *  the tiers past it start at compute capability 9.0 for @c hopper and 10.0 for @c blackwell ,
+ *  consumer Blackwell and Rubin included. */
+constexpr sz_capability_t stringzilla_capabilities_of(gpu_class_t gpu_class) noexcept {
+    sz_capability_t const ampere = sz_cap_cuda_k | sz_cap_ampere_k, hopper = ampere | sz_cap_hopper_k;
+    switch (gpu_class) {
+    case gpu_class_t::nvidia_ampere_k:
+    case gpu_class_t::nvidia_ada_k: return ampere;
+    case gpu_class_t::nvidia_hopper_k: return hopper;
+    case gpu_class_t::nvidia_blackwell_k:
+    case gpu_class_t::nvidia_blackwellrtx_k:
+    case gpu_class_t::nvidia_rubin_k: return hopper | sz_cap_blackwell_k;
+    default: return sz_cap_serial_k;
+    }
+}
+
+/** The NVIDIA class a class unit and its device passes compile as, the one its CMake row sets
+ *  @c USEARCH_TARGET_NVIDIA_<CLASS> for; where gates name several, the newest. */
+inline constexpr gpu_class_t cuda_class_k =
+#if USEARCH_TARGET_NVIDIA_BLACKWELLRTX
+    gpu_class_t::nvidia_blackwellrtx_k;
+#elif USEARCH_TARGET_NVIDIA_BLACKWELL
+    gpu_class_t::nvidia_blackwell_k;
+#elif USEARCH_TARGET_NVIDIA_HOPPER
+    gpu_class_t::nvidia_hopper_k;
+#elif USEARCH_TARGET_NVIDIA_ADA
+    gpu_class_t::nvidia_ada_k;
+#else
+    gpu_class_t::nvidia_ampere_k;
+#endif
+
+/** The ceiling an NVIDIA device pass instantiates: its class's. */
+inline constexpr nk_capability_t cuda_class_capabilities_k = numkong_capabilities_of(cuda_class_k);
+
+/** Devices @p vram names, one when it names none. */
+inline std::size_t named_count(usearch_vram_options_t const& vram) noexcept {
+    return vram.devices && vram.devices_count ? vram.devices_count : 1;
+}
+
+/** The USearch device ordinal shard @p shard of @p vram sits on: the named devices taken
+ *  round-robin, device zero when it names none. */
+inline std::size_t named_ordinal(usearch_vram_options_t const& vram, std::size_t shard) noexcept {
+    return vram.devices && vram.devices_count ? static_cast<std::size_t>(vram.devices[shard % vram.devices_count]) : 0;
+}
+
+template <gpu_class_t... classes_>
+consteval std::size_t compiled_rungs(gpu_ladder<classes_...>) noexcept {
+    return (std::size_t {gpu_class_compiled(classes_)} + ... + 0);
+}
+
+#if USEARCH_TARGET_MONOVERSIONED
+static_assert(compiled_rungs(nvidia_ladder_t {}) <= 1 && compiled_rungs(amd_ladder_t {}) <= 1 &&
+              compiled_rungs(apple_ladder_t {}) <= 1);
+#endif
 
 // The device listing crosses the ABI by casts, so the C vendors and classes mirror the engine's.
 static_assert(static_cast<u32_t>(gpu_vendor_t::apple_k) == usearch_gpu_vendor_apple_k);
@@ -1682,7 +1986,7 @@ using deferred_arguments_t = std::variant< //
 
     /* Loading */
     usearch_dense_load_ram_t, usearch_dense_load_ram_buffer_t, usearch_dense_view_nvme_t,                //
-    usearch_dense_load_vram_t, usearch_dense_load_vram_buffer_t,                                         //
+    usearch_dense_load_nvme_t, usearch_dense_load_vram_t, usearch_dense_load_vram_buffer_t,              //
     usearch_sequence_load_ram_t, usearch_sequence_load_ram_buffer_t, usearch_sequence_view_nvme_t,       //
     usearch_sequence_load_vram_t, usearch_sequence_load_vram_buffer_t,                                   //
     usearch_shapes_load_ram_t, usearch_shapes_load_ram_buffer_t, usearch_shapes_view_nvme_t,             //
@@ -1701,14 +2005,16 @@ using deferred_arguments_t = std::variant< //
     usearch_sequence_refine_t, usearch_sequence_health_t, usearch_sequence_absorb_t, usearch_sequence_split_t, //
     usearch_shapes_refine_t, usearch_shapes_health_t, usearch_shapes_absorb_t, usearch_shapes_split_t,         //
     usearch_geospatial_refine_t, usearch_geospatial_health_t, usearch_geospatial_absorb_t,                     //
-    usearch_geospatial_split_t, usearch_dense_compact_t,                                                       //
+    usearch_geospatial_split_t, usearch_dense_reshard_t,                                                       //
 
-    /* Refinements */
-    usearch_dense_refinement_init_t, usearch_dense_refinement_next_t, usearch_dense_refinement_finish_t,          //
-    usearch_sequence_refinement_init_t, usearch_sequence_refinement_next_t, usearch_sequence_refinement_finish_t, //
-    usearch_shapes_refinement_init_t, usearch_shapes_refinement_next_t, usearch_shapes_refinement_finish_t,       //
-    usearch_geospatial_refinement_init_t, usearch_geospatial_refinement_next_t,                                   //
-    usearch_geospatial_refinement_finish_t,                                                                       //
+    /* Plans */
+    usearch_dense_refine_plan_finish_t, usearch_dense_absorb_plan_finish_t, usearch_dense_split_plan_finish_t,    //
+    usearch_dense_reshard_plan_finish_t,                                                                          //
+    usearch_sequence_refine_plan_finish_t, usearch_sequence_absorb_plan_finish_t,                                 //
+    usearch_sequence_split_plan_finish_t,                                                                         //
+    usearch_shapes_refine_plan_finish_t, usearch_shapes_absorb_plan_finish_t, usearch_shapes_split_plan_finish_t, //
+    usearch_geospatial_refine_plan_finish_t, usearch_geospatial_absorb_plan_finish_t,                             //
+    usearch_geospatial_split_plan_finish_t,                                                                       //
 
     /* Reading */
     usearch_dense_search_t, usearch_dense_search_stream_next_t, usearch_dense_count_t, usearch_dense_get_t,      //
@@ -1734,8 +2040,8 @@ using deferred_arguments_t = std::variant< //
     /* Products */
     usearch_dense_multiply_t, usearch_dense_attend_t, usearch_dense_maxsim_t>;
 
-/** The counts of the handles a call names - its index or target, cursor, refinement and arena -
- *  each raised at its entry and lowered at its end; null where it names none. */
+/** The counts of the handles a call names - its index or target, cursor, plan, and arena - each
+ *  raised at its entry and lowered at its end; null where it names none. */
 using named_calls_t = std::array<u32_t*, 5>;
 
 /** Raises the count of every handle @p arguments name and answers where they are, so @c end_call
@@ -1752,7 +2058,9 @@ inline named_calls_t raise_named_calls(arguments_type_ const& arguments) noexcep
     if constexpr (requires { arguments.index->named_calls; }) name(arguments.index);
     if constexpr (requires { arguments.target->named_calls; }) name(arguments.target);
     if constexpr (requires { arguments.cursor->named_calls; }) name(arguments.cursor);
-    if constexpr (requires { arguments.refinement->named_calls; }) name(arguments.refinement);
+    // A finish frees its plan mid-call, so only a verb continuing a live one names it.
+    if constexpr (requires { (*arguments.plan)->punned.named_calls; })
+        if (arguments.plan && *arguments.plan) name(&(*arguments.plan)->punned);
     if constexpr (requires { arguments.arena->named_calls; }) name(arguments.arena);
     return named;
 }
@@ -1802,13 +2110,6 @@ struct usearch_executor_handle_t {
     std::variant<forkunion_executor_t, nvme_executor_t, gpu_executor_t> executor;
 };
 
-/** Requests AMX tile state alone when @p ceiling holds it, granted process-wide on Linux; more bits
- *  would rewrite FPCR. */
-inline void request_tile_state(cpu_ceiling_t ceiling) noexcept {
-    if (!(ceiling.compute & nk_cap_sapphireamx_k)) return;
-    [[maybe_unused]] nk_status_t const requested = nk_cpu_configure_thread(nk_cap_sapphireamx_k);
-}
-
 /** Discovers the topology and spawns @p threads over it into @p handle under @p ceiling, near the
  *  one memory domain @p ram names on a machine of several, answering @p handle, or null once the
  *  outcome records why not; one thread is the caller. */
@@ -1828,7 +2129,6 @@ inline usearch_executor_t spawn_ram_executor(usearch_executor_handle_t& handle, 
                                             threads, forkunion_allowed_of(ceiling))
                                       : forkunion_executor_t::spawn(topology, threads, forkunion_allowed_of(ceiling));
     if (failed(status)) return propagate_error(status, outcome), nullptr;
-    request_tile_state(ceiling);
     handle.executor.emplace<forkunion_executor_t>(std::move(spawned));
     return &handle;
 }
@@ -1904,7 +2204,6 @@ inline usearch_executor_t spawn_nvme_executor(usearch_executor_handle_t& handle,
                                                     near_domain);
     if (failed(status))
         return propagate_error(status, outcome, "No I/O engine opened on the executor's threads"), nullptr;
-    request_tile_state(ceiling);
     handle.executor.emplace<nvme_executor_t>(std::move(spawned));
     return &handle;
 }
@@ -2546,3 +2845,131 @@ inline void wait_while_claimed(usearch_executor_handle_t& executor) noexcept {
 }
 
 #pragma endregion Holding Calls
+
+#pragma region Plans
+
+/** The unit each phase of a round counts, by its ordinal: none past the round, then the opening
+ *  health check, the heal, hubs, gather, restitch and the closing health check. */
+inline constexpr std::array<char const*, 7> round_phase_units_k {"",        "entries", "islands", "entries",
+                                                                 "entries", "entries", "entries"};
+
+/** Where an engine's resumable @p plan stands; one that names no phase of a round reports none. */
+template <typename plan_type_>
+usearch_phase_t phase_of(plan_type_ const& plan) noexcept {
+    if constexpr (!requires { plan.ordinal(); }) return {};
+    else {
+        std::size_t const ordinal = plan.ordinal();
+        return {plan.phase_name(), ordinal,      round_phase_units_k.size() - 1,
+                plan.completed(),  plan.total(), round_phase_units_k[ordinal]};
+    }
+}
+
+/** Whether @p phase names a plan whose round ended, and nothing more is pending. */
+inline bool round_ended(usearch_phase_t const& phase) noexcept {
+    return phase.name && std::string_view {phase.name} == "done";
+}
+
+/**
+ *  @brief One variant's engine plan behind a C plan handle, the table whose entries step, read and
+ *      free it, and the index and executor it was opened with.
+ *
+ *  The engine plan keeps its index closed until it is freed, which waits out the executor calls
+ *  naming the handle first.
+ */
+template <typename index_handle_type_, typename tables_type_>
+struct punned_plan {
+    tables_type_ tables;
+
+    /** The variant's engine plan, opened by the call that made the handle and freed with it. */
+    void* engine_plan = nullptr;
+
+    /** The handle and executor the plan was opened with, only ever compared with the ones each call
+     *  passes. */
+    index_handle_type_ const* opened_on = nullptr;
+    usearch_executor_t opened_with = nullptr;
+
+    /** Executor calls naming the plan that have not ended. */
+    u32_t named_calls = 0;
+
+    punned_plan() noexcept = default;
+    punned_plan(punned_plan const&) = delete;
+    punned_plan& operator=(punned_plan const&) = delete;
+    ~punned_plan() noexcept {
+        wait_named_calls(named_calls);
+        if (engine_plan) std::visit([&](auto const* verbs) noexcept { verbs->plan_free(engine_plan); }, tables);
+    }
+};
+
+/** Whether the call @p arguments describe may take the plan it names: none, a null one with an
+ *  executor to outlive it, or a live one opened on the same index and executor; false once
+ *  @p outcome records why not. */
+template <typename arguments_type_>
+bool accepts_plan(arguments_type_ const& arguments, usearch_outcome_t* outcome) noexcept {
+    if (!arguments.plan) return true;
+    if (!arguments.executor)
+        return propagate_error(usearch_status_invalid_argument_k, outcome, "A plan needs an executor that outlives it");
+    if (*arguments.plan && (arguments.index != (*arguments.plan)->punned.opened_on ||
+                            arguments.executor != (*arguments.plan)->punned.opened_with))
+        return propagate_error(usearch_status_invalid_argument_k, outcome,
+                               "The plan was opened on another index or executor");
+    return true;
+}
+
+/**
+ *  @brief Runs one call of a long verb on @p plan: opens one through @p open while it is null, or
+ *      starts a live one's next round once its last one ended, then runs it until it ends or
+ *      @p ticks cancels, and answers its report so far beside how the call ended.
+ *
+ *  @p open fills the handle it is handed with what its operation keeps beside the engine plan, and
+ *  answers that plan's state or why none opened, leaving @p plan null and nothing allocated. A plan
+ *  stays live whatever the call answers, until its operation's finish frees it. @p phase, when
+ *  named, hears where the plan stopped; a cancel heard at the barrier closing a round answers
+ *  success, since the round had ended.
+ */
+template <typename handle_type_, typename index_handle_type_, typename verbs_type_, typename executor_type_,
+          typename open_type_>
+expected<refine_report_t> drive_plan(handle_type_*& plan, usearch_phase_t* phase, index_handle_type_ const* index,
+                                     usearch_executor_t executor_handle, verbs_type_ const& verbs, void* variant,
+                                     executor_type_& executor, progress_ticks_t& ticks, open_type_&& open) noexcept {
+    if (!plan) {
+        handle_type_* const opened = new (std::nothrow) handle_type_ {};
+        if (!opened) return {{}, status_t::bad_alloc_k};
+        opened->punned.tables = &verbs;
+        opened->punned.opened_on = index;
+        opened->punned.opened_with = executor_handle;
+        expected<void*> const state = open(*opened);
+        if (failed(state.status)) return delete opened, expected<refine_report_t> {{}, state.status};
+        opened->punned.engine_plan = state.value;
+        plan = opened;
+    }
+    void* const state = plan->punned.engine_plan;
+    if (round_ended(verbs.plan_phase(state))) verbs.plan_next_round(state);
+    status_t ran = verbs.plan_next(variant, state, executor, ticks);
+    usearch_phase_t const reached = verbs.plan_phase(state);
+    if (ran == status_t::cancelled_k && round_ended(reached)) ran = status_t::success_k;
+    if (phase) *phase = reached;
+    return {verbs.plan_running(state), ran};
+}
+
+/** Writes what a long verb's @p refined result counts into the outputs @p arguments name, and
+ *  answers how the call ended: a stopped round's report stands beside the cancel. */
+template <typename arguments_type_>
+inline void publish_refined(arguments_type_ const& arguments, expected<refine_report_t> const& refined,
+                            usearch_outcome_t* outcome) noexcept {
+    accumulate_stats(arguments.stats, refined.value);
+    if (failed(refined.status) && refined.status != status_t::cancelled_k)
+        return propagate_error(refined.status, outcome), void();
+    write_refine_report(arguments.report, refined.value);
+    if (failed(refined.status)) return propagate_error(refined.status, outcome), void();
+    propagate_error(usearch_status_success_k, outcome, nullptr);
+}
+
+/** Clears the outputs of a long verb @p arguments name, before it runs. */
+template <typename arguments_type_>
+inline void reset_refined(arguments_type_ const& arguments) noexcept {
+    if (arguments.stats) *arguments.stats = {};
+    if (arguments.report) *arguments.report = {};
+    if (arguments.phase) *arguments.phase = {};
+}
+
+#pragma endregion Plans

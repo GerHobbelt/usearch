@@ -1,8 +1,8 @@
 /**
- *  @file include/usearch/dense/vram_amd_compaction.hpp
+ *  @file include/usearch/dense/vram_nvidia_reshard.hpp
  *  @author Ash Vardanian
  *  @date October 22, 2026
- *  @brief The freestanding compaction of @c vram_amd_indexes sources into a RAM target under a
+ *  @brief The freestanding compaction of @c vram_nvidia_indexes sources into a RAM target under a
  *      shard capacity.
  *
  *  A compaction packs the source shards largest first into target shards of at most a shard
@@ -14,7 +14,7 @@
  *  through its shards' save plans and goes into its target shard through one load, its edges in the
  *  bin's dense ID space and its keys beside it, and each target shard heals.
  *
- *  The one header that sees both residencies: it includes the AMD tower and the portable RAM
+ *  The one header that sees both residencies: it includes the NVIDIA tower and the portable RAM
  *  one, which never include each other.
  */
 #pragma once
@@ -29,7 +29,7 @@
 
 #include "usearch/dense/types.hpp" // `compact_config_t`, `compact_result_t`
 #include "usearch/dense/ram_indexes.hpp"
-#include "usearch/dense/vram_amd_indexes.hpp"
+#include "usearch/dense/vram_nvidia_indexes.hpp"
 
 namespace unum::usearch::dense {
 
@@ -68,13 +68,13 @@ namespace unum::usearch::dense {
  *  - @c cancelled_k or @c unsupported_layout_k A source keeps it, as its @c status says.
  */
 template <typename vram_indexes_type_, typename ram_indexes_type_>
-expected<vram_amd_compact_plan<vram_indexes_type_, ram_indexes_type_>> plan_compact(
-    std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target, hip_executor_t& device_executor,
+expected<vram_nvidia_compact_plan<vram_indexes_type_, ram_indexes_type_>> plan_compact(
+    std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target, cuda_executor_t& device_executor,
     typename ram_indexes_type_::executor_t& host_executor, compact_config_t const& config = {}) noexcept;
 
 /**
  *  @brief The one-shot @c plan_compact, run and finished on contexts carved for the call;
- *      @p on_visited reports and cancels the fold alone, as in @c vram_amd_compact_plan::run.
+ *      @p on_visited reports and cancels the fold alone, as in @c vram_nvidia_compact_plan::run.
  *
  *  @par Statuses:
  *  - @c uninitialized_k No source is named, the target has no shards, or @p host_executor has no
@@ -92,12 +92,12 @@ expected<vram_amd_compact_plan<vram_indexes_type_, ram_indexes_type_>> plan_comp
  */
 template <typename vram_indexes_type_, typename ram_indexes_type_, typename progress_type_ = dummy_progress_t>
 expected<compact_result_t> compact(std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target,
-                                   hip_executor_t& device_executor,
+                                   cuda_executor_t& device_executor,
                                    typename ram_indexes_type_::executor_t& host_executor,
                                    compact_config_t const& config = {}, progress_type_&& on_visited = {}) noexcept;
 
 /**
- *  @brief One compaction in flight from AMD device shards into a RAM target, holding every
+ *  @brief One compaction in flight from NVIDIA device shards into a RAM target, holding every
  *      index it moves closed meanwhile.
  *
  *  @ref run drives the fold's three phases on the devices - the cross searches, the re-selection
@@ -114,7 +114,7 @@ expected<compact_result_t> compact(std::span<vram_indexes_type_* const> sources,
  *  a row of appended nodes beside the row it holds.
  */
 template <typename vram_indexes_type_, typename ram_indexes_type_>
-struct [[nodiscard]] vram_amd_compact_plan {
+struct [[nodiscard]] vram_nvidia_compact_plan {
     using vram_indexes_t = vram_indexes_type_;
     using ram_indexes_t = ram_indexes_type_;
     using device_executor_t = typename vram_indexes_t::executor_t;
@@ -127,20 +127,20 @@ struct [[nodiscard]] vram_amd_compact_plan {
     static_assert(std::is_same_v<typename vram_indexes_t::key_t, typename ram_indexes_t::key_t>,
                   "Keys cross as stored, so both residencies keep one key");
 
-    vram_amd_compact_plan() noexcept = default;
-    vram_amd_compact_plan(vram_amd_compact_plan&& other) noexcept
+    vram_nvidia_compact_plan() noexcept = default;
+    vram_nvidia_compact_plan(vram_nvidia_compact_plan&& other) noexcept
         : refining_(std::move(other.refining_)), columns_(std::move(other.columns_)),
           members_(std::move(other.members_)), bins_(std::move(other.bins_)), folds_(std::move(other.folds_)),
           bin_tables_(std::move(other.bin_tables_)), fold_tables_(std::move(other.fold_tables_)),
           arenas_(std::move(other.arenas_)), walks_(std::move(other.walks_)),
           sources_(std::exchange(other.sources_, {})), copied_(other.copied_), moved_entries_(other.moved_entries_),
           folded_(other.folded_), phase_(other.phase_) {}
-    vram_amd_compact_plan& operator=(vram_amd_compact_plan&&) = delete;
-    vram_amd_compact_plan(vram_amd_compact_plan const&) = delete;
-    vram_amd_compact_plan& operator=(vram_amd_compact_plan const&) = delete;
+    vram_nvidia_compact_plan& operator=(vram_nvidia_compact_plan&&) = delete;
+    vram_nvidia_compact_plan(vram_nvidia_compact_plan const&) = delete;
+    vram_nvidia_compact_plan& operator=(vram_nvidia_compact_plan const&) = delete;
 
     /** Reopens every source still pending; the refine plan reopens the target. */
-    ~vram_amd_compact_plan() noexcept { release_sources_(); }
+    ~vram_nvidia_compact_plan() noexcept { release_sources_(); }
 
     /**
      *  @brief Drives the fold's pending phases, then copies the pending sources; @c cancelled_k
@@ -176,8 +176,8 @@ struct [[nodiscard]] vram_amd_compact_plan {
         if (status_t const folded = fold_(on_visited); failed(folded)) return folded;
         if (status_t const copied = copy_pending_(*target, device_executor, host_executor); failed(copied))
             return copied;
-        // The fold linked every bin, so each target shard's pass only heals, which `finish` runs.
-        if (refining_.shard_plans_.empty()) return refining_.open_shards_(host_executor.size());
+        // The fold linked every bin, so each target shard's round runs in `finish`.
+        if (refining_.shard_plans_.empty()) return refining_.open_shards_();
         return status_t::success_k;
     }
 
@@ -209,11 +209,11 @@ struct [[nodiscard]] vram_amd_compact_plan {
 
   private:
     template <typename other_vram_type_, typename other_ram_type_>
-    friend expected<vram_amd_compact_plan<other_vram_type_, other_ram_type_>> plan_compact(
-        std::span<other_vram_type_* const>, other_ram_type_&, hip_executor_t&, typename other_ram_type_::executor_t&,
+    friend expected<vram_nvidia_compact_plan<other_vram_type_, other_ram_type_>> plan_compact(
+        std::span<other_vram_type_* const>, other_ram_type_&, cuda_executor_t&, typename other_ram_type_::executor_t&,
         compact_config_t const&) noexcept;
     template <typename other_vram_type_, typename other_ram_type_, typename progress_type_>
-    friend expected<compact_result_t> compact(std::span<other_vram_type_* const>, other_ram_type_&, hip_executor_t&,
+    friend expected<compact_result_t> compact(std::span<other_vram_type_* const>, other_ram_type_&, cuda_executor_t&,
                                               typename other_ram_type_::executor_t&, compact_config_t const&,
                                               progress_type_&&) noexcept;
 
@@ -245,7 +245,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
     /** The fold's phases, the last one copying what it linked. */
     enum class phase_t : u8_t { cross_k, reselect_k, merge_k, copy_k };
 
-    explicit vram_amd_compact_plan(forkunion_allocator_t allocator) noexcept
+    explicit vram_nvidia_compact_plan(forkunion_allocator_t allocator) noexcept
         : refining_(allocator), columns_(allocator), members_(allocator), bins_(allocator), folds_(allocator),
           bin_tables_(allocator), fold_tables_(allocator), arenas_(allocator), walks_(allocator) {}
 
@@ -304,10 +304,10 @@ struct [[nodiscard]] vram_amd_compact_plan {
      *  own gate, packs every source shard into the target under the tighter of
      *  @p config.shard_capacity and the target's own bound, cuts the moves into bins, and sizes
      *  the host columns for the widest bin and every folding bin's buffers and contexts. */
-    static expected<vram_amd_compact_plan> open_(std::span<vram_indexes_t* const> sources, ram_indexes_t& target,
-                                                 device_executor_t& device_executor,
-                                                 host_executor_t const& host_executor,
-                                                 compact_config_t const& config) noexcept {
+    static expected<vram_nvidia_compact_plan> open_(std::span<vram_indexes_t* const> sources, ram_indexes_t& target,
+                                                    device_executor_t& device_executor,
+                                                    host_executor_t const& host_executor,
+                                                    compact_config_t const& config) noexcept {
         if (sources.empty() || !target.shards_count() || !host_executor.size()) return {{}, status_t::uninitialized_k};
         vram_indexes_t const* shaped = sources.front();
         for (std::size_t position = 0; position != sources.size(); ++position) {
@@ -327,11 +327,12 @@ struct [[nodiscard]] vram_amd_compact_plan {
                                          ? config.shard_capacity
                                          : target.shard_capacity();
 
-        vram_amd_compact_plan plan {target.shards_.allocator()};
+        vram_nvidia_compact_plan plan {target.shards_.allocator()};
         refine_plan_t& refining = plan.refining_;
         if (status_t const closed = target.close_gated_(); failed(closed)) return {{}, closed};
         refining.owner_ = &target;
         refining.config_.expansion_factor = config.expansion_factor;
+        refining.config_.cache_bytes = config.cache_bytes ? config.cache_bytes : host_executor.cache_bytes_per_core();
         for (std::size_t closing = 0; closing != sources.size(); ++closing)
             if (status_t const closed = sources[closing]->close_gated_(); failed(closed)) {
                 while (closing) sources[--closing]->shards_.reopen();
@@ -358,13 +359,8 @@ struct [[nodiscard]] vram_amd_compact_plan {
                                                         placement_of_t {}, rank_first_fit, open);
             failed(packed))
             return {{}, packed};
-        if (status_t const sized = ram_indexes_t::shards_t::size_parts(to_span(refining.moves_), target.shards_.size(),
-                                                                       refining.part_offsets_, refining.part_bases_);
-            failed(sized))
-            return {{}, sized};
-        std::size_t const shards = refining.part_offsets_.size() - 1;
-        if (failed(refining.shard_plans_.reserve_exactly(shards)) || failed(refining.cursors_.resize(shards)) ||
-            failed(refining.stitched_parts_.resize(shards)))
+        std::size_t const shards = target.shards_.size();
+        if (failed(refining.shard_plans_.reserve_exactly(shards)) || failed(refining.cursors_.resize(shards)))
             return {{}, status_t::bad_alloc_k};
         if (status_t const binned = plan.cut_bins_(shards); failed(binned)) return {{}, binned};
         if (status_t const opened = plan.open_folds_(device_executor, *shaped); failed(opened)) return {{}, opened};
@@ -448,7 +444,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
                 int const device = index.device_specs().ordinal;
                 // Every device of the bin scores this member's vectors and norms.
                 if (status_t const granted = index.grant_(devices); failed(granted)) return granted;
-                if (failed(hip_vendor_t::select(index.api(), device))) return status_t::device_error_k;
+                if (failed(cuda_vendor_t::select(index.api(), device))) return status_t::device_error_k;
                 // The member's searches by the bin's other rows, then the fold's slices, if shared
                 // memory cannot hold them.
                 std::size_t const walk_bytes =
@@ -468,8 +464,8 @@ struct [[nodiscard]] vram_amd_compact_plan {
 
                 std::size_t const row_words = own_rows * connectivity;
                 std::size_t const bytes = table_bytes + (3 * row_words + rows - own_rows) * sizeof(u32_t);
-                folds_.push_back_reserved(hip_virtual_memory_allocator<byte_t> {index.api(), device});
-                hip_virtual_memory_allocator<byte_t>& buffer = folds_.back();
+                folds_.push_back_reserved(cuda_virtual_memory_allocator<byte_t> {index.api(), device});
+                cuda_virtual_memory_allocator<byte_t>& buffer = folds_.back();
                 if (status_t const granted = buffer.grant(devices); failed(granted)) return granted;
                 if (failed(buffer.reserve_range(bytes)) || failed(buffer.commit(bytes))) return status_t::bad_alloc_k;
                 vram_flat_storage_t const storage = index.core().storage();
@@ -516,7 +512,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
                 vram_index_t& index = *shard_at_(members_[bin.first + place]).index;
                 std::size_t const connectivity = index.connectivity();
                 walk_context_t& walk = walks_[bin.state + place];
-                if (failed(hip_vendor_t::select(walk.api(), walk.device()))) return status_t::device_error_k;
+                if (failed(cuda_vendor_t::select(walk.api(), walk.device()))) return status_t::device_error_k;
                 if (phase_ != phase_t::cross_k) {
                     vram_fold_phase_t const phase = phase_ == phase_t::reselect_k ? vram_fold_phase_t::reselect_k
                                                                                   : vram_fold_phase_t::merge_k;
@@ -531,11 +527,11 @@ struct [[nodiscard]] vram_amd_compact_plan {
                 vram_fold_shard_t* const fold_shards = reinterpret_cast<vram_fold_shard_t*>(bin_shards + bin.count);
                 vram_fold_shard_t const& own = fold_tables_[bin.state + place];
                 std::size_t const heads = bin_rows_(bin) - index.size();
-                if (failed(hip_vendor_t::copy(walk.api(), bin_shards, &bin_tables_[bin.state],
-                                              bin.count * sizeof(vram_bin_shard_t), walk.stream())) ||
-                    failed(hip_vendor_t::copy(walk.api(), fold_shards, &fold_tables_[bin.state],
-                                              bin.count * sizeof(vram_fold_shard_t), walk.stream())) ||
-                    failed(hip_vendor_t::fill(walk.api(), own.heads, 0xFF, heads * sizeof(u32_t), walk.stream())))
+                if (failed(cuda_vendor_t::copy(walk.api(), bin_shards, &bin_tables_[bin.state],
+                                               bin.count * sizeof(vram_bin_shard_t), walk.stream())) ||
+                    failed(cuda_vendor_t::copy(walk.api(), fold_shards, &fold_tables_[bin.state],
+                                               bin.count * sizeof(vram_fold_shard_t), walk.stream())) ||
+                    failed(cuda_vendor_t::fill(walk.api(), own.heads, 0xFF, heads * sizeof(u32_t), walk.stream())))
                     return status_t::device_error_k;
 
                 // This member's rows search every other member on its device, writing its matches
@@ -547,7 +543,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
                     vram_index_t& searched = *shard_at_(members_[bin.first + other]).index;
                     walk_context_t& searching = walks_[bin.state + other];
                     std::size_t const block = other - (other > place);
-                    if (failed(hip_vendor_t::select(searching.api(), searching.device())))
+                    if (failed(cuda_vendor_t::select(searching.api(), searching.device())))
                         return status_t::device_error_k;
                     for (std::size_t first = 0; first < rows; first += vram_indexes_t::window_rows_k) {
                         std::size_t const window = min_of(vram_indexes_t::window_rows_k, rows - first);
@@ -629,7 +625,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
      *  all the rows it takes up front, so a failure before publication releases them. Each bin then
      *  crosses to the host columns side by side: every member's save plan stages its vectors and
      *  neighbors on its device's stream, a folding bin's fold rows replace the neighbors, already
-     *  in the bin's dense ID space, and the target shard's load steps covering the bin copy out of
+     *  in the bin's dense ID space, and the target shard's load tasks covering the bin copy out of
      *  the columns on the host threads, the keys beside them. Once every bin was copied, the target
      *  files the keys and publishes them with the rows, and the source forgets its rows in place
      *  inside its window.
@@ -687,40 +683,40 @@ struct [[nodiscard]] vram_amd_compact_plan {
                 auto [saving, save_status] = donor_slot.index->plan_save(staged, synchronization_t::immutable_k,
                                                                          stream);
                 if (failed(save_status)) return save_status;
-                for (typename vram_index_t::save_plan_t::step_t const step : saving.steps())
-                    if (status_t const saved = saving.save(step); failed(saved)) return saved;
+                for (typename vram_index_t::save_plan_t::task_t const task : saving.tasks())
+                    if (status_t const saved = saving.save(task); failed(saved)) return saved;
                 if (status_t const saved = saving.finish(); failed(saved)) return saved;
                 // A folding bin's own rows replace the live ones the save staged.
                 std::size_t const state = bin.state + member - bin.first;
-                if (bin.count > 1 && (failed(hip_vendor_t::copy(walks_[state].api(), staged.neighbors.data(),
-                                                                bin_tables_[state].neighbors, staged.neighbors.size(),
-                                                                walks_[state].stream())) ||
+                if (bin.count > 1 && (failed(cuda_vendor_t::copy(walks_[state].api(), staged.neighbors.data(),
+                                                                 bin_tables_[state].neighbors, staged.neighbors.size(),
+                                                                 walks_[state].stream())) ||
                                       failed(walks_[state].wait())))
                     return status_t::device_error_k;
                 offset += part_rows;
             }
 
-            // A target step is one storage chunk, which may straddle this bin and its neighbors.
+            // A target task is one storage chunk, which may straddle this bin and its neighbors.
             typename ram_index_t::columns_view_t const view {
                 bytes_of(static_cast<byte_t const*>(vectors), rows * vectors_row_bytes),
                 bytes_of(static_cast<byte_t const*>(neighbors), rows * neighbors_row_bytes),
                 {}};
-            auto copy_step = [&](std::size_t shard, typename ram_load_plan_t::step_t const& chunk,
+            auto copy_task = [&](std::size_t shard, typename ram_load_plan_t::task_t const& chunk,
                                  std::size_t) noexcept -> status_t {
                 if (shard != into) return status_t::success_k;
-                typename ram_load_plan_t::step_t step = chunk;
-                step.index_nodes = {max_of(chunk.index_nodes.first, target_nodes.first),
+                typename ram_load_plan_t::task_t task = chunk;
+                task.index_nodes = {max_of(chunk.index_nodes.first, target_nodes.first),
                                     min_of(chunk.index_nodes.bound, target_nodes.bound)};
-                if (step.index_nodes.first >= step.index_nodes.bound) return status_t::success_k;
-                step.source_nodes = {static_cast<node_id_t>(step.index_nodes.first - target_nodes.first),
-                                     static_cast<node_id_t>(step.index_nodes.bound - target_nodes.first)};
+                if (task.index_nodes.first >= task.index_nodes.bound) return status_t::success_k;
+                task.source_nodes = {static_cast<node_id_t>(task.index_nodes.first - target_nodes.first),
+                                     static_cast<node_id_t>(task.index_nodes.bound - target_nodes.first)};
                 auto part_of = [&](std::size_t member) noexcept -> vram_shard_t const& {
                     return source.shards_[members_[member] - first];
                 };
                 // The bin's rows ascend, so the member holding each only moves forward.
                 std::size_t member = bin.first;
                 node_id_t member_first = 0;
-                return plans[into].load(step, view, {0, rows}, [&](node_id_t row) noexcept {
+                return plans[into].load(task, view, {0, rows}, [&](node_id_t row) noexcept {
                     while (row - member_first >= part_of(member).index->size())
                         member_first += static_cast<node_id_t>(part_of(member++).index->size());
                     typename vram_index_t::keyed_t const& member_keys = part_of(member).index->keys();
@@ -728,7 +724,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
                 });
             };
             std::memset(cursors.data(), 0, shards * sizeof(std::size_t));
-            if (status_t const loaded = target.drain_steps_(plans, to_writable_span(cursors), host_executor, copy_step);
+            if (status_t const loaded = target.drain_tasks_(plans, to_writable_span(cursors), host_executor, copy_task);
                 failed(loaded))
                 return loaded;
         }
@@ -739,8 +735,6 @@ struct [[nodiscard]] vram_amd_compact_plan {
         auto publish = [&]() noexcept {
             for (ram_load_plan_t& plan : plans)
                 if (status_t const finished = plan.finish(); failed(finished)) return finished;
-            target.shards_.record_parts(source.shards_, moves, plans, refining_.part_bases_.data(),
-                                        to_span(refining_.part_offsets_));
             return status_t::success_k;
         };
         target.shards_.begin_commit();
@@ -773,7 +767,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
         return {result, failed(finish_status) ? finish_status : ran};
     }
 
-    /** The absorb plan over the target: its moves, part runs and per-shard heals. */
+    /** The absorb plan over the target: its moves and per-shard rounds. */
     refine_plan_t refining_;
 
     /** One bin's packed vectors, then its neighbors, sized at planning for the widest, which every
@@ -789,7 +783,7 @@ struct [[nodiscard]] vram_amd_compact_plan {
 
     /** Every folding member's fold buffer on its device, mapped for every device of its bin, from
      *  its bin's state on; the tables, runs and contexts below are laid out alike. */
-    growing_buffer<hip_virtual_memory_allocator<byte_t>, forkunion_allocator_t> folds_ {forkunion_allocator_t {}};
+    growing_buffer<cuda_virtual_memory_allocator<byte_t>, forkunion_allocator_t> folds_ {forkunion_allocator_t {}};
 
     /** Every folding member's entries of its bin's shard table and fold table, as the cross phase
      *  uploads them into each member's buffer. */
@@ -818,16 +812,16 @@ struct [[nodiscard]] vram_amd_compact_plan {
 };
 
 template <typename vram_indexes_type_, typename ram_indexes_type_>
-expected<vram_amd_compact_plan<vram_indexes_type_, ram_indexes_type_>> plan_compact(
-    std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target, hip_executor_t& device_executor,
+expected<vram_nvidia_compact_plan<vram_indexes_type_, ram_indexes_type_>> plan_compact(
+    std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target, cuda_executor_t& device_executor,
     typename ram_indexes_type_::executor_t& host_executor, compact_config_t const& config) noexcept {
-    return vram_amd_compact_plan<vram_indexes_type_, ram_indexes_type_>::open_(sources, target, device_executor,
-                                                                               host_executor, config);
+    return vram_nvidia_compact_plan<vram_indexes_type_, ram_indexes_type_>::open_(sources, target, device_executor,
+                                                                                  host_executor, config);
 }
 
 template <typename vram_indexes_type_, typename ram_indexes_type_, typename progress_type_>
 expected<compact_result_t> compact(std::span<vram_indexes_type_* const> sources, ram_indexes_type_& target,
-                                   hip_executor_t& device_executor,
+                                   cuda_executor_t& device_executor,
                                    typename ram_indexes_type_::executor_t& host_executor,
                                    compact_config_t const& config, progress_type_&& on_visited) noexcept {
     auto [plan, status] = plan_compact(sources, target, device_executor, host_executor, config);

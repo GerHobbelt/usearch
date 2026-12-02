@@ -94,7 +94,6 @@ inline status_t status_of(nk::status_t status) noexcept { return status_of(stati
 /** The f32 shape kernels for any CPU. */
 struct f32_serial_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_serial_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_serial;
@@ -116,7 +115,6 @@ struct f32_serial_shapes_kit_t {
 /** The f32 shape kernels for Arm NEON. */
 struct f32_neon_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_neon;
@@ -147,7 +145,6 @@ struct f32_neon_shapes_kit_t {
 /** The f32 shape kernels for Intel Haswell AVX2. */
 struct f32_haswell_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_haswell;
@@ -178,7 +175,6 @@ struct f32_haswell_shapes_kit_t {
 /** The f32 shape kernels for Intel Skylake-X AVX-512. */
 struct f32_skylake_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_skylake;
@@ -209,7 +205,6 @@ struct f32_skylake_shapes_kit_t {
 /** The f32 shape kernels for the RISC-V Vector extension. */
 struct f32_rvv_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_rvv;
@@ -235,12 +230,41 @@ struct f32_rvv_shapes_kit_t {
 };
 #endif // NUMKONG_TARGET_RVV
 
+#if NUMKONG_TARGET_POWERVSX
+
+/** The f32 shape kernels for IBM Power VSX. */
+struct f32_powervsx_shapes_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    using scalar_t = nk::f32_t;
+    using distance_t = nk_f64_t;
+    static constexpr auto cast = nk_cast_powervsx;
+    static constexpr auto pack_size = nk_shapes_pack_size_f32_serial;
+    static constexpr auto pack = nk_shapes_pack_f32_powervsx;
+    static constexpr auto unpack = nk_shapes_unpack_f32_serial;
+    static constexpr auto packed_shape = nk_shapes_packed_shape_f32_serial;
+    static constexpr auto chamfers = nk_chamfers_packed_f32_powervsx;
+    static constexpr auto hausdorffs = nk_hausdorffs_packed_f32_powervsx;
+    static constexpr auto chamfers_workspace_size = nk_chamfers_workspace_size_f32_serial;
+    static constexpr auto wassersteinprocrustes = nk_wassersteinprocrustes_packed_f32_powervsx;
+    static constexpr auto gromovwassersteins = nk_gromovwassersteins_packed_f32_powervsx;
+    static constexpr auto wassersteinprocrustes_workspace_size = nk_wassersteinprocrustes_workspace_size_f32_serial;
+    static constexpr auto gromovwassersteins_workspace_size = nk_gromovwassersteins_workspace_size_f32_serial;
+};
+#else
+
+/** The kit this build cannot carry, kept so @c shapes_ladder stays one list rather than a run of
+ *  preprocessor branches. */
+struct f32_powervsx_shapes_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERVSX
+
 #if NUMKONG_TARGET_V128RELAXED
 
 /** The f32 shape kernels for WebAssembly Relaxed SIMD. */
 struct f32_v128relaxed_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f32_t;
     using distance_t = nk_f64_t;
     static constexpr auto cast = nk_cast_v128relaxed;
@@ -269,7 +293,6 @@ struct f32_v128relaxed_shapes_kit_t {
 /** The f16 shape kernels for any CPU. */
 struct f16_serial_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_serial_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_serial;
@@ -291,7 +314,6 @@ struct f16_serial_shapes_kit_t {
 /** The f16 shape kernels for Arm NEON. */
 struct f16_neon_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neon_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_neon;
@@ -323,7 +345,6 @@ struct f16_neon_shapes_kit_t {
  *  beside NEON's transport kinds. */
 struct f16_neonfhm_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_neonfhm_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_neon;
@@ -354,7 +375,6 @@ struct f16_neonfhm_shapes_kit_t {
 /** The f16 shape kernels for Intel Haswell AVX2. */
 struct f16_haswell_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_haswell_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_haswell;
@@ -385,7 +405,6 @@ struct f16_haswell_shapes_kit_t {
 /** The f16 shape kernels for Intel Skylake-X AVX-512. */
 struct f16_skylake_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_skylake_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_skylake;
@@ -416,7 +435,6 @@ struct f16_skylake_shapes_kit_t {
 /** The f16 shape kernels for the RISC-V Vector extension. */
 struct f16_rvv_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_rvv_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_rvv;
@@ -442,12 +460,41 @@ struct f16_rvv_shapes_kit_t {
 };
 #endif // NUMKONG_TARGET_RVV
 
+#if NUMKONG_TARGET_POWERVSX
+
+/** The f16 shape kernels for IBM Power VSX. */
+struct f16_powervsx_shapes_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    using scalar_t = nk::f16_t;
+    using distance_t = nk_f32_t;
+    static constexpr auto cast = nk_cast_powervsx;
+    static constexpr auto pack_size = nk_shapes_pack_size_f16_serial;
+    static constexpr auto pack = nk_shapes_pack_f16_powervsx;
+    static constexpr auto unpack = nk_shapes_unpack_f16_serial;
+    static constexpr auto packed_shape = nk_shapes_packed_shape_f16_serial;
+    static constexpr auto chamfers = nk_chamfers_packed_f16_powervsx;
+    static constexpr auto hausdorffs = nk_hausdorffs_packed_f16_powervsx;
+    static constexpr auto chamfers_workspace_size = nk_chamfers_workspace_size_f16_serial;
+    static constexpr auto wassersteinprocrustes = nk_wassersteinprocrustes_packed_f16_powervsx;
+    static constexpr auto gromovwassersteins = nk_gromovwassersteins_packed_f16_powervsx;
+    static constexpr auto wassersteinprocrustes_workspace_size = nk_wassersteinprocrustes_workspace_size_f16_serial;
+    static constexpr auto gromovwassersteins_workspace_size = nk_gromovwassersteins_workspace_size_f16_serial;
+};
+#else
+
+/** The kit this build cannot carry, kept so @c shapes_ladder stays one list rather than a run of
+ *  preprocessor branches. */
+struct f16_powervsx_shapes_kit_t {
+    static constexpr nk_capability_t capability_k = nk_cap_powervsx_k;
+    static constexpr bool compiled_k = false;
+};
+#endif // NUMKONG_TARGET_POWERVSX
+
 #if NUMKONG_TARGET_V128RELAXED
 
 /** The f16 shape kernels for WebAssembly Relaxed SIMD. */
 struct f16_v128relaxed_shapes_kit_t {
     static constexpr nk_capability_t capability_k = nk_cap_v128relaxed_k;
-    static constexpr bool compiled_k = true;
     using scalar_t = nk::f16_t;
     using distance_t = nk_f32_t;
     static constexpr auto cast = nk_cast_v128relaxed;
@@ -474,8 +521,8 @@ struct f16_v128relaxed_shapes_kit_t {
 #endif // NUMKONG_TARGET_V128RELAXED
 
 /** The widest shapes kit of @p scalar_ this build compiled in among the backends @p caps_ admits,
- *  newest first; each kit states its @c capability_k and its @c compiled_k, so an unselected kit's
- *  body never has to exist. Only the scalars some kit stores specialize it. */
+ *  newest first; each kit states its @c capability_k, and a stub its @c compiled_k as false, so an
+ *  unselected kit's body never has to exist. Only the scalars some kit stores specialize it. */
 template <nk::shapes_dtype scalar_, nk_capability_t caps_>
 struct shapes_ladder;
 
@@ -490,6 +537,7 @@ struct shapes_ladder<nk::f16_t, caps_> {
         f16_neonfhm_shapes_kit_t,       //
         f16_neon_shapes_kit_t,          //
         f16_rvv_shapes_kit_t,           //
+        f16_powervsx_shapes_kit_t,      //
         f16_v128relaxed_shapes_kit_t    //
         >::type;
     static constexpr nk_capability_t picked_k = kit_t::capability_k;
@@ -505,6 +553,7 @@ struct shapes_ladder<nk::f32_t, caps_> {
         f32_haswell_shapes_kit_t,       //
         f32_neon_shapes_kit_t,          //
         f32_rvv_shapes_kit_t,           //
+        f32_powervsx_shapes_kit_t,      //
         f32_v128relaxed_shapes_kit_t    //
         >::type;
     static constexpr nk_capability_t picked_k = kit_t::capability_k;
@@ -582,16 +631,14 @@ class shapes_metric {
     template <typename query_allocator_type_>
     void reset(std::span<nk::shapes_packed<scalar_t, query_allocator_type_> const> queries) noexcept {
         if (queries.size() == 1) return reset(queries.front());
-        staged_count_ = 0, round_arena_.clear(), queries_.clear(), widest_points_ = 0;
-        last_status_ = queries_.reserve(queries.size());
-        for (std::size_t query = 0; succeeded(last_status_) && query != queries.size(); ++query) {
-            if (queries[query].size() != 1) last_status_ = status_t::shape_mismatch_k;
-            else {
-                queries_.push_back_reserved(queries[query][0]);
-                widest_points_ = max_of(widest_points_, queries[query].max_points());
-            }
-        }
-        query_packs_ = to_span(queries_);
+        open_batch_(queries);
+    }
+
+    /** Opens rounds scoring every query @p queries borrows at once, as the span of packs does. */
+    template <typename query_allocator_type_>
+    void reset(std::span<nk::shapes_packed<scalar_t, query_allocator_type_> const* const> queries) noexcept {
+        if (queries.size() == 1) return reset(*queries.front());
+        open_batch_(queries);
     }
 
     /** Stages one candidate's pack, or refuses once the quad is full. */
@@ -640,6 +687,27 @@ class shapes_metric {
     }
 
   private:
+
+    /** Gathers the pack of every query @p queries holds or borrows into the table the kernels
+     *  read. */
+    template <typename query_type_>
+    void open_batch_(std::span<query_type_ const> queries) noexcept {
+        staged_count_ = 0, round_arena_.clear(), queries_.clear(), widest_points_ = 0;
+        last_status_ = queries_.reserve(queries.size());
+        for (std::size_t query = 0; succeeded(last_status_) && query != queries.size(); ++query)
+            add_query_(basic::borrowed_query(queries[query]));
+        query_packs_ = to_span(queries_);
+    }
+
+    /** Files the one cloud of @p query in the batch's table, within its reservation. */
+    template <typename query_allocator_type_>
+    void add_query_(nk::shapes_packed<scalar_t, query_allocator_type_> const& query) noexcept {
+        if (query.size() != 1) last_status_ = status_t::shape_mismatch_k;
+        else {
+            queries_.push_back_reserved(query[0]);
+            widest_points_ = max_of(widest_points_, query.max_points());
+        }
+    }
 
     /** Scores every query against the quad in one call into @p results, @b [queries,candidates],
      *  with the kernel of the metric's one kind. */

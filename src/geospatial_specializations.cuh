@@ -210,42 +210,33 @@ struct geospatial_ram_variant {
                                        progress_ticks_t& ticks) noexcept;
 
     /** Opens a refinement that first moves every shard of each of @p donors into this index, then
-     *  re-links across, its walks as wide as @p expansion or the 128 exact cone winners need, as an
-     *  insertion's; the cone selector keeps the connectivity, and the long links past it yield. */
+     *  runs one round per shard under the config's cache; the cone selector keeps the connectivity,
+     *  its longest links among them. */
     expected<refine_plan_t> plan_absorb(std::span<index_t*> donors, refine_config_t config) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        std::size_t const breadth = config.expansion_factor
-                                        ? config.expansion_factor
-                                        : us::geospatial::surface_keep_octants_t::exact_candidates_k;
-        return index.plan_absorb(donors, {breadth, config.memory_limit},
-                                 us::geospatial::surface_keep_octants_t {geometry.connectivity}, planning);
+        return index.plan_absorb(donors, {config.cache_bytes},
+                                 us::geospatial::surface_keep_octants_t {geometry.connectivity},
+                                 us::geospatial::earth_observation_codec_t {}, planning);
     }
 
-    /** Opens a refinement of every live shard in place, its walks as wide as @p expansion or the
-     *  exact cone winners need. */
+    /** Opens one round of every live shard in place under the config's cache. */
     expected<refine_plan_t> plan_refine(refine_config_t config) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        std::size_t const breadth = config.expansion_factor
-                                        ? config.expansion_factor
-                                        : us::geospatial::surface_keep_octants_t::exact_candidates_k;
-        return index.plan_refine({breadth, config.memory_limit},
-                                 us::geospatial::surface_keep_octants_t {geometry.connectivity}, planning);
+        return index.plan_round({config.cache_bytes}, us::geospatial::surface_keep_octants_t {geometry.connectivity},
+                                us::geospatial::earth_observation_codec_t {}, planning);
     }
 
     /** Opens a split of every live shard into the same shard of each of @p receivers, its part
-     *  roots drawn from the config's seed, then re-links each receiver's picked nodes, its walks as
-     *  wide as those of @ref plan_refine. */
+     *  roots drawn from the config's seed, then one round per receiver shard. */
     expected<refine_plan_t> plan_split(std::span<index_t*> receivers, split_config_t config) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        std::size_t const breadth = config.refine.expansion_factor
-                                        ? config.refine.expansion_factor
-                                        : us::geospatial::surface_keep_octants_t::exact_candidates_k;
-        return index.plan_split(receivers, {{breadth, config.refine.memory_limit}, config.seed},
-                                us::geospatial::surface_keep_octants_t {geometry.connectivity}, planning);
+        return index.plan_split(receivers, {{config.refine.cache_bytes}, config.seed},
+                                us::geospatial::surface_keep_octants_t {geometry.connectivity},
+                                us::geospatial::earth_observation_codec_t {}, planning);
     }
 
     /** Drives @p plan, then draws every node's long links again by the insertion's rule and seeds,
-     *  since the re-selection keeps only the cone selector's budget. */
+     *  since the cone selector keeps only the longest of the drawn and selected links together. */
     status_t refine(refine_plan_t& plan, executor_t& executor, progress_ticks_t& ticks) noexcept;
 
     /** Widens the largest deviation to a consumed @p donor 's, whose nodes this index now holds. */
@@ -639,8 +630,8 @@ status_t geospatial_ram_variant<cpu_class_>::refine(refine_plan_t& plan, executo
             plan, scratch, us::geospatial::surface_keep_octants_t {geometry.connectivity}, ticks, executor);
         failed(refined))
         return refined;
-    // The re-selection kept the cone winners and the longest of the rest, so the drawn links of
-    // every node it rewrote are drawn again by the insertion's rule.
+    // The round kept the cone winners and the longest of the rest, so the drawn links of every
+    // node it rewrote are drawn again by the insertion's rule.
     status_t linked = status_t::success_k;
     plan.for_each_shard_range([&](shard_t& shard, iota_view<node_id_t> nodes) noexcept {
         keep_first_failure<atomic_ref>(linked, draw_long_links_(shard, nodes, scratch, executor));
@@ -686,6 +677,8 @@ expected<traversal_stats_t> geospatial_ram_variant<cpu_class_>::search(
                     value_t const query = us::geospatial::to_earth_observation(
                         geodetic_of(queries[query_index]), terrain.ground_metres(queries[query_index], sight));
                     traversal_context_t& context = scratch.traversals[thread];
+                    // Landmarks follow the query, not its thread, so walks repeat run to run.
+                    context.random_generator = seeded_stream(u64_t(query_index) + 1);
                     metric_t& metric = scratch.metrics[thread];
                     auto const relate = [&](shard_t const& shard) noexcept {
                         return relation_predicate_t {*this, shard, relation, tolerance, query, sight};
@@ -804,6 +797,8 @@ expected<traversal_stats_t> geospatial_ram_variant<cpu_class_>::within(
                     i64_t const reach = static_cast<i64_t>(
                         std::ceil((tolerance.metres + 3 * deviations) * us::geospatial::centimetres_per_metre_k));
                     traversal_context_t& context = scratch.traversals[thread];
+                    // Landmarks follow the query, not its thread, so walks repeat run to run.
+                    context.random_generator = seeded_stream(u64_t(query_index) + 1);
                     admits_t admits = admits_of(thread);
                     // Each shard's ball appends to the query's matches, ascending within the shard.
                     for (shard_t& one : index.live_shards()) {
@@ -1195,12 +1190,13 @@ struct geospatial_vram_nvidia_build_t {
     }
 };
 
-/** The geospatial alternative on one NVIDIA GPU: the basic VRAM shards over observations under the
- *  squared chord with 32-bit node IDs, and the kernel judging each walk's candidates under a
- *  search's relation, lines of sight over a borrowed terrain included. A batch encodes its
- *  observations on the host, as the RAM variants do, standing those without an altitude on the
- *  terrain. The judging kernel and the terrain sit on one device, so a search judges the shards
- *  placed there. */
+/** The geospatial alternative on one NVIDIA GPU of @p gpu_class_ : the basic VRAM shards over
+ *  observations under the squared chord with 32-bit node IDs, and the kernel judging each walk's
+ *  candidates under a search's relation, lines of sight over a borrowed terrain included. A batch
+ *  encodes its observations on the host, as the RAM variants do, standing those without an altitude
+ *  on the terrain. The judging kernel and the terrain sit on one device, so a search judges the
+ *  shards placed there. */
+template <gpu_class_t gpu_class_>
 struct geospatial_vram_nvidia_variant {
     using executor_t = cuda_executor_t;
     using face_t = geospatial_vram_nvidia_build_t::face_t;
@@ -1208,7 +1204,7 @@ struct geospatial_vram_nvidia_variant {
     using refine_plan_t = index_t::refine_plan_t;
     using value_t = us::geospatial::earth_observation_t;
     using node_id_t = face_t::node_id_t;
-    static constexpr gpu_class_t gpu_class_k = gpu_class_t::nvidia_ampere_k;
+    static constexpr gpu_class_t gpu_class_k = gpu_class_;
 
     index_t index;
 
@@ -1224,7 +1220,7 @@ struct geospatial_vram_nvidia_variant {
 
     /** The terrain lines of sight run over, packed on the host, where it stands the observations
      *  recording no altitude on the ground. */
-    geospatial_terrain<cpu_class_t::serial_k> host_terrain;
+    geospatial_terrain<cpu_ladder_floor_k> host_terrain;
 
     /** The terrain's heights and its pack on the index's device, where the judging kernel reads
      *  them; empty for none. */
@@ -1413,10 +1409,12 @@ struct geospatial_vram_nvidia_variant {
     }
 };
 
-inline expected<traversal_stats_t> geospatial_vram_nvidia_variant::insert(usearch_keys_view_t keys,
-                                                                          observations_view_t observations,
-                                                                          insert_config_t config, executor_t& executor,
-                                                                          progress_ticks_t& ticks) noexcept {
+template <gpu_class_t gpu_class_>
+expected<traversal_stats_t> geospatial_vram_nvidia_variant<gpu_class_>::insert(usearch_keys_view_t keys,
+                                                                               observations_view_t observations,
+                                                                               insert_config_t config,
+                                                                               executor_t& executor,
+                                                                               progress_ticks_t& ticks) noexcept {
     std::size_t const count = observations.size();
     // The batch's own pages, since batches routed to disjoint shards may land at once.
     growing_arena<forkunion_allocator_t> staging {forkunion_allocator_t {no_memory_domain_k}};
@@ -1431,7 +1429,8 @@ inline expected<traversal_stats_t> geospatial_vram_nvidia_variant::insert(usearc
     return inserted;
 }
 
-inline expected<traversal_stats_t> geospatial_vram_nvidia_variant::search(
+template <gpu_class_t gpu_class_>
+expected<traversal_stats_t> geospatial_vram_nvidia_variant<gpu_class_>::search(
     geospatial_queries_t query_batch, matches_outputs_t& outputs, search_config_t search,
     growing_arena<forkunion_allocator_t>& pages, executor_t& executor, progress_ticks_t& ticks) noexcept {
     std::size_t const count = query_batch.observations.size(), wanted = outputs.wanted,
@@ -1518,7 +1517,8 @@ inline expected<traversal_stats_t> geospatial_vram_nvidia_variant::search(
             status_t::success_k};
 }
 
-inline expected<traversal_stats_t> geospatial_vram_nvidia_variant::within(
+template <gpu_class_t gpu_class_>
+expected<traversal_stats_t> geospatial_vram_nvidia_variant<gpu_class_>::within(
     geospatial_queries_t query_batch, within_outputs_t& outputs, search_config_t search, predicate_t const&,
     growing_arena<forkunion_allocator_t>& pages, executor_t& executor, progress_ticks_t& ticks) noexcept {
     std::size_t const count = query_batch.observations.size(), shards = index.live_shards_count();
@@ -1689,10 +1689,15 @@ template <auto class_>
 struct geospatial_variants_of<vendored_residency_t::nvme_k, class_> {
     using type = type_list<geospatial_nvme_variant<class_>>;
 };
-#if USEARCH_ARCH_CUDA_
+#if USEARCH_ARCH_CUDA_ && USEARCH_TARGET_MONOVERSIONED
+template <auto class_>
+struct geospatial_variants_of<vendored_residency_t::vram_nvidia_k, class_> {
+    using type = type_list<geospatial_vram_nvidia_variant<class_>>;
+};
+#elif USEARCH_ARCH_CUDA_
 template <>
 struct geospatial_variants_of<vendored_residency_t::vram_nvidia_k, gpu_class_t::nvidia_ampere_k> {
-    using type = type_list<geospatial_vram_nvidia_variant>;
+    using type = type_list<geospatial_vram_nvidia_variant<gpu_class_t::nvidia_ampere_k>>;
 };
 #endif
 
@@ -1754,7 +1759,8 @@ struct variant_bodies<geospatial_traits_t> {
 
     /** Takes @p geometry into the GPU @p variant, its connectivity rounded up to the power of two a
      *  GPU neighbor row takes, loads its judging kernel, and copies the terrain to its device. */
-    static status_t adopt(geospatial_vram_nvidia_variant& variant, geometry_t const& geometry,
+    template <gpu_class_t gpu_class_>
+    static status_t adopt(geospatial_vram_nvidia_variant<gpu_class_>& variant, geometry_t const& geometry,
                           geometry_extras_t const& terrain) noexcept {
         variant.geometry.connectivity = std::bit_ceil(connectivity_of(geometry));
         if (status_t const loaded = variant.load_admit(); failed(loaded)) return loaded;

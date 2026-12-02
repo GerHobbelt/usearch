@@ -644,72 +644,82 @@ typedef enum usearch_cpu_class_t {
     usearch_cpu_class_unknown_k = 0,
 
     // Portable
+
     /** The portable floor: no SIMD assumptions, standard yields. */
-    usearch_cpu_class_serial_k,
+    usearch_cpu_class_serial_k = 1,
+
+    /** The one class of a monoversioned build: every capability its floor implies or its preset
+     *  vouches for, as the kernel libraries compiled them. */
+    usearch_cpu_class_monoversioned_k = 2,
 
     // x86
+
     /** Haswell-class x86: AVX2 & FMA, the 256-bit floor. */
-    usearch_cpu_class_intel_haswell_k,
+    usearch_cpu_class_intel_haswell_k = 3,
 
     /** Sierra Forest-class x86 - the E-core Xeons: AVX-VNNI and its successors without
      *  AVX-512, TPAUSE waits, CMPCCXADD conditional adds. */
-    usearch_cpu_class_intel_sierra_k,
+    usearch_cpu_class_intel_sierra_k = 4,
 
     /** Skylake-class x86: the AVX-512 foundation tier. */
-    usearch_cpu_class_intel_skylake_k,
+    usearch_cpu_class_intel_skylake_k = 5,
 
     /** Icelake-class x86: AVX-512 VNNI & VPOPCNT - the integer & bit workhorse. */
-    usearch_cpu_class_intel_icelake_k,
+    usearch_cpu_class_intel_icelake_k = 6,
 
     /** Genoa-class x86 - Zen 4 and newer: native bf16 dot products over AVX-512. */
-    usearch_cpu_class_amd_genoa_k,
+    usearch_cpu_class_amd_genoa_k = 7,
 
     /** Sapphire Rapids-class x86: the Genoa bundle plus AVX-512 FP16 and the AMX-BF16 &
      *  AMX-INT8 tiles. */
-    usearch_cpu_class_intel_sapphire_k,
+    usearch_cpu_class_intel_sapphire_k = 8,
 
     /** Granite Rapids-class x86: the Sapphire Rapids bundle plus the AMX-FP16 tiles. */
-    usearch_cpu_class_intel_granite_k,
+    usearch_cpu_class_intel_granite_k = 9,
 
     /** Diamond Rapids-class x86: the Granite Rapids bundle plus AVX10.2's FP8 conversions,
      *  TPAUSE waits, CMPCCXADD conditional adds. */
-    usearch_cpu_class_intel_diamond_k,
+    usearch_cpu_class_intel_diamond_k = 10,
 
     // Arm
+
     /** Graviton2-class Arm - Neoverse N1, the bare NEON floor; phones predating
      *  Armv8.6 land here too. */
-    usearch_cpu_class_aws_g2_k,
+    usearch_cpu_class_aws_g2_k = 12,
 
     /** Armv8.6+ NEON: dot products, bf16 & f16 fused multiplies - Apple M2,
      *  Cortex-A710 & X2 class silicon. */
-    usearch_cpu_class_apple_m2_k,
+    usearch_cpu_class_apple_m2_k = 13,
 
     /** Apple M4-class Arm: the Armv8.6 NEON bundle plus the SME outer-product tiles. */
-    usearch_cpu_class_apple_m4_k,
+    usearch_cpu_class_apple_m4_k = 14,
 
     /** Graviton5-class Arm - Neoverse V3, Armv9.2: monitored waits; no build compiles it yet. */
-    usearch_cpu_class_aws_g5_k,
+    usearch_cpu_class_aws_g5_k = 15,
 
     /** Vera-class Arm - NVIDIA's Armv9.2-generation cores with FP8 dot products. */
-    usearch_cpu_class_nvidia_vera_k,
+    usearch_cpu_class_nvidia_vera_k = 16,
 
     // RISC-V
+
     /** Alibaba C930-class RISC-V - T-Head's XuanTie core, RVA23: vectors with Zvbb, Zawrs
      *  monitored waits, Zacas single-instruction compare-and-swap. */
-    usearch_cpu_class_alibaba_c930_k,
+    usearch_cpu_class_alibaba_c930_k = 17,
+
+    // Power
+
+    /** IBM POWER10-class Power, ISA 3.1: VSX vectors, the MMA outer-product accumulators and
+     *  pause_short waits. */
+    usearch_cpu_class_ibm_power10_k = 18,
 
     // WebAssembly
+
     /** WebAssembly every engine loads: 32-bit, single-threaded, the fixed-width simd128 tier. */
-    usearch_cpu_class_wasm32_v128_k,
+    usearch_cpu_class_wasm32_v128_k = 19,
 
     /** WebAssembly with relaxed SIMD, shared memory for real thread pools, and the 64-bit
      *  addressing that alone lets one module's memory pass 4 GB. */
-    usearch_cpu_class_wasm64_extended_k,
-
-    // One class
-    /** The one class of a monoversioned build: every capability its floor implies or its preset
-     *  vouches for, as the kernel libraries compiled them. */
-    usearch_cpu_class_monoversioned_k,
+    usearch_cpu_class_wasm64_extended_k = 20,
 } usearch_cpu_class_t;
 
 /** The GPU families USearch ships tuned variants for, the device twin of
@@ -720,43 +730,45 @@ typedef enum usearch_gpu_class_t {
     usearch_gpu_class_unknown_k = 0,
 
     // NVIDIA
+
     /** Ampere-class NVIDIA and every GPU without a class of its own - A100, A10 & RTX 30. */
-    usearch_gpu_class_nvidia_ampere_k,
+    usearch_gpu_class_nvidia_ampere_k = 1,
 
     /** Ada-class NVIDIA - L4, L40S & RTX 40: the fp8 conversions. */
-    usearch_gpu_class_nvidia_ada_k,
+    usearch_gpu_class_nvidia_ada_k = 2,
 
     /** Hopper-class NVIDIA - H100 & H200: no TMA gather, DPX instructions. */
-    usearch_gpu_class_nvidia_hopper_k,
+    usearch_gpu_class_nvidia_hopper_k = 3,
 
     /** Blackwell-class NVIDIA - B200, B300 & GB300: TMA gather4 scattered fetches. */
-    usearch_gpu_class_nvidia_blackwell_k,
+    usearch_gpu_class_nvidia_blackwell_k = 4,
 
     /** Consumer Blackwell NVIDIA - RTX 50, RTX PRO 6000 & DGX Spark. */
-    usearch_gpu_class_nvidia_blackwellrtx_k,
+    usearch_gpu_class_nvidia_blackwellrtx_k = 5,
 
     /** Rubin-class NVIDIA - the Vera-Rubin platform's device half. */
-    usearch_gpu_class_nvidia_rubin_k,
+    usearch_gpu_class_nvidia_rubin_k = 6,
 
     // AMD
+
     /** CDNA3 AMD - MI300X & MI325X: gfx942, 64-wide waves, FNUZ fp8. */
-    usearch_gpu_class_amd_cdna3_k,
+    usearch_gpu_class_amd_cdna3_k = 7,
 
     /** CDNA4 AMD - MI350X & MI355X: gfx950, OCP fp8. */
-    usearch_gpu_class_amd_cdna4_k,
+    usearch_gpu_class_amd_cdna4_k = 8,
 
     /** CDNA5 AMD - MI400: gfx1250, 32-wide waves. */
-    usearch_gpu_class_amd_cdna5_k,
+    usearch_gpu_class_amd_cdna5_k = 9,
 
     // Apple
     /** Apple7-family GPUs and every Apple GPU without a class of its own - M1 & M2. */
-    usearch_gpu_class_apple_metal7_k,
+    usearch_gpu_class_apple_metal7_k = 10,
 
     /** Apple9-family GPUs - M3 & M4. */
-    usearch_gpu_class_apple_metal9_k,
+    usearch_gpu_class_apple_metal9_k = 11,
 
     /** Apple10-family GPUs - M5: the Neural Accelerator matrix units. */
-    usearch_gpu_class_apple_metal10_k,
+    usearch_gpu_class_apple_metal10_k = 12,
 } usearch_gpu_class_t;
 
 /** The GPU vendors one binary drives at once, each through a runtime loaded on first use. */
@@ -858,34 +870,86 @@ typedef struct usearch_reachability_t {
      *  while it ran are not counted, so compare @c reachable against this, never a later size. */
     size_t audited;
 
-    /** Of those, the entries a search reaches from the landmarks; the rest no search finds until
-     *  a refinement re-links them. */
+    /** Of those, the entries a search reaches from the root; the rest no search finds until a
+     *  refinement re-links them. */
     size_t reachable;
 
-    /** Levels the sweep took to converge; the deepest shard's on a sharded handle. */
-    size_t sweeps;
+    /** Depths the sweep from the root took; on a sharded handle, the deepest shard's. */
+    size_t depth_from_root;
 
-    /** Levels the sweep back toward the entry point took, where an audit sweeps both ways; the
-     *  deepest shard's on a sharded handle. */
-    size_t back_sweeps;
+    /** Depths the sweep toward the root took; on a sharded handle, the deepest shard's. */
+    size_t depth_to_root;
+
+    /** Entries no reached entry links to. */
+    size_t unlinked;
+
+    /** Entries linked to by fewer entries than they link to. */
+    size_t underlinked;
+
+    /** Entries deeper than the depth holding the most entries. */
+    size_t beyond_most_populated_depth;
+
+    /** Islands no entry outside them links into, so no search from the root reaches them. */
+    size_t unreached_islands;
+
+    /** Islands that link to no entry outside them, so no search from inside them leaves. */
+    size_t stranded_islands;
+
+    /** Components when direction is ignored. */
+    size_t components;
 } usearch_reachability_t;
 
+/** Where a plan stands: its phase, and that phase's own count. */
+typedef struct usearch_phase_t {
+
+    /** Static name: "health", "heal", "hubs", "gather" or "restitch" inside a round, "partition" or
+     *  "scatter" while a split moves entries, and "done" once the round ended. */
+    char const* name;
+
+    /** This phase's position, and how many the round planned. */
+    size_t ordinal;
+    size_t count;
+
+    /** Units of this phase done and in all, and their name: "entries" or "islands". */
+    size_t completed;
+    size_t total;
+    char const* unit;
+} usearch_phase_t;
+
+/** What a round concluded, so no caller picks a change rate. */
+typedef enum usearch_refine_verdict_t {
+
+    /** The round changed some entry's link set, so another round can help. */
+    usearch_refine_improved_k = 0,
+
+    /** The round changed no entry's link set. */
+    usearch_refine_converged_k,
+
+    /** The round lowered nothing while something stands, as full entries leave no slot. */
+    usearch_refine_stalled_k,
+
+    /** The caller stopped the round; the phase names where. */
+    usearch_refine_stopped_k,
+} usearch_refine_verdict_t;
+
 /**
- *  @brief What one refinement-family call did to the graph, counted alike in every modality and
- *      residency: @c refine, @c absorb, @c compact, @c split and @c refinement_finish land it.
+ *  @brief What one refining call did to the graph, counted alike in every modality and residency:
+ *      @c refine, @c absorb, @c reshard and @c split land it, so far when their plan stays live,
+ *      and each operation's @c plan_finish lands the whole plan's.
  *
- *  @c changed never exceeds @c reselected, and a pass over a settled graph changes nothing. A call
- *  that fails before its closing audit reports zeros; one its progress handler stopped still heals,
- *  so its report stands beside the @c usearch_status_cancelled_k it answers.
+ *  Every one of those verbs ends in rounds, each a health check, a heal, a draw of hubs, a gather
+ *  and a restitch, closed by a second health check, and the report counts them. @c changed never
+ *  exceeds @c reselected, and a round over a settled graph changes nothing. A call that fails
+ *  before its closing health check reports zeros; one its progress handler stopped closes its round
+ *  as a stop does, so its report stands beside the @c usearch_status_cancelled_k it answers.
  */
 typedef struct usearch_refine_report_t {
 
-    /** Entries whose neighbors were selected again: the planned entries, then the fresh entries of
-     *  every later round, then the islands of every heal round. */
+    /** Entries the restitch selected neighbors for, every entry of each neighborhood it reached. */
     size_t reselected;
 
-    /** Of those, the entries whose neighbor set gained a member it lacked; order never counts, nor
-     *  does a back-link re-selecting an entry the pass did not. */
+    /** Of those, the entries whose neighbor set changed by any link added or dropped; order never
+     *  counts. */
     size_t changed;
 
     /** Entries the first audit found not reached both ways, counted once. */
@@ -895,17 +959,40 @@ typedef struct usearch_refine_report_t {
      *  the heal's audits. */
     size_t islands_reconnected;
 
-    /** The audit closing the heal, as a fresh @c health call right after would take it. */
+    /** Neighborhoods the round re-stitched, and the widest one's entries. */
+    size_t neighborhoods;
+    size_t widest_neighborhood;
+
+    /** Links the round added, and links it dropped. */
+    size_t added_links;
+    size_t dropped_links;
+
+    /** What the round concluded. */
+    usearch_refine_verdict_t verdict;
+
+    /** The health check opening the round. */
+    usearch_reachability_t opening;
+
+    /** The health check closing the heal, as a fresh @c health call right after would take it. */
     usearch_reachability_t reachability;
 } usearch_refine_report_t;
 
-/** How a pass over the graph may spend, shared by every verb that refines. */
+/**
+ *  @brief How a refining verb may spend, shared by every verb that refines.
+ *
+ *  A round sizes its hubs and its neighborhoods from the cache of each core it runs on: a CPU
+ *  core's share of its cache, a GPU multiprocessor's shared memory, an Apple core's threadgroup
+ *  memory. Nothing here tunes it; only what reaches past the round is named.
+ */
 typedef struct usearch_refine_options_t {
 
-    /** The @b optional breadth of the candidates a re-selection walk explores; zero derives. */
+    /** The @b optional breadth of any walk a refining verb takes beside its rounds; zero derives. A
+     *  round itself walks nothing. */
     size_t expansion_factor;
 
-    /** The @b optional bytes the pass may hold beyond the index; zero derives. */
+    /** The @b optional bytes a loaded NVMe handle holds for the one part it rewrites: zero derives
+     *  what rounds that part in RAM, and a smaller one streams the part's rounds from the drives.
+     *  RAM and VRAM rounds never read it. */
     size_t memory_limit;
 } usearch_refine_options_t;
 
@@ -955,9 +1042,9 @@ typedef struct usearch_ram_options_t {
  *  Flat matrices are device-resident, never migratable: an index outgrowing the named devices
  *  fails rather than paging to the host, and the answer is to name more devices.
  *
- *  One index spans one vendor and one class, so naming devices of two vendors or two generations
- *  refuses with @c usearch_status_config_mismatch_k; separate indexes may sit on different vendors
- *  in one process.
+ *  One index spans one vendor and runs the best class all its devices load, never above
+ *  @c gpu_class; devices of two vendors, or with no class in common, refuse. Separate indexes may
+ *  sit on different vendors in one process.
  */
 typedef struct usearch_vram_options_t {
 
@@ -1082,9 +1169,9 @@ typedef usearch_continuation_t (*usearch_progress_callback_t)( //
  *  @brief How a long call reports its advance: a handler, its state, and how many reports it hears.
  *
  *  A batch verb splits its units into @c steps nearly equal slices, hands each to its engine whole
- *  and reports after each; a verb whose engine counts its own units, a checkpoint's shards or a
- *  refinement's nodes, forwards only the ticks that cross into the next slice. Without a handler
- *  the call runs as one slice and reports nothing.
+ *  and reports after each; a verb whose engine counts its own units, a checkpoint's shards or each
+ *  phase of a round, reports at every barrier its engine reaches, so a long phase stays watchable.
+ *  Without a handler the call runs as one slice and reports nothing.
  */
 typedef struct usearch_progress_t {
 
@@ -1094,7 +1181,7 @@ typedef struct usearch_progress_t {
     /** Opaque pointer forwarded into every @c callback call. */
     void* state;
 
-    /** Reports a call makes at most, the last at completion; zero derives to ten. */
+    /** Slices a batch verb splits its units into, reporting after each; zero derives to ten. */
     size_t steps;
 } usearch_progress_t;
 
@@ -1303,23 +1390,23 @@ typedef enum usearch_nvme_class_t {
     usearch_nvme_class_unknown_k = 0,
 
     /** @c pread or @c ReadFile on the calling thread. */
-    usearch_nvme_class_posix_k,
+    usearch_nvme_class_posix_k = 1,
 
     /** Linux AIO over @c io_submit and @c io_getevents, with @c O_DIRECT. */
-    usearch_nvme_class_linux_aio_k,
+    usearch_nvme_class_linux_aio_k = 2,
 
     /** io_uring reads on files and block devices. */
-    usearch_nvme_class_linux_uring_k,
+    usearch_nvme_class_linux_uring_k = 3,
 
     /** io_uring NVMe passthrough on namespace character devices, such as @c /dev/ng0n1, over the
      *  128-byte entries Linux 5.19 introduced. */
-    usearch_nvme_class_linux_uring_passthrough_k,
+    usearch_nvme_class_linux_uring_passthrough_k = 4,
 
     /** The SPDK user-space driver, over namespaces named by transport identifiers. */
-    usearch_nvme_class_linux_spdk_k,
+    usearch_nvme_class_linux_spdk_k = 5,
 
     /** I/O Rings, on Windows 11 22H2 and newer. */
-    usearch_nvme_class_windows_ioring_k,
+    usearch_nvme_class_windows_ioring_k = 6,
 } usearch_nvme_class_t;
 
 /** The arguments of @c usearch_executor_for_nvme. */
@@ -1548,14 +1635,14 @@ USEARCH_EXPORT char const* usearch_load_path_name(usearch_load_path_t load_path)
 /** The canonical spelling of a CPU class, as the dispatch ladder names its rungs. */
 USEARCH_EXPORT char const* usearch_cpu_class_name(usearch_cpu_class_t cpu_class);
 
-/** Reads a CPU class back; @c usearch_cpu_class_unknown_k when unrecognized. */
-USEARCH_EXPORT usearch_cpu_class_t usearch_cpu_class_from_name(usearch_bytes_view_t name);
+/** Reads a CPU class back into @p cpu_class, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_cpu_class_from_name(usearch_bytes_view_t name, usearch_cpu_class_t* cpu_class);
 
 /** The canonical spelling of a GPU class, as the dispatch ladder names its rungs. */
 USEARCH_EXPORT char const* usearch_gpu_class_name(usearch_gpu_class_t gpu_class);
 
-/** Reads a GPU class back; @c usearch_gpu_class_unknown_k when unrecognized. */
-USEARCH_EXPORT usearch_gpu_class_t usearch_gpu_class_from_name(usearch_bytes_view_t name);
+/** Reads a GPU class back into @p gpu_class, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_gpu_class_from_name(usearch_bytes_view_t name, usearch_gpu_class_t* gpu_class);
 
 /** The canonical spelling of an NVMe class, as the I/O engine ladder names its rungs. */
 USEARCH_EXPORT char const* usearch_nvme_class_name(usearch_nvme_class_t nvme_class);
