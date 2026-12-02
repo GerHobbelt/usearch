@@ -20,6 +20,7 @@
 
 #include <bit>              // `std::bit_cast` - the softmax carry crossing the ABI
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
+#include <limits>           // `std::numeric_limits` - the cap on an arena's exports
 #include <memory>           // `std::unique_ptr` - the executor's topology
 #include <new>              // `std::nothrow`
 #include <span>             // `std::span` - key batches crossing the ABI
@@ -30,7 +31,7 @@
 
 #include <forkunion/forkunion.h> // `fu_topology_new` - the executor factories' discovery
 #include <forkunion/atomics.hpp> // `fu::standard_atomic_ref` - the cursors' busy bits
-#include <forkunion/types.hpp>   // `fu::spin_mutex` - the ticks' lock
+#include <forkunion/locks.hpp>   // `fu::spin_mutex` - the ticks' lock
 #include <numkong/cast.h>        // `nk_cast_best` - converting foreign scalar rows at the boundary
 
 #include "dense_punned.cuh"
@@ -716,6 +717,62 @@ static usearch_matches_tape_view_t tape_view_of(products_tape_t const& tape, std
             written ? tape.scores.data() : nullptr, tape.offsets.data()};
 }
 
+/** Answers whether the foreign stream @p foreign sits on the device @p stream queues on. The null,
+ *  legacy and per-thread handles name the default streams of whichever device is current, which a
+ *  consumer means as this device's, so they pass without asking the driver. */
+static util::status_t foreign_stream_on_device(util::cuda_executor_t::stream_t& stream, void* foreign) noexcept {
+    if (reinterpret_cast<std::uintptr_t>(foreign) <= 2) return {};
+    util::cuda_api_t const& api = stream.handle.api();
+    util::cuda_context_handle_t context = nullptr;
+    if (api.stream_get_context(static_cast<util::cuda_stream_handle_t>(foreign), &context) != util::cuda_success_k)
+        return {util::status_code_t::device_k, "The driver could not name the stream's context"};
+    if (context != api.primary_contexts[stream.ordinal])
+        return {util::status_code_t::config_mismatch_k, "The stream sits on another device"};
+    return {};
+}
+
+static util::status_t foreign_stream_on_device(util::hip_executor_t::stream_t& stream, void* foreign) noexcept {
+    if (reinterpret_cast<std::uintptr_t>(foreign) <= 2) return {};
+    int device = -1;
+    if (stream.handle.api().stream_get_device(static_cast<util::hip_stream_handle_t>(foreign), &device) !=
+        util::hip_success_k)
+        return {util::status_code_t::device_k, "The runtime could not name the stream's device"};
+    if (device < 0 || static_cast<std::size_t>(device) != stream.ordinal)
+        return {util::status_code_t::config_mismatch_k, "The stream sits on another device"};
+    return {};
+}
+
+/** Queues on @p stream a wait for the foreign event @p event points at, or for what the foreign
+ *  @p foreign queued so far, through the stream's own event, its device bound, as @c follow_foreign
+ *  asks it to; a null event behind @p event leaves nothing to wait for. */
+template <typename stream_handle_type_, typename event_handle_type_, auto success_, typename stream_type_>
+static util::status_t queue_foreign_wait(stream_type_& stream, void* event, void* foreign) noexcept {
+    if (util::status_t const bound = stream.bind(); bound.failed()) return bound;
+    event_handle_type_ awaited = nullptr;
+    if (foreign) {
+        // The mark is this stream's own event, which a driver records only on its device's streams
+        if (util::status_t const placed = foreign_stream_on_device(stream, foreign); placed.failed()) return placed;
+        if (stream.event.record(static_cast<stream_handle_type_>(foreign)).failed())
+            return {util::status_code_t::device_k, "The foreign stream refused the mark"};
+        awaited = static_cast<event_handle_type_>(stream.event);
+    }
+    else awaited = *static_cast<event_handle_type_ const*>(event);
+    if (!awaited) return {}; // Arrow's producer had nothing left to wait for
+    if (stream.handle.api().stream_wait_event(stream.handle, awaited, 0) != success_)
+        return {util::status_code_t::device_k, "The stream refused the foreign wait"};
+    return {};
+}
+
+static util::status_t follow_foreign(util::cuda_executor_t::stream_t& stream, void* event, void* foreign) noexcept {
+    return queue_foreign_wait<util::cuda_stream_handle_t, util::cuda_event_handle_t, util::cuda_success_k>(
+        stream, event, foreign);
+}
+
+static util::status_t follow_foreign(util::hip_executor_t::stream_t& stream, void* event, void* foreign) noexcept {
+    return queue_foreign_wait<util::hip_stream_handle_t, util::hip_event_handle_t, util::hip_success_k>(stream, event,
+                                                                                                        foreign);
+}
+
 extern "C" {
 
 #pragma region Lifetime
@@ -845,13 +902,15 @@ USEARCH_EXPORT char const* usearch_dense_metric_name(usearch_dense_metric_t metr
     case usearch_dense_metric_euclidean_k: return "euclidean";
     case usearch_dense_metric_hamming_k: return "hamming";
     case usearch_dense_metric_jaccard_k: return "jaccard";
-    default: return "unknown";
+    case usearch_dense_metric_unknown_k: return "unknown";
+    default: return "unrecognized";
     }
 }
 
 USEARCH_EXPORT usearch_status_t usearch_dense_metric_from_name(usearch_bytes_view_t name,
                                                                usearch_dense_metric_t* metric) {
     std::string_view const spelled {reinterpret_cast<char const*>(name.data), name.length};
+    if (spelled == "unknown") return *metric = usearch_dense_metric_unknown_k, usearch_status_success_k;
     for (int code = usearch_dense_metric_inner_k; code <= usearch_dense_metric_jaccard_k; ++code)
         if (spelled == usearch_dense_metric_name(static_cast<usearch_dense_metric_t>(code)))
             return *metric = static_cast<usearch_dense_metric_t>(code), usearch_status_success_k;
@@ -1101,6 +1160,8 @@ USEARCH_EXPORT void usearch_dense_search_stream_next(usearch_dense_search_stream
     if (submitted<usearch_dense_search_stream_next>(arguments)) return;
     call_outcome_t outcome(*arguments);
     *arguments->matches = {};
+    if (!arguments->stream)
+        return propagate_error(usearch_status_invalid_argument_k, outcome, "The stream must not be NULL"), void();
     propagate_error(usearch_status_unsupported_k, outcome, "No residency streams matches yet");
 }
 
@@ -1528,8 +1589,8 @@ USEARCH_EXPORT void usearch_dense_load_ram(usearch_dense_load_ram_t* arguments) 
 USEARCH_EXPORT void usearch_dense_load_vram(usearch_dense_load_vram_t* arguments) {
     if (submitted<usearch_dense_load_vram>(arguments)) return;
     call_outcome_t outcome(*arguments);
-    load_dense_index(as_text(arguments->path), arguments->vram, 0, arguments->executor, arguments->progress,
-                     arguments->index, outcome);
+    load_dense_index(as_text(arguments->path), arguments->vram, arguments->connectivity, arguments->executor,
+                     arguments->progress, arguments->index, outcome);
 }
 
 USEARCH_EXPORT void usearch_dense_load_ram_buffer(usearch_dense_load_ram_buffer_t* arguments) {
@@ -1543,8 +1604,8 @@ USEARCH_EXPORT void usearch_dense_load_vram_buffer(usearch_dense_load_vram_buffe
     if (submitted<usearch_dense_load_vram_buffer>(arguments)) return;
     call_outcome_t outcome(*arguments);
     // A VRAM `usearch_dense_save_buffer` leaves its checkpoint on the device, where it is read.
-    load_dense_index(checkpoint_source_of(as_bytes(arguments->buffer)), arguments->vram, 0, arguments->executor,
-                     arguments->progress, arguments->index, outcome);
+    load_dense_index(checkpoint_source_of(as_bytes(arguments->buffer)), arguments->vram, arguments->connectivity,
+                     arguments->executor, arguments->progress, arguments->index, outcome);
 }
 
 USEARCH_EXPORT void usearch_dense_save(usearch_dense_save_t* arguments) {
@@ -1628,19 +1689,64 @@ USEARCH_EXPORT void usearch_arena_init(usearch_arena_init_t* arguments) {
     if (!arena) return propagate_error(usearch_status_out_of_memory_k, outcome, "Failed to allocate the arena"), void();
     // A VRAM executor writes its outputs on its vendor's first stream; every other executor
     // computes on the host.
-    if (arguments->executor)
-        if (util::gpu_executor_t* const devices = std::get_if<util::gpu_executor_t>(&arguments->executor->residency)) {
+    usearch_executor_t const executor = arguments->executor;
+    arena->executor = executor;
+    if (executor)
+        if (util::gpu_executor_t* const devices = std::get_if<util::gpu_executor_t>(&executor->residency)) {
             arena->device_memory = util::gpu_arena_t::on(*devices);
-            arena->executor = arguments->executor;
+            // Never taken: every VRAM executor is spawned over devices `gpu_devices` lists, and the
+            // runtime lists them once per process, so the arena's device always has a position.
+            if (arena_description(*arena).device < 0)
+                return delete arena,
+                       propagate_error(usearch_status_device_k, outcome, "The arena's device is not listed"), void();
         }
+    // Every arena made with an executor counts, RAM included
+    util::u32_t constexpr most_k = (std::numeric_limits<util::u32_t>::max)();
+    if (executor && fu::atomic_fetch_add_if_at_most(fu::standard_atomic_ref<util::u32_t> {executor->arenas}, 1u, most_k,
+                                                    std::memory_order_acq_rel) == most_k)
+        return delete arena, propagate_error(usearch_status_overflow_k, outcome, "The executor counts too many arenas"),
+               void();
     *arguments->arena = arena;
     propagate_error(usearch_status_success_k, outcome, nullptr);
 }
 
-USEARCH_EXPORT void usearch_arena_free(usearch_arena_t arena) {
-    if (!arena) return;
+USEARCH_EXPORT usearch_status_t usearch_arena_free(usearch_arena_t arena) {
+    if (!arena) return usearch_status_success_k;
     wait_named_calls(arena->named_calls);
+    if (exported(arena)) return usearch_status_contended_k;
+    usearch_executor_t const executor = arena->executor;
     delete arena;
+    // Last, as the device memory went back through the executor's stream
+    if (executor) fu::standard_atomic_ref<util::u32_t> {executor->arenas}.fetch_sub(1, std::memory_order_release);
+    return usearch_status_success_k;
+}
+
+USEARCH_EXPORT usearch_status_t usearch_arena_export_open(usearch_arena_t arena) {
+    if (!arena) return usearch_status_invalid_argument_k;
+    auto exports = fu::standard_atomic_ref<util::u32_t>(arena->exports);
+    util::u32_t counted = exports.load(std::memory_order_relaxed);
+    do
+        if (counted == (std::numeric_limits<util::u32_t>::max)()) return usearch_status_overflow_k;
+    while (!exports.compare_exchange_weak(counted, counted + 1, std::memory_order_seq_cst, std::memory_order_relaxed));
+    // Counted first, then the holder read, so a call taking the arena meanwhile sees this export.
+    if (!fu::standard_atomic_ref<usearch_outcome_t const*>(arena->holder).load(std::memory_order_seq_cst))
+        return usearch_status_success_k;
+    usearch_arena_export_close(arena);
+    return usearch_status_contended_k;
+}
+
+USEARCH_EXPORT void usearch_arena_export_close(usearch_arena_t arena) {
+    if (!arena) return;
+    auto exports = fu::standard_atomic_ref<util::u32_t>(arena->exports);
+    util::u32_t counted = exports.load(std::memory_order_relaxed);
+    do
+        if (!counted) return;
+    while (!exports.compare_exchange_weak(counted, counted - 1, std::memory_order_release, std::memory_order_relaxed));
+}
+
+USEARCH_EXPORT uint64_t usearch_arena_generation(usearch_arena_t arena) {
+    if (!arena) return 0;
+    return fu::standard_atomic_ref<util::u64_t> {arena->generation}.load(std::memory_order_relaxed);
 }
 
 USEARCH_EXPORT void usearch_arena_describe(usearch_arena_describe_t* arguments) {
@@ -1650,7 +1756,7 @@ USEARCH_EXPORT void usearch_arena_describe(usearch_arena_describe_t* arguments) 
         return propagate_error(usearch_status_invalid_argument_k, outcome,
                                "The arena and description must not be NULL"),
                void();
-    *arguments->description = {arena->residency().residency, arena_device_ordinal(*arena)};
+    *arguments->description = arena_description(*arena);
     propagate_error(usearch_status_success_k, outcome, nullptr);
 }
 
@@ -1671,13 +1777,29 @@ USEARCH_EXPORT void usearch_executor_for_ram(usearch_executor_for_ram_t* argumen
 USEARCH_EXPORT void usearch_executor_for_vram(usearch_executor_for_vram_t* arguments) {
     call_outcome_t outcome(*arguments);
     *arguments->executor = nullptr;
-    usearch_vram_options_t const& vram = arguments->vram;
-    if (arguments->streams)
-        return propagate_error(usearch_status_unsupported_k, outcome, "The executor drives only its own streams"),
-               void();
+    usearch_vram_options_t vram = arguments->vram;
+    std::span<util::gpu_device_t const> const listed = gpu_devices();
+    // An index naming no devices stays on device zero, as `named_ordinal` says; an executor drives
+    // every GPU `every_known_gpu` lists.
+    util::growing_buffer<std::int32_t> every {util::global_allocator};
+    if (!vram.devices || !vram.devices_count) {
+        if (arguments->streams)
+            return propagate_error(usearch_status_invalid_argument_k, outcome,
+                                   "Streams pair with the devices named beside them"),
+                   void();
+        if (failed(every_known_gpu(vram.gpu_class_ceiling, every)))
+            return propagate_error(usearch_status_out_of_memory_k, outcome, "Failed to list the devices"), void();
+        if (!every.empty()) vram.devices = every.data(), vram.devices_count = every.size();
+    }
+    // Two adopted streams on one device would leave one unowned, whatever the listing holds.
+    for (std::size_t later = 1; arguments->streams && later != vram.devices_count; ++later)
+        for (std::size_t earlier = 0; earlier != later; ++earlier)
+            if (vram.devices[earlier] == vram.devices[later])
+                return propagate_error(usearch_status_invalid_argument_k, outcome,
+                                       "Each adopted stream needs its own device"),
+                       void();
     // The ABI names USearch ordinals, which the listing resolves to each vendor's own; the spawn
     // keeps one stream per distinct device.
-    std::span<util::gpu_device_t const> const listed = gpu_devices();
     util::growing_buffer<util::gpu_device_t> devices {util::global_allocator};
     if (failed(devices.resize(named_count(vram))))
         return propagate_error(usearch_status_out_of_memory_k, outcome, "Failed to list the devices"), void();
@@ -1690,11 +1812,16 @@ USEARCH_EXPORT void usearch_executor_for_vram(usearch_executor_for_vram_t* argum
     auto const [placement, placed_status] = resolve_placement(vram);
     if (failed(placed_status) && placed_status != util::status_code_t::config_mismatch_k)
         return propagate_error(placed_status, outcome), void();
-    auto [spawned, status] = spawn_gpu_executor(gpu_drivers(), devices, arguments->scratch_limit);
-    if (failed(status)) return propagate_error(status, outcome), void();
+    std::span<void* const> const streams = arguments->streams
+                                               ? std::span<void* const> {arguments->streams, devices.size()}
+                                               : std::span<void* const> {};
+    // The handle comes first, so nothing fallible follows the spawn adopting the caller's streams.
     usearch_executor_t const executor = new (std::nothrow) usearch_executor_handle_t {};
     if (!executor)
         return propagate_error(usearch_status_out_of_memory_k, outcome, "Failed to allocate the executor"), void();
+    std::size_t scratch_limit = arguments->scratch_limit;
+    auto [spawned, status] = spawn_gpu_executor(gpu_drivers(), devices, streams, gpu_runtime(), scratch_limit);
+    if (failed(status)) return delete executor, propagate_error(status, outcome), void();
     executor->residency.emplace<util::gpu_executor_t>(std::move(spawned));
     *arguments->executor = executor;
     propagate_error(usearch_status_success_k, outcome, nullptr);
@@ -1808,10 +1935,75 @@ USEARCH_EXPORT void usearch_executor_drain(usearch_executor_drain_t* arguments) 
     propagate_error(drained, outcome);
 }
 
-USEARCH_EXPORT void usearch_executor_free(usearch_executor_t executor) {
-    if (!executor) return;
+USEARCH_EXPORT void usearch_executor_stream(usearch_executor_stream_t* arguments) {
+    call_outcome_t outcome(*arguments);
+    if (!arguments->executor || !arguments->stream)
+        return propagate_error(usearch_status_invalid_argument_k, outcome,
+                               "The call needs an executor and an output for the stream"),
+               void();
+    *arguments->stream = nullptr;
+    propagate_error(
+        visit_executor_stream(*arguments->executor, arguments->position,
+                              [&]<typename kind_type_>(kind_type_&, typename kind_type_::stream_t& stream) noexcept {
+                                  if constexpr (std::is_same_v<kind_type_, util::metal_executor_t>)
+                                      *arguments->stream = stream.handle.queue();
+                                  else if constexpr (std::is_same_v<kind_type_, util::cuda_executor_t>)
+                                      *arguments->stream = static_cast<util::cuda_stream_handle_t>(stream.handle);
+                                  else *arguments->stream = static_cast<util::hip_stream_handle_t>(stream.handle);
+                                  return util::status_t {};
+                              }),
+        outcome);
+}
+
+USEARCH_EXPORT void usearch_executor_follow(usearch_executor_follow_t* arguments) {
+    call_outcome_t outcome(*arguments);
+    usearch_executor_t const executor = arguments->executor;
+    if (!executor || !arguments->event == !arguments->stream)
+        return propagate_error(usearch_status_invalid_argument_k, outcome,
+                               "The call needs an executor and either an event or a stream to follow"),
+               void();
+    // The wait queues on a stream a call may drive, so it holds the executor as a call does
+    holding_call_t& call = executor->holding_call;
+    if (host_outcome_verbs().take_claim(&call.claim) == call_claim_t::held_k)
+        return propagate_error(usearch_status_contended_k, outcome, "A call holds the executor"), void();
+    util::status_t const followed = visit_executor_stream(
+        *executor, arguments->position,
+        [&]<typename kind_type_>(kind_type_& kind, typename kind_type_::stream_t& stream) noexcept -> util::status_t {
+            if constexpr (std::is_same_v<kind_type_, util::metal_executor_t>)
+                return {util::status_code_t::unsupported_k, "A Metal queue waits on no foreign mark"};
+            else {
+                auto [claim, claim_status] = kind.claim();
+                if (claim_status.failed()) return claim_status;
+                return follow_foreign(stream, arguments->event, arguments->stream);
+            }
+        });
+    host_outcome_verbs().release_claim(&call.claim);
+    propagate_error(followed, outcome);
+}
+
+USEARCH_EXPORT void usearch_executor_accepts(usearch_executor_accepts_t* arguments) {
+    call_outcome_t outcome(*arguments);
+    if (!arguments->executor)
+        return propagate_error(usearch_status_invalid_argument_k, outcome, "The call needs an executor"), void();
+    propagate_error(
+        visit_executor_stream(
+            *arguments->executor, arguments->position,
+            [&]<typename kind_type_>(kind_type_&, typename kind_type_::stream_t& stream) noexcept -> util::status_t {
+                if constexpr (std::is_same_v<kind_type_, util::metal_executor_t>)
+                    return {util::status_code_t::unsupported_k, "A Metal queue names no foreign stream's device"};
+                else return foreign_stream_on_device(stream, arguments->stream);
+            }),
+        outcome);
+}
+
+USEARCH_EXPORT usearch_status_t usearch_executor_free(usearch_executor_t executor) {
+    if (!executor) return usearch_status_success_k;
+    // A refusal never waits: the count is read before the claim
+    if (fu::standard_atomic_ref<util::u32_t> {executor->arenas}.load(std::memory_order_acquire) != 0)
+        return usearch_status_contended_k;
     take_idle_claim(*executor);
     delete executor;
+    return usearch_status_success_k;
 }
 
 #pragma endregion Executors

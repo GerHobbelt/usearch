@@ -436,7 +436,7 @@ void test_init_ram_starts_empty(size_t const collection_size, size_t const dimen
     expect_at(refused == NULL, __FILE__, __LINE__, "A refused initialization returns no handle");
 #endif
 
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -500,12 +500,16 @@ void test_empty_reads(size_t const dimensions) {
     usearch_dense_index_t const index = create_index(dimensions);
     usearch_executor_t const executor = create_executor(0);
     expect_empty_reads(index, executor, dimensions, true);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 
     usearch_outcome_t outcome = {0};
     size_t devices_count = 0;
-    usearch_gpu_devices(&(usearch_gpu_devices_t) {.outcome = &outcome, .devices_count = &devices_count});
+    usearch_gpu_device_t first_device = {0};
+    usearch_gpu_devices(&(usearch_gpu_devices_t) {.outcome = &outcome,
+                                                  .devices = &first_device,
+                                                  .devices_capacity = 1,
+                                                  .devices_count = &devices_count});
     int32_t const devices[1] = {0};
     usearch_vram_options_t const vram = {.devices = devices, .devices_count = 1};
     usearch_dense_index_t device_index = NULL;
@@ -518,23 +522,42 @@ void test_empty_reads(size_t const dimensions) {
                                                               .vram = vram});
     expect_at(device_index || !devices_count || outcome.status == usearch_status_device_k, __FILE__, __LINE__,
               outcome.message ? outcome.message : "A listed GPU opens an index or answers no device");
-    // The executor drives only its own streams, so the caller's are refused.
+    // A null stream is no stream to adopt; without a listed GPU, or one of a class the build left
+    // out, the call never reaches the streams.
     void* const streams[1] = {NULL};
     usearch_executor_t streamed_executor = NULL;
     usearch_executor_for_vram(&(usearch_executor_for_vram_t) {.executor = &streamed_executor,
                                                               .outcome = &outcome,
                                                               .vram = vram,
                                                               .streams = streams});
-    expect_at(!streamed_executor && outcome.status == usearch_status_unsupported_k, __FILE__, __LINE__,
-              "The caller's streams are refused as unsupported");
-    usearch_executor_free(streamed_executor);
+    usearch_status_t const refused = !devices_count ? usearch_status_device_k
+                                     : first_device.gpu_class == usearch_gpu_class_unknown_k
+                                         ? usearch_status_unsupported_k
+                                         : usearch_status_invalid_argument_k;
+    expect_at(!streamed_executor && outcome.status == refused, __FILE__, __LINE__,
+              "A null stream is refused, as is every stream without a GPU");
+    expect_(usearch_executor_free(streamed_executor) == usearch_status_success_k);
+    // Malformed stream lists are refused before any stream is read, so these stand-in addresses,
+    // which no driver could synchronize or destroy, stay the caller's untouched.
+    void* const stand_ins[2] = {(void*)(uintptr_t)0x1000, (void*)(uintptr_t)0x2000};
+    usearch_executor_for_vram(
+        &(usearch_executor_for_vram_t) {.executor = &streamed_executor, .outcome = &outcome, .streams = stand_ins});
+    expect_at(!streamed_executor && outcome.status == usearch_status_invalid_argument_k, __FILE__, __LINE__,
+              "Streams beside no named device are refused");
+    int32_t const repeated[2] = {0, 0};
+    usearch_executor_for_vram(&(usearch_executor_for_vram_t) {.executor = &streamed_executor,
+                                                              .outcome = &outcome,
+                                                              .vram = {.devices = repeated, .devices_count = 2},
+                                                              .streams = stand_ins});
+    expect_at(!streamed_executor && outcome.status == usearch_status_invalid_argument_k, __FILE__, __LINE__,
+              "A device named twice beside streams is refused");
     if (device_index) {
         usearch_executor_t device_executor = NULL;
         usearch_executor_for_vram(
             &(usearch_executor_for_vram_t) {.executor = &device_executor, .outcome = &outcome, .vram = vram});
         if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return;
         expect_empty_reads(device_index, device_executor, dimensions, false);
-        usearch_executor_free(device_executor);
+        expect_(usearch_executor_free(device_executor) == usearch_status_success_k);
         usearch_dense_free(device_index);
     }
 }
@@ -649,7 +672,7 @@ void test_add_and_search(size_t const collection_size, size_t const dimensions) 
     usearch_arena_free(arena);
     free(keys);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -728,7 +751,7 @@ void test_add_progress(void) {
 
     free(keys);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -886,7 +909,7 @@ void test_reshard(size_t const dimensions) {
 
     free(keys);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -1037,7 +1060,7 @@ void test_reshard_gather(size_t const dimensions) {
 
     free(keys);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     for (size_t which = 0; which != indexes_count; ++which) usearch_dense_free(indexes[which]);
 }
 
@@ -1225,7 +1248,7 @@ void test_refine_plan(size_t const dimensions, size_t const rows_count) {
     usearch_arena_free(arena);
     usearch_dense_free(loaded);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** An index reshards as the one source into two empty targets through a plan whose every call is
@@ -1313,7 +1336,7 @@ void test_reshard_cut_plan(size_t const dimensions) {
 
     for (size_t part = 0; part != 3; ++part) usearch_dense_free(parts[part]);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** Draws @p count random reads of 100 to 199 nucleotides, end to end around @p count + 1
@@ -1466,7 +1489,7 @@ void test_sequence_reshard(void) {
 
     free(bytes);
     for (size_t which = 0; which != indexes_count; ++which) usearch_sequence_free(indexes[which]);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** Reads entries back by key. @c usearch_dense_get sizes its own output, writing every row under
@@ -1662,8 +1685,128 @@ void test_count_and_get(size_t const dimensions) {
 
     usearch_arena_free(arena);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
+}
+
+/** Every successful call naming an arena advances its generation once, on an executor or without,
+ *  deferred or blocking; a call refused over an open export leaves it, and @c NULL answers 0. */
+void test_arena_generation(size_t const dimensions) {
+    usearch_outcome_t outcome = {0};
+    usearch_dense_index_t const index = create_index(dimensions);
+    usearch_executor_t const executor = create_executor(2);
+    usearch_arena_t const arena = create_arena(executor);
+    float* const data = create_vectors(2, dimensions);
+    usearch_key_t const keys[2] = {key_of(7), key_of(8)};
+    size_t const row_bytes = dimensions * sizeof(float);
+    usearch_dense_reserve(
+        &(usearch_dense_reserve_t) {.index = index, .executor = executor, .outcome = &outcome, .capacity = 2});
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    usearch_dense_insert(&(usearch_dense_insert_t) {.index = index,
+                                                    .executor = executor,
+                                                    .outcome = &outcome,
+                                                    .count = 2,
+                                                    .keys = {keys, sizeof(usearch_key_t)},
+                                                    .vectors = {data, row_bytes, dimensions, usearch_scalar_f32_k}});
+    expect_at(!outcome.message, __FILE__, __LINE__, outcome.message);
+    expect_(usearch_arena_generation(NULL) == 0 && usearch_arena_generation(arena) == 0);
+
+    usearch_matches_view_t matches = {0};
+    usearch_dense_search_t search = {.index = index,
+                                     .executor = executor,
+                                     .outcome = &outcome,
+                                     .count = 1,
+                                     .queries = {data, row_bytes, dimensions, usearch_scalar_f32_k},
+                                     .matches = &matches,
+                                     .wanted = 2,
+                                     .arena = arena};
+    usearch_dense_search(&search);
+    expect_(outcome.status == usearch_status_success_k && usearch_arena_generation(arena) == 1);
+    search.completion = usearch_completion_deferred_k;
+    usearch_dense_search(&search);
+    expect_(usearch_outcome_wait(&outcome) == usearch_status_success_k && usearch_arena_generation(arena) == 2);
+    search.executor = NULL;
+    usearch_dense_search(&search);
+    expect_(outcome.status == usearch_status_success_k && usearch_arena_generation(arena) == 3);
+    expect_(usearch_arena_export_open(arena) == usearch_status_success_k);
+    search.executor = executor, search.completion = usearch_completion_blocking_k;
+    usearch_dense_search(&search);
+    expect_(outcome.status == usearch_status_contended_k && usearch_arena_generation(arena) == 3);
+    usearch_arena_export_close(arena);
+
+    expect_(usearch_arena_free(arena) == usearch_status_success_k);
+    free(data);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
+    usearch_dense_free(index);
+}
+
+/** A host executor drives no stream, so naming, following or checking one is unsupported, while
+ *  malformed arguments are refused first; a GPU executor names its own stream on its device, takes
+ *  the default-stream handles as its own, and follows an event as @c sync_event holds it. */
+void test_executor_streams(void) {
+    usearch_executor_t const executor = create_executor(2);
+    usearch_outcome_t outcome = {0};
+    void* named = &outcome;
+    usearch_executor_stream(&(usearch_executor_stream_t) {.executor = executor, .outcome = &outcome, .stream = &named});
+    expect_(outcome.status == usearch_status_unsupported_k && named == NULL);
+    usearch_executor_stream(&(usearch_executor_stream_t) {.executor = executor, .outcome = &outcome, .stream = NULL});
+    expect_(outcome.status == usearch_status_invalid_argument_k);
+    usearch_executor_follow(&(usearch_executor_follow_t) {.executor = executor, .outcome = &outcome});
+    expect_(outcome.status == usearch_status_invalid_argument_k);
+    usearch_executor_follow(
+        &(usearch_executor_follow_t) {.executor = executor, .event = &named, .stream = &named, .outcome = &outcome});
+    expect_(outcome.status == usearch_status_invalid_argument_k);
+    usearch_executor_follow(&(usearch_executor_follow_t) {.executor = executor, .stream = &named, .outcome = &outcome});
+    expect_(outcome.status == usearch_status_unsupported_k);
+    usearch_executor_accepts(
+        &(usearch_executor_accepts_t) {.executor = executor, .stream = &named, .outcome = &outcome});
+    expect_(outcome.status == usearch_status_unsupported_k);
+    usearch_executor_accepts(&(usearch_executor_accepts_t) {.executor = NULL, .outcome = &outcome});
+    expect_(outcome.status == usearch_status_invalid_argument_k);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
+
+    int32_t const devices[1] = {0};
+    usearch_executor_t gpu = NULL;
+    usearch_executor_for_vram(&(usearch_executor_for_vram_t) {.executor = &gpu,
+                                                              .outcome = &outcome,
+                                                              .vram = {.devices = devices, .devices_count = 1}});
+    if (outcome.status != usearch_status_success_k) return;
+    usearch_gpu_device_t device = {0};
+    size_t devices_count = 0;
+    usearch_gpu_devices(&(usearch_gpu_devices_t) {.outcome = &outcome,
+                                                  .devices = &device,
+                                                  .devices_capacity = 1,
+                                                  .devices_count = &devices_count});
+    usearch_executor_stream(
+        &(usearch_executor_stream_t) {.executor = gpu, .position = 99, .outcome = &outcome, .stream = &named});
+    expect_(outcome.status == usearch_status_invalid_argument_k);
+    usearch_executor_stream(&(usearch_executor_stream_t) {.executor = gpu, .outcome = &outcome, .stream = &named});
+    expect_(outcome.status == usearch_status_success_k);
+    if (device.vendor != usearch_gpu_vendor_apple_k) {
+        usearch_executor_accepts(&(usearch_executor_accepts_t) {.executor = gpu, .stream = named, .outcome = &outcome});
+        expect_(outcome.status == usearch_status_success_k);
+        usearch_executor_accepts(
+            &(usearch_executor_accepts_t) {.executor = gpu, .stream = (void*)2, .outcome = &outcome});
+        expect_(outcome.status == usearch_status_success_k);
+        usearch_executor_follow(&(usearch_executor_follow_t) {.executor = gpu, .stream = named, .outcome = &outcome});
+        expect_(outcome.status == usearch_status_success_k);
+        void* no_event = NULL;
+        usearch_executor_follow(
+            &(usearch_executor_follow_t) {.executor = gpu, .event = &no_event, .outcome = &outcome});
+        expect_(outcome.status == usearch_status_success_k);
+    }
+    expect_(usearch_executor_free(gpu) == usearch_status_success_k);
+}
+
+/** An executor refuses to be freed while an arena made with it lives, a RAM one included, and
+ *  frees once that arena is gone. */
+void test_executor_free_with_live_arena(void) {
+    usearch_executor_t const executor = create_executor(2);
+    usearch_arena_t const arena = create_arena(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_contended_k);
+    expect_(usearch_arena_free(arena) == usearch_status_success_k);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
+    expect_(usearch_executor_free(NULL) == usearch_status_success_k);
 }
 
 /** Arenas come from an executor or from none, and every verb lands its outputs in whichever one it
@@ -1738,16 +1881,36 @@ void test_arenas(size_t const dimensions) {
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return;
     expect_at(matches.counts[0] == 2, __FILE__, __LINE__, "An arena of host pages serves a call on the calling thread");
 
-    usearch_arena_description_t description = {usearch_residency_unknown_k, 1};
+    usearch_arena_description_t description = {usearch_residency_unknown_k, 1, usearch_gpu_vendor_nvidia_k, 1,
+                                               usearch_host_access_refused_k};
     usearch_arena_describe(
         &(usearch_arena_describe_t) {.arena = local, .outcome = &outcome, .description = &description});
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return;
-    expect_at(description.residency == usearch_residency_ram_k && description.device == 0, __FILE__, __LINE__,
-              "An arena made without an executor is host pages");
+    expect_at(description.residency == usearch_residency_ram_k && description.device == -1 &&
+                  description.vendor == usearch_gpu_vendor_unknown_k && description.vendor_ordinal == -1 &&
+                  description.host_access == usearch_host_access_readable_k,
+              __FILE__, __LINE__, "An arena made without an executor is readable host pages on no device");
     usearch_arena_describe(
         &(usearch_arena_describe_t) {.arena = NULL, .outcome = &outcome, .description = &description});
     expect_at(outcome.status == usearch_status_invalid_argument_k, __FILE__, __LINE__,
               "Describing a NULL arena is refused");
+
+    // An open export keeps the arena's outputs: no call rewinds it and no free frees it.
+    expect_at(usearch_arena_export_open(NULL) == usearch_status_invalid_argument_k, __FILE__, __LINE__,
+              "Exporting from a NULL arena is refused");
+    expect_at(usearch_arena_export_open(local) == usearch_status_success_k, __FILE__, __LINE__,
+              "A free arena's outputs export");
+    usearch_dense_search(&search);
+    expect_at(outcome.status == usearch_status_contended_k, __FILE__, __LINE__,
+              "A call naming an exported arena is refused");
+    expect_at(usearch_arena_free(local) == usearch_status_contended_k, __FILE__, __LINE__,
+              "Freeing an exported arena is refused");
+    usearch_arena_export_close(local);
+    usearch_arena_export_close(local);
+    usearch_arena_export_close(NULL);
+    usearch_dense_search(&search);
+    expect_at(outcome.status == usearch_status_success_k, __FILE__, __LINE__,
+              "A closed export lets calls rewind the arena again");
 
     size_t devices_count = 0;
     usearch_gpu_devices(&(usearch_gpu_devices_t) {.outcome = &outcome, .devices_count = &devices_count});
@@ -1762,17 +1925,29 @@ void test_arenas(size_t const dimensions) {
         usearch_arena_describe(
             &(usearch_arena_describe_t) {.arena = device_arena, .outcome = &outcome, .description = &description});
         if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return;
-        expect_at(description.residency == usearch_residency_vram_k && description.device == 0, __FILE__, __LINE__,
-                  "An arena made by a device executor lives on its first device");
+        usearch_gpu_device_t listed = {0};
+        size_t listed_count = 1;
+        usearch_gpu_devices(&(usearch_gpu_devices_t) {.outcome = &outcome,
+                                                      .devices = &listed,
+                                                      .devices_capacity = 1,
+                                                      .devices_count = &listed_count});
+        usearch_host_access_t const expected_access = listed.vendor == usearch_gpu_vendor_apple_k
+                                                          ? usearch_host_access_readable_k
+                                                          : usearch_host_access_refused_k;
+        expect_at(description.residency == usearch_residency_vram_k && description.device == 0 &&
+                      description.vendor == listed.vendor &&
+                      description.vendor_ordinal == (int32_t)listed.vendor_ordinal &&
+                      description.host_access == expected_access,
+                  __FILE__, __LINE__, "An arena made by a device executor lives on its first device");
         usearch_arena_free(device_arena);
-        usearch_executor_free(device_executor);
+        expect_(usearch_executor_free(device_executor) == usearch_status_success_k);
     }
 
     usearch_arena_free(local);
     usearch_arena_free(placed);
     usearch_arena_free(NULL);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -1860,10 +2035,21 @@ void test_walks_name_their_index(size_t const dimensions) {
         expect_at(pulled.counts[0] == 2, __FILE__, __LINE__, "A refused pull must leave the stream where it was");
         usearch_dense_search_stream_free(stream);
     }
+    // A freed stream a binding cleared to NULL is refused, by a library that streams or not.
+    usearch_matches_view_t closed = {0};
+    usearch_dense_search_stream_next(&(usearch_dense_search_stream_next_t) {.index = index,
+                                                                            .executor = executor,
+                                                                            .outcome = &outcome,
+                                                                            .stream = NULL,
+                                                                            .matches = &closed,
+                                                                            .arena = arena,
+                                                                            .wanted = 2});
+    expect_at(outcome.status == usearch_status_invalid_argument_k, __FILE__, __LINE__,
+              "A pull from a NULL stream is refused");
 
     usearch_arena_free(arena);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(other);
     usearch_dense_free(index);
 }
@@ -2085,7 +2271,7 @@ char const* test_sample(void) {
         usearch_dense_free(index);
         free(rows);
         usearch_arena_free(arena);
-        usearch_executor_free(executor);
+        expect_(usearch_executor_free(executor) == usearch_status_success_k);
         return "needs usearch_dense_sample";
     }
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return NULL;
@@ -2132,7 +2318,7 @@ char const* test_sample(void) {
     usearch_dense_free(index);
     free(rows);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     return NULL;
 }
 
@@ -2229,7 +2415,7 @@ void test_cursor_steps(void) {
     usearch_dense_free(index);
     free(rows);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** Sequences round-trip through a checkpoint: a stored query finds itself, then its one-edit
@@ -2475,7 +2661,7 @@ void test_sequence_saves_and_loads_a_file(void) {
         if (!expect_at(outcome.message != NULL, __FILE__, __LINE__, "A view's refusal to save says why")) return;
         usearch_sequence_free(viewed);
     }
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(path);
 
     usearch_sequence_insert(&(usearch_sequence_insert_t) {.index = index,
@@ -2507,7 +2693,7 @@ void test_sequence_saves_and_loads_a_file(void) {
 
     usearch_sequence_free(index);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** A sequence RAM index bounded at ten entries a shard takes twenty-five reads in one batch,
@@ -2650,7 +2836,7 @@ void test_sequence_shards(void) {
     }
     free(bytes);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** A GPU sequence index takes byte and rune Levenshtein, inserts and describes its entries, and
@@ -2826,7 +3012,7 @@ char const* test_sequence_vram(void) {
 
     usearch_arena_free(arena);
     usearch_sequence_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     return NULL;
 }
 
@@ -3016,7 +3202,7 @@ void test_shapes_saves_and_loads_a_file(void) {
                   "A view from storage already is its checkpoint");
         usearch_shapes_free(viewed);
     }
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(path);
     usearch_keys_view_t uncursored_keys = {0};
     size_t uncursored = 0;
@@ -3032,7 +3218,7 @@ void test_shapes_saves_and_loads_a_file(void) {
 
     usearch_shapes_free(index);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** A GPU shapes index takes Chamfer and Hausdorff alone, inserts and describes its clouds, and
@@ -3133,7 +3319,7 @@ char const* test_shapes_vram(void) {
 
     usearch_arena_free(arena);
     usearch_shapes_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     return NULL;
 }
 
@@ -3386,7 +3572,7 @@ void test_geospatial_saves_and_loads_a_file(void) {
                   "A view from storage already is its checkpoint");
         usearch_geospatial_free(viewed);
     }
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(path);
     usearch_keys_view_t uncursored_keys = {0};
     size_t uncursored = 0;
@@ -3402,7 +3588,7 @@ void test_geospatial_saves_and_loads_a_file(void) {
 
     usearch_geospatial_free(index);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** Shapes and geospatial reshard and refine alike: one index gathers another of its geometry, which
@@ -3515,7 +3701,7 @@ void test_shapes_and_geospatial_reshard(void) {
         __FILE__, __LINE__, "Every gathered observation must stay reachable");
     usearch_geospatial_free(places[0]);
     usearch_geospatial_free(places[1]);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /**
@@ -3821,8 +4007,8 @@ void test_reshard_refusals(void) {
     expect_geospatial_reshard_cut(places[0], places[2], places[3], executor, entries);
     for (size_t which = 0; which != 4; ++which) usearch_geospatial_free(places[which]);
 
-    usearch_executor_free(other_executor);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(other_executor) == usearch_status_success_k);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 /** Leaves every height of a terrain window unknown. */
@@ -3935,7 +4121,7 @@ char const* test_geospatial_vram(void) {
 
     usearch_arena_free(arena);
     usearch_geospatial_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     return NULL;
 }
 
@@ -4021,7 +4207,7 @@ void test_multiply_packed(void) {
               "A refused call leaves its outputs NULL");
 
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -4161,7 +4347,7 @@ void test_attention_is_exact_over_every_key(void) {
               "A distance kind must refuse attention");
 
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(angular);
     usearch_dense_free(index);
 }
@@ -4302,7 +4488,7 @@ void test_late_interaction_scores_over_documents(void) {
               "Room for every query's wanted pairs must not wrap");
 
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -4348,10 +4534,10 @@ char const* test_nvme_view(size_t const dimensions) {
                                           .ram = &(usearch_ram_options_t) {.memory_limit = (size_t)1 << 20}});
     // An implementation without an NVMe residency says so, and has no view to hold to the contract.
     if (outcome.status == usearch_status_unsupported_k) {
-        usearch_executor_free(storage);
+        expect_(usearch_executor_free(storage) == usearch_status_success_k);
         remove(path);
         free(data);
-        usearch_executor_free(executor);
+        expect_(usearch_executor_free(executor) == usearch_status_success_k);
         usearch_dense_free(index);
         return needs_nvme_k;
     }
@@ -4502,10 +4688,10 @@ char const* test_nvme_view(size_t const dimensions) {
     expect_at(outcome.status != usearch_status_success_k && truncated_view == NULL, __FILE__, __LINE__,
               "A view must refuse a checkpoint cut inside its header");
 
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(path);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
     return NULL;
 }
@@ -4600,10 +4786,10 @@ char const* test_nvme_load(size_t const dimensions) {
                                                               .outcome = &outcome,
                                                               .path = manifest_view});
     if (outcome.status == usearch_status_unsupported_k) {
-        usearch_executor_free(storage);
+        expect_(usearch_executor_free(storage) == usearch_status_success_k);
         remove(manifest), remove(old_parts[0]), remove(old_parts[1]);
         free(data);
-        usearch_executor_free(executor);
+        expect_(usearch_executor_free(executor) == usearch_status_success_k);
         return needs_nvme_k;
     }
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return NULL;
@@ -4756,10 +4942,10 @@ char const* test_nvme_load(size_t const dimensions) {
     usearch_dense_free(reopened);
 
     usearch_arena_free(arena);
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(manifest), remove(new_parts[1]), remove(new_parts[2]);
     free(data);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     return NULL;
 }
 
@@ -4834,7 +5020,7 @@ char const* test_nvme_view_narrow_keys(void) {
                                                               .path = path_view,
                                                               .ram = &(usearch_ram_options_t) {0}});
     if (outcome.status == usearch_status_unsupported_k) {
-        usearch_executor_free(storage);
+        expect_(usearch_executor_free(storage) == usearch_status_success_k);
         remove(path);
         return needs_nvme_k;
     }
@@ -4870,7 +5056,7 @@ char const* test_nvme_view_narrow_keys(void) {
 
     usearch_arena_free(arena);
     usearch_dense_free(view);
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
     remove(path);
     return NULL;
 }
@@ -4910,7 +5096,7 @@ void test_outcome_contract(size_t const dimensions) {
     expect_at(entries == 0, __FILE__, __LINE__, "An absent key counts zero");
     expect_at(outcome.status == usearch_status_success_k, __FILE__, __LINE__, "An absent key is not an error");
 
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 }
 
@@ -4964,7 +5150,8 @@ static void expect_named(bool holds, char const* what, char const* spelling, cha
  *  miss of a spelling - upper case, a trailing space or letter, the last letter dropped - and an
  *  empty or null view read back as @p unknown. Every value between the smallest and the largest
  *  enumerator that no row lists spells @p fallback, which reads back as @p unknown; a value past
- *  them would lie outside the range a C++ enumeration may hold.
+ *  them would lie outside the range a C++ enumeration may hold. A @c NULL @p from_name checks the
+ *  spellings alone, for an enum no caller passes in.
  */
 static void expect_names(char const* what, named_value_t const* table, size_t count, int unknown, char const* fallback,
                          char const* (*name_of)(int), int (*from_name)(usearch_bytes_view_t)) {
@@ -4976,9 +5163,10 @@ static void expect_names(char const* what, named_value_t const* table, size_t co
         smallest = table[row].value < smallest ? table[row].value : smallest;
         largest = table[row].value > largest ? table[row].value : largest;
         expect_named(strcmp(name_of(table[row].value), spelling) == 0, what, spelling, "the value spells it");
-        expect_named(from_name(text_view(spelling, length)) == table[row].value, what, spelling, "it reads back");
         for (size_t other = 0; other != row; ++other)
             expect_named(strcmp(table[other].spelling, spelling) != 0, what, spelling, "no other row spells it");
+        if (!from_name) continue;
+        expect_named(from_name(text_view(spelling, length)) == table[row].value, what, spelling, "it reads back");
 
         char near_miss[64];
         expect_named(length + 1 < sizeof(near_miss), what, spelling, "it fits the near-miss buffer");
@@ -4997,13 +5185,14 @@ static void expect_names(char const* what, named_value_t const* table, size_t co
         expect_named(from_name(text_view(spelling, length - 1)) == unknown, what, spelling,
                      "a dropped last letter is unknown");
     }
-    expect_named(from_name(text_view("", 0)) == unknown, what, "", "an empty view is unknown");
-    expect_named(from_name(text_view(NULL, 0)) == unknown, what, "", "a null view is unknown");
     for (int value = smallest; value <= largest; ++value) {
         bool listed = false;
         for (size_t row = 0; row != count; ++row) listed = listed || table[row].value == value;
         if (!listed) expect_named(strcmp(name_of(value), fallback) == 0, what, fallback, "an unlisted value spells it");
     }
+    if (!from_name) return;
+    expect_named(from_name(text_view("", 0)) == unknown, what, "", "an empty view is unknown");
+    expect_named(from_name(text_view(NULL, 0)) == unknown, what, "", "a null view is unknown");
     expect_named(from_name(text_view(fallback, strlen(fallback))) == unknown, what, fallback, "it reads back unknown");
 }
 
@@ -5021,6 +5210,11 @@ static char const* residency_name_of(int value) { return usearch_residency_name(
 static int residency_from_name(usearch_bytes_view_t name) {
     usearch_residency_t residency = (usearch_residency_t)0;
     return usearch_residency_from_name(name, &residency) == usearch_status_success_k ? (int)residency : -1;
+}
+static char const* host_access_name_of(int value) { return usearch_host_access_name((usearch_host_access_t)value); }
+static char const* gpu_vendor_name_of(int value) { return usearch_gpu_vendor_name((usearch_gpu_vendor_t)value); }
+static char const* relation_name_of(int value) {
+    return usearch_geospatial_relation_name((usearch_geospatial_relation_t)value);
 }
 static char const* traversal_name_of(int value) { return usearch_traversal_name((usearch_traversal_t)value); }
 static int traversal_from_name(usearch_bytes_view_t name) {
@@ -5100,18 +5294,33 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
         {usearch_status_invalid_argument_k, "invalid-argument"},
     };
     named_value_t const scalars[] = {
-        {usearch_scalar_f64_k, "f64"},   {usearch_scalar_f32_k, "f32"},   {usearch_scalar_bf16_k, "bf16"},
-        {usearch_scalar_f16_k, "f16"},   {usearch_scalar_e5m2_k, "e5m2"}, {usearch_scalar_e4m3_k, "e4m3"},
-        {usearch_scalar_e3m2_k, "e3m2"}, {usearch_scalar_e2m3_k, "e2m3"}, {usearch_scalar_i8_k, "i8"},
-        {usearch_scalar_i4x2_k, "i4x2"}, {usearch_scalar_i32_k, "i32"},   {usearch_scalar_u8_k, "u8"},
-        {usearch_scalar_u4x2_k, "u4x2"}, {usearch_scalar_u1x8_k, "u1x8"},
+        {usearch_scalar_unknown_k, "unknown"}, {usearch_scalar_f64_k, "f64"},   {usearch_scalar_f32_k, "f32"},
+        {usearch_scalar_bf16_k, "bf16"},       {usearch_scalar_f16_k, "f16"},   {usearch_scalar_e5m2_k, "e5m2"},
+        {usearch_scalar_e4m3_k, "e4m3"},       {usearch_scalar_e3m2_k, "e3m2"}, {usearch_scalar_e2m3_k, "e2m3"},
+        {usearch_scalar_i8_k, "i8"},           {usearch_scalar_i4x2_k, "i4x2"}, {usearch_scalar_i32_k, "i32"},
+        {usearch_scalar_u8_k, "u8"},           {usearch_scalar_u4x2_k, "u4x2"}, {usearch_scalar_u1x8_k, "u1x8"},
     };
     named_value_t const residencies[] = {
+        {usearch_residency_unknown_k, "unknown"},
         {usearch_residency_ram_k, "ram"},
         {usearch_residency_vram_k, "vram"},
         {usearch_residency_nvme_k, "nvme"},
     };
-    named_value_t const traversals[] = {{usearch_traversal_walk_k, "walk"}, {usearch_traversal_scan_k, "scan"}};
+    named_value_t const host_accesses[] = {{usearch_host_access_refused_k, "refused"},
+                                           {usearch_host_access_readable_k, "readable"}};
+    named_value_t const traversals[] = {
+        {usearch_traversal_unknown_k, "unknown"},
+        {usearch_traversal_walk_k, "walk"},
+        {usearch_traversal_scan_k, "scan"},
+    };
+    named_value_t const gpu_vendors[] = {
+        {usearch_gpu_vendor_unknown_k, "unknown"},
+        {usearch_gpu_vendor_nvidia_k, "nvidia"},
+        {usearch_gpu_vendor_amd_k, "amd"},
+        {usearch_gpu_vendor_apple_k, "apple"},
+    };
+    // Spelled by value, as the library's own table is, from unknown on.
+    named_value_t const relations[] = {{0, "unknown"}, {1, "near"}, {2, "visible"}, {3, "sees"}, {4, "seen"}};
     named_value_t const moods[] = {{usearch_mood_parked_k, "parked"}, {usearch_mood_spinning_k, "spinning"}};
     named_value_t const verdicts[] = {
         {usearch_refine_none_k, "none"},           {usearch_refine_improved_k, "improved"},
@@ -5127,6 +5336,7 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
         {usearch_phase_write_k, "write"},     {usearch_phase_done_k, "done"},
     };
     named_value_t const cpu_classes[] = {
+        {usearch_cpu_class_unknown_k, "unknown"},
         {usearch_cpu_class_serial_k, "serial"},
         {usearch_cpu_class_monoversioned_k, "monoversioned"},
         {usearch_cpu_class_intel_haswell_k, "intel-haswell"},
@@ -5148,6 +5358,7 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
         {usearch_cpu_class_wasm64_extended_k, "wasm64-extended"},
     };
     named_value_t const gpu_classes[] = {
+        {usearch_gpu_class_unknown_k, "unknown"},
         {usearch_gpu_class_nvidia_ampere_k, "nvidia-ampere"},
         {usearch_gpu_class_nvidia_ada_k, "nvidia-ada"},
         {usearch_gpu_class_nvidia_hopper_k, "nvidia-hopper"},
@@ -5162,6 +5373,7 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
         {usearch_gpu_class_apple_metal10_k, "apple-metal10"},
     };
     named_value_t const nvme_classes[] = {
+        {usearch_nvme_class_unknown_k, "unknown"},
         {usearch_nvme_class_posix_k, "posix"},
         {usearch_nvme_class_linux_aio_k, "linux-aio"},
         {usearch_nvme_class_linux_uring_k, "linux-uring"},
@@ -5170,17 +5382,19 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
         {usearch_nvme_class_windows_ioring_k, "windows-ioring"},
     };
     named_value_t const dense_metrics[] = {
-        {usearch_dense_metric_inner_k, "inner"},         {usearch_dense_metric_angular_k, "angular"},
-        {usearch_dense_metric_euclidean_k, "euclidean"}, {usearch_dense_metric_hamming_k, "hamming"},
-        {usearch_dense_metric_jaccard_k, "jaccard"},
+        {usearch_dense_metric_unknown_k, "unknown"}, {usearch_dense_metric_inner_k, "inner"},
+        {usearch_dense_metric_angular_k, "angular"}, {usearch_dense_metric_euclidean_k, "euclidean"},
+        {usearch_dense_metric_hamming_k, "hamming"}, {usearch_dense_metric_jaccard_k, "jaccard"},
     };
     named_value_t const sequence_metrics[] = {
+        {usearch_sequence_metric_unknown_k, "unknown"},
         {usearch_sequence_metric_levenshtein_bytes_k, "levenshtein"},
         {usearch_sequence_metric_levenshtein_utf8_k, "levenshtein-utf8"},
         {usearch_sequence_metric_needleman_wunsch_k, "needleman-wunsch"},
         {usearch_sequence_metric_overlap_k, "overlap"},
     };
     named_value_t const shapes_metrics[] = {
+        {usearch_shapes_metric_unknown_k, "unknown"},
         {usearch_shapes_metric_chamfer_k, "chamfer"},
         {usearch_shapes_metric_hausdorff_k, "hausdorff"},
         {usearch_shapes_metric_gromov_wasserstein_k, "gromov-wasserstein"},
@@ -5190,15 +5404,21 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
     // Parsers answering a status read a refused spelling as -1, which no enumerator holds.
     expect_names("status", statuses, sizeof(statuses) / row_bytes, -1, "unrecognized", status_name_of,
                  status_from_name);
-    expect_names("scalar", scalars, sizeof(scalars) / row_bytes, -1, "unknown", scalar_name_of, scalar_from_name);
-    expect_names("residency", residencies, sizeof(residencies) / row_bytes, -1, "unknown", residency_name_of,
+    expect_names("scalar", scalars, sizeof(scalars) / row_bytes, -1, "unrecognized", scalar_name_of, scalar_from_name);
+    expect_names("residency", residencies, sizeof(residencies) / row_bytes, -1, "unrecognized", residency_name_of,
                  residency_from_name);
-    expect_names("traversal", traversals, sizeof(traversals) / row_bytes, -1, "unknown", traversal_name_of,
+    expect_names("host access", host_accesses, sizeof(host_accesses) / row_bytes, -1, "unrecognized",
+                 host_access_name_of, NULL);
+    expect_names("GPU vendor", gpu_vendors, sizeof(gpu_vendors) / row_bytes, -1, "unrecognized", gpu_vendor_name_of,
+                 NULL);
+    expect_names("geospatial relation", relations, sizeof(relations) / row_bytes, -1, "unrecognized", relation_name_of,
+                 NULL);
+    expect_names("traversal", traversals, sizeof(traversals) / row_bytes, -1, "unrecognized", traversal_name_of,
                  traversal_from_name);
-    expect_names("mood", moods, sizeof(moods) / row_bytes, -1, "unknown", mood_name_of, mood_from_name);
-    expect_names("refine verdict", verdicts, sizeof(verdicts) / row_bytes, -1, "unknown", verdict_name_of,
+    expect_names("mood", moods, sizeof(moods) / row_bytes, -1, "unrecognized", mood_name_of, mood_from_name);
+    expect_names("refine verdict", verdicts, sizeof(verdicts) / row_bytes, -1, "unrecognized", verdict_name_of,
                  verdict_from_name);
-    expect_names("phase", phases, sizeof(phases) / row_bytes, -1, "unknown", phase_name_of, phase_from_name);
+    expect_names("phase", phases, sizeof(phases) / row_bytes, -1, "unrecognized", phase_name_of, phase_from_name);
     usearch_bytes_view_t const bogus = text_view("bogus", 5);
     usearch_status_t status = usearch_status_success_k;
     usearch_residency_t residency = usearch_residency_ram_k;
@@ -5215,17 +5435,17 @@ void test_names_round_trip_through_the_library_and_refuse_strangers(void) {
     expect_at(status == usearch_status_success_k && residency == usearch_residency_ram_k &&
                   traversal == usearch_traversal_walk_k && mood == usearch_mood_parked_k,
               __FILE__, __LINE__, "A refused spelling leaves its output alone");
-    expect_names("CPU class", cpu_classes, sizeof(cpu_classes) / row_bytes, -1, "unknown", cpu_class_name_of,
+    expect_names("CPU class", cpu_classes, sizeof(cpu_classes) / row_bytes, -1, "unrecognized", cpu_class_name_of,
                  cpu_class_from_name);
-    expect_names("GPU class", gpu_classes, sizeof(gpu_classes) / row_bytes, -1, "unknown", gpu_class_name_of,
+    expect_names("GPU class", gpu_classes, sizeof(gpu_classes) / row_bytes, -1, "unrecognized", gpu_class_name_of,
                  gpu_class_from_name);
-    expect_names("NVMe class", nvme_classes, sizeof(nvme_classes) / row_bytes, -1, "unknown", nvme_class_name_of,
+    expect_names("NVMe class", nvme_classes, sizeof(nvme_classes) / row_bytes, -1, "unrecognized", nvme_class_name_of,
                  nvme_class_from_name);
-    expect_names("dense metric", dense_metrics, sizeof(dense_metrics) / row_bytes, -1, "unknown", dense_metric_name_of,
-                 dense_metric_from_name);
-    expect_names("sequence metric", sequence_metrics, sizeof(sequence_metrics) / row_bytes, -1, "unknown",
+    expect_names("dense metric", dense_metrics, sizeof(dense_metrics) / row_bytes, -1, "unrecognized",
+                 dense_metric_name_of, dense_metric_from_name);
+    expect_names("sequence metric", sequence_metrics, sizeof(sequence_metrics) / row_bytes, -1, "unrecognized",
                  sequence_metric_name_of, sequence_metric_from_name);
-    expect_names("shapes metric", shapes_metrics, sizeof(shapes_metrics) / row_bytes, -1, "unknown",
+    expect_names("shapes metric", shapes_metrics, sizeof(shapes_metrics) / row_bytes, -1, "unrecognized",
                  shapes_metric_name_of, shapes_metric_from_name);
     usearch_scalar_t scalar = usearch_scalar_f32_k;
     usearch_nvme_class_t nvme_class = usearch_nvme_class_posix_k;
@@ -5445,7 +5665,7 @@ void test_ceilings_and_fill(void) {
                                                               .threads = 1,
                                                               .nvme_class = usearch_nvme_class_posix_k});
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return;
-    usearch_executor_free(storage);
+    expect_(usearch_executor_free(storage) == usearch_status_success_k);
 }
 
 /** A deferred search lands what a blocking one does, though its descriptor died at submission; one
@@ -5478,7 +5698,7 @@ void test_deferred_search(void) {
     usearch_arena_free(deferred.arena);
     usearch_arena_free(blocking.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5501,7 +5721,7 @@ void test_deferred_polling(void) {
 
     usearch_arena_free(outputs.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5536,7 +5756,7 @@ void test_contended_from_another_thread(void) {
     usearch_arena_free(second.arena);
     usearch_arena_free(holding.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5563,7 +5783,7 @@ void test_drain_then_mood(void) {
 
     usearch_arena_free(outputs.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5584,7 +5804,7 @@ void test_free_waits_for_named_call(void) {
                   "A call a free waited for lands its matches");
 
     usearch_arena_free(outputs.arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5656,7 +5876,7 @@ void test_free_waits_for_call_without_executor(void) {
     usearch_arena_free(held.outputs.arena);
     usearch_arena_free(outer.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5699,7 +5919,7 @@ void test_deferred_holds_arena(void) {
 
     usearch_arena_free(outputs.arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(rows);
 }
 
@@ -5758,7 +5978,7 @@ char const* test_vram_parts_share_a_device(size_t const collection_size, size_t 
     usearch_dense_save(
         &(usearch_dense_save_t) {.index = index, .executor = executor, .outcome = &outcome, .path = path_view});
     if (!expect_at(!outcome.message, __FILE__, __LINE__, outcome.message)) return NULL;
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     usearch_dense_free(index);
 
     // An executor over the one named device drives every shard there, all on its one stream.
@@ -5807,7 +6027,7 @@ char const* test_vram_parts_share_a_device(size_t const collection_size, size_t 
 
     usearch_arena_free(arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     remove(path);
     for (int part = 1; part <= 3; ++part) {
         char part_path[64];
@@ -5895,7 +6115,7 @@ char const* test_vram_scan(size_t const collection_size, size_t const dimensions
 
     usearch_arena_free(arena);
     usearch_dense_free(index);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
     free(keys);
     free(data);
     return NULL;
@@ -6027,6 +6247,8 @@ void test_arrow_rows_and_keys(void) {
         return;
     expect_at(viewed_keys.data == keys.data && viewed_keys.stride == sizeof(usearch_key_t) && viewed_count == 3,
               __FILE__, __LINE__, "An import views the very keys an export named");
+    expect_at(usearch_arena_free(arena) == usearch_status_contended_k, __FILE__, __LINE__,
+              "An arena an exported array still reads is not freed");
     release_column(&schema, &array);
 
     usearch_keys_view_t const strided = {(usearch_key_t const*)bytes, 2 * sizeof(usearch_key_t)};
@@ -6038,8 +6260,9 @@ void test_arrow_rows_and_keys(void) {
               __FILE__, __LINE__, "An export takes the arena's own outputs alone");
 
     usearch_sequence_free(index);
-    usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_at(usearch_arena_free(arena) == usearch_status_success_k, __FILE__, __LINE__,
+              "Released and refused exports leave the arena free to go");
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 void test_arrow_refusals(void) {
@@ -6278,7 +6501,7 @@ void test_arrow_tapes(void) {
     usearch_shapes_free(shapes);
     usearch_sequence_free(index);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 void test_arrow_matches(void) {
@@ -6320,7 +6543,7 @@ void test_arrow_matches(void) {
 
     usearch_sequence_free(index);
     usearch_arena_free(arena);
-    usearch_executor_free(executor);
+    expect_(usearch_executor_free(executor) == usearch_status_success_k);
 }
 
 int main(int argc, char* argv[]) {
@@ -6385,6 +6608,15 @@ int main(int argc, char* argv[]) {
     }
     start_test_case("test_arenas");
     test_arenas(dimension_counts[0]);
+    finish_test_case(NULL);
+    start_test_case("test_executor_streams");
+    test_executor_streams();
+    finish_test_case(NULL);
+    start_test_case("test_arena_generation");
+    test_arena_generation(dimension_counts[0]);
+    finish_test_case(NULL);
+    start_test_case("test_executor_free_with_live_arena");
+    test_executor_free_with_live_arena();
     finish_test_case(NULL);
     start_test_case("test_walks_name_their_index");
     test_walks_name_their_index(dimension_counts[0]);

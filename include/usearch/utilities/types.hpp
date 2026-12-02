@@ -1927,6 +1927,11 @@ struct gpu_device_t {
 /** Devices one vendor's listing holds at most, so the process-wide listing needs no heap. */
 inline constexpr std::size_t gpu_devices_capacity_k = 64;
 
+/** The kernels the process loaded with one vendor's @p module_type_ on every device of that
+ *  vendor, which each vendor's device header specializes and the GPU runtime holds. */
+template <typename module_type_>
+struct kernel_tables;
+
 /** Whether this build holds @p kit_ 's body: every kit but a stub, which alone states
  *  @c compiled_k, as false. */
 template <typename kit_>
@@ -2372,11 +2377,11 @@ namespace util = utilities;
 template <>
 struct std::hash<unum::usearch::utilities::uuid128_t> {
     std::size_t operator()(unum::usearch::utilities::uuid128_t const& key) const noexcept {
-        namespace utilities = unum::usearch::utilities;
+        namespace util = unum::usearch::utilities;
         struct halves_t {
-            utilities::u64_t low, high;
+            util::u64_t low, high;
         };
         auto const halves = std::bit_cast<halves_t>(key);
-        return static_cast<std::size_t>(utilities::mix_bits(halves.low ^ utilities::mix_bits(halves.high)));
+        return static_cast<std::size_t>(util::mix_bits(halves.low ^ util::mix_bits(halves.high)));
     }
 };

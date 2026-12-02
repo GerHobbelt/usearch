@@ -14,6 +14,7 @@ Date: August 16, 2026
 
 import asyncio
 import contextlib
+import ctypes
 import gc
 import os
 import weakref
@@ -44,6 +45,7 @@ from base import (
 import numkong as nk
 from usearch import (
     Arena,
+    ArenaDescription,
     CancelledError,
     CapacityOverflowError,
     ConfigMismatchError,
@@ -51,6 +53,7 @@ from usearch import (
     CPUClass,
     Deferred,
     DeferredOn,
+    DeviceError,
     DenseIndex,
     DenseIndexDescription,
     DenseMetadata,
@@ -63,6 +66,8 @@ from usearch import (
     DenseVectors,
     Executor,
     GPUClass,
+    GPUVendor,
+    HostAccess,
     InvalidArgumentError,
     Key,
     Match,
@@ -87,6 +92,7 @@ from usearch import (
 )
 from usearch.eval import random_vectors, self_recall
 from usearch.keys import integers_to_keys, keys_to_integers
+from usearch.lib import _refuse_host_read
 
 # region Construction
 
@@ -303,23 +309,96 @@ def test_arena_is_made_by_an_executor_or_none():
     with Executor.for_ram(threads=1) as pool:
         assert isinstance(Arena(pool), Arena)
         assert isinstance(Arena(), Arena)
-        assert Arena(pool).describe() == (Residency.RAM, None) == Arena().describe()
+        assert Arena(pool).describe() == (Residency.RAM, None, None, None, HostAccess.READABLE) == Arena().describe()
     with pytest.raises(UninitializedError):
         Arena(pool)
     with pytest.raises(TypeError):
         Arena(2)
 
 
-@pytest.mark.parametrize(("arena", "failure"), [(None, InvalidArgumentError), (0, TypeError)])
-def test_output_verbs_require_an_arena(executor, arena, failure: type, seed: int):
-    """No output verb allocates on its own: the library refuses one handed no arena, and anything else is no arena."""
+@pytest.mark.parametrize(("host_access", "refused"), [(HostAccess.REFUSED, True), (HostAccess.READABLE, False)])
+def test_host_reads_follow_the_description(host_access: HostAccess, refused: bool):
+    """The host-read guard refuses device memory the host may not read and passes the rest, as the description says."""
+    description = ArenaDescription((Residency.VRAM, 0, GPUVendor.NVIDIA, 0, host_access))
+    if refused:
+        with pytest.raises(DeviceError):
+            _refuse_host_read(description)
+    else:
+        _refuse_host_read(description)
+
+
+def test_output_verbs_make_their_own_arena(executor, seed: int):
+    """A call naming no arena makes one its result owns, so that result outlives every later call."""
     index, vectors = build_index(8, 8, executor, seed=seed)
+    first = index.on(executor).search(vectors[:1], 1)
+    for _ in range(3):
+        index.on(executor).search(vectors[1:2], 1)
+    assert keys_to_integers(first.keys)[0, 0] == 0
+    assert keys_to_integers(index.search(vectors[:1], 1, None).keys)[0, 0] == 0
+    assert len(index.cursor().next(1)) == 1
     with pytest.raises(TypeError):
-        index.search(vectors[:1], 1)
-    with pytest.raises(failure):
-        index.search(vectors[:1], 1, arena)
-    with pytest.raises(failure):
-        index.cursor().next(1, arena)
+        index.search(vectors[:1], 1, 0)
+
+
+def test_reusing_an_arena_under_a_live_view_raises(executor, seed: int):
+    """A NumPy view pins its arena against the next call, while a copy leaves it free to reuse."""
+    index, vectors = build_index(8, 8, executor, seed=seed)
+    arena = Arena(executor)
+    viewed = np.asarray(index.on(executor).search(vectors[:1], 1, arena).distances)
+    with pytest.raises(ContendedError) as raised:
+        index.on(executor).search(vectors[1:2], 1, arena)
+    assert isinstance(raised.value, BufferError)
+    del viewed
+    copied = np.array(index.on(executor).search(vectors[:1], 1, arena).distances)
+    index.on(executor).search(vectors[1:2], 1, arena)
+    assert copied.shape == (1, 1)
+
+
+def test_a_result_of_a_rewound_arena_raises(executor, seed: int):
+    """A result made before its arena served a later call refuses every read rather than show that call's data."""
+    index, vectors = build_index(8, 8, executor, seed=seed)
+    arena = Arena(executor)
+    stale = index.on(executor).search(vectors[:1], 1, arena)
+    index.on(executor).search(vectors[1:2], 1, arena)
+    for read in (lambda: stale[0], lambda: stale.keys, lambda: stale.distances, lambda: stale.__arrow_c_array__()):
+        with pytest.raises(ValueError):
+            read()
+
+
+def test_a_deferred_call_answered_after_a_later_rewind_raises(executor, seed: int):
+    """A deferred call final but unanswered when a later call rewinds its arena answers `ValueError`, not that call's data."""
+    index, vectors = build_index(8, 8, executor, seed=seed)
+    arena = Arena(executor)
+    earlier = index.deferred(executor).search(vectors[:1], 1, arena)
+    while earlier.status is Status.DEFERRED:
+        pass
+    later = index.deferred(executor).search(vectors[1:2], 1, arena)
+    assert keys_to_integers(later.wait().keys)[0, 0] == 1
+    with pytest.raises(ValueError):
+        earlier.wait()
+
+
+def test_closing_an_executor_stops_its_verbs_and_keeps_results(seed: int):
+    """Leaving an executor's block, even on an exception, stops its verbs, and results over it stay readable."""
+    index, vectors = build_index(8, 8, Executor.for_ram(threads=1), seed=seed)
+    pool = Executor.for_ram(threads=1)
+    matches = index.on(pool).search(vectors[:1], 1)
+    assert pool.__exit__(None, None, None) is None
+    assert pool.__exit__(KeyError, KeyError(1), None) is None
+    assert keys_to_integers(matches.keys)[0, 0] == 0
+    with pytest.raises(UninitializedError):
+        index.on(pool)
+
+
+def test_a_deferred_call_naming_the_arena_makes_earlier_results_stale(executor, seed: int):
+    """A deferred call takes its arena as it is submitted, so an earlier result over the arena reads as stale at once."""
+    index, vectors = build_index(8, 8, executor, seed=seed)
+    arena = Arena(executor)
+    earlier = index.on(executor).search(vectors[:1], 1, arena)
+    pending = index.deferred(executor).search(vectors[1:2], 1, arena)
+    with pytest.raises(ValueError):
+        earlier[0]
+    assert keys_to_integers(pending.wait().keys)[0, 0] == 1
 
 
 # endregion Executors
@@ -879,6 +958,20 @@ def test_outputs_export_dlpack_in_place(executor, seed: int):
     assert tensor.ctypes.data == np.asarray(rows).ctypes.data
 
 
+@pytest.mark.parametrize("protocol", ["__dlpack__", "__arrow_c_array__", "__arrow_c_device_array__"])
+def test_arena_refuses_calls_while_an_export_lives(executor, protocol: str, seed: int):
+    """A live DLPack or Arrow export pins its arena: the next call on it raises `ContendedError` until it is released."""
+    index, _ = build_index(4, 8, executor, seed=seed)
+    arena = Arena(executor)
+    rows = index.on(executor).get(1, arena)
+    exported = getattr(rows, protocol)()
+    with pytest.raises(ContendedError):
+        index.on(executor).get(2, arena)
+    del exported
+    gc.collect()
+    assert len(index.on(executor).get(2, arena)) == 1
+
+
 class DLPackOnly:
     """Shows an array through DLPack alone, recording what each consumer asked the producer for."""
 
@@ -901,6 +994,47 @@ def test_inputs_arrive_through_dlpack(executor, seed: int):
     assert found[:, 0].tolist() == [0, 1]
     assert queries.requests
     assert all(requested["stream"] is None for requested in queries.requests)
+
+
+class DLPackRefused:
+    """Refuses DLPack as NumPy does a read-only array, leaving the array interface beside it."""
+
+    def __init__(self, array: npt.NDArray[np.float32]) -> None:
+        self.__array_interface__ = array.__array_interface__
+        self.array = array
+
+    def __dlpack__(self, **requested):
+        raise BufferError("refused")
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return (1, 0)
+
+
+def test_a_refused_dlpack_falls_back_to_buffers(executor, seed: int):
+    """A producer refusing DLPack with `BufferError` still reaches the index through its array interface."""
+    index, vectors = build_index(16, 8, executor, seed=seed)
+    found = keys_to_integers(index.on(executor).search(DLPackRefused(vectors[:2]), 1).keys)
+    assert found[:, 0].tolist() == [0, 1]
+
+
+def test_dlpack_exports_check_the_stream(executor, seed: int):
+    """Host outputs take no stream but None or -1, as the standard asks, and versioned capsules name their version."""
+    index, _ = build_index(4, 8, executor, seed=seed)
+    rows = index.on(executor).get(1)
+    assert np.array_equal(np.from_dlpack(rows), np.asarray(rows))
+    rows.__dlpack__(stream=None)
+    rows.__dlpack__(stream=-1)
+    with pytest.raises(ValueError):
+        rows.__dlpack__(stream=1)
+    with pytest.raises(TypeError):
+        rows.__dlpack__(stream="default")
+    with pytest.raises(TypeError):
+        rows.__dlpack__(stream=True)
+    assert not hasattr(rows, "__cuda_array_interface__")
+    capsule = rows.__dlpack__(max_version=(1, 0))
+    is_capsule_named = ctypes.pythonapi.PyCapsule_IsValid
+    is_capsule_named.argtypes, is_capsule_named.restype = [ctypes.py_object, ctypes.c_char_p], ctypes.c_int
+    assert is_capsule_named(capsule, b"dltensor_versioned") == 1
 
 
 def test_duplicate_keys_stack(executor, seed: int):

@@ -1098,7 +1098,9 @@ typedef struct usearch_ram_options_t {
 typedef struct usearch_vram_options_t {
 
     /** USearch device ordinals to place shards on, NVIDIA devices first, then AMD, then Apple, as
-     *  @c usearch_gpu_devices lists them, read only during the call; @c NULL picks device zero. */
+     *  @c usearch_gpu_devices lists them, read only during the call. @c NULL places an index on
+     *  device zero, while an executor takes every listed device of the first vendor with a known
+     *  class, each of a known class itself. */
     int32_t const* devices;
 
     /** Number of entries in @c devices; zero derives. */
@@ -1365,31 +1367,43 @@ typedef struct usearch_executor_for_vram_t {
      *  the call returns. */
     usearch_vram_options_t vram;
 
-    /** The @b optional CUDA streams of the caller, one per device in @c vram order, which are not
-     *  wired yet; @c NULL lets the executor open its own. */
+    /** The @b optional streams to adopt, one per entry of @c vram.devices and on that device, an
+     *  @c id<MTLCommandQueue> on Apple. On success a CUDA or HIP stream becomes the executor's,
+     *  which synchronizes and destroys it in @c usearch_executor_free; a Metal queue is retained,
+     *  the executor releasing its own reference there while the caller keeps and releases theirs.
+     *  On failure every stream stays the caller's as it was. @c NULL has the executor open its
+     *  own; default streams are refused. */
     void* const* streams;
 
     /** The @b optional ceiling on each stream's run, which every call's scratch and outputs carve
      *  from, past which a call reports @c usearch_status_out_of_memory_k; zero lets the run grow as
-     *  the geometry asks. */
+     *  the geometry asks. It holds per device, so N devices hold up to N times it. */
     size_t scratch_limit;
 } usearch_executor_for_vram_t;
 
 /**
- *  @brief Opens one submission stream on every distinct device @c vram names, which it destroys
- *      when freed, all of them driven by whichever host thread submits.
+ *  @brief Opens or adopts one submission stream on every distinct device @c vram names, which it
+ *      destroys when freed, all of them driven by whichever host thread submits.
  *
  *  One stream per device is the whole design: every shard on a device queues on its stream in
  *  order, a single host thread keeps every device fed, and adding host threads would buy nothing,
  *  since the work has already left for the accelerator by the time one of them would return. A
  *  GPU executor never changes process-wide device flags.
  *
+ *  Every caller stream is checked against its device before any is adopted, so a refused creation
+ *  leaves all of them the caller's. A CUDA stream must sit on its device's primary context, which
+ *  the runtime API creates streams on. A stream under CUDA graph capture can't be waited on from
+ *  the host, so a call on it fails with @c usearch_status_device_k. Each call leaves the primary
+ *  context of the last device it drove current on the calling thread, as @c cuCtxSetCurrent does.
+ *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes.
- *  - @c usearch_status_unsupported_k Caller @c streams: the executor drives only its own.
- *  - @c usearch_status_device_k An ordinal past the listing, no device named, or a device refused
+ *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes, a null or
+ *    default stream, which no executor can destroy, a device named twice beside @c streams, or
+ *    @c streams beside no named device at all.
+ *  - @c usearch_status_device_k An ordinal past the listing, no device listed, or a device refused
  *    its stream.
- *  - @c usearch_status_config_mismatch_k Devices of more than one vendor.
+ *  - @c usearch_status_config_mismatch_k Devices of more than one vendor, or a stream on another
+ *    device than its entry names.
  */
 USEARCH_EXPORT void usearch_executor_for_vram(usearch_executor_for_vram_t* arguments);
 
@@ -1547,10 +1561,110 @@ typedef struct usearch_executor_drain_t {
  *  @c usearch_status_contended_k from a callback of the call it would wait on. */
 USEARCH_EXPORT void usearch_executor_drain(usearch_executor_drain_t* arguments);
 
+/** The arguments of @c usearch_executor_stream. */
+typedef struct usearch_executor_stream_t {
+
+    /** The GPU executor whose stream to name. */
+    usearch_executor_t executor;
+
+    /** The stream's position in the executor, in the order its devices were named. */
+    size_t position;
+
+    /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
+    usearch_outcome_t* outcome;
+
+    /** Output for the native handle: a @c CUstream, @c hipStream_t or @c id<MTLCommandQueue>, or
+     *  @c NULL for the null legacy stream. */
+    void** stream;
+} usearch_executor_stream_t;
+
+/**
+ *  @brief Names the native stream at @c position, so a foreign producer or consumer orders its
+ *      work against the calls the executor runs there.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_unsupported_k A RAM or NVMe executor, which drives no stream.
+ *  - @c usearch_status_invalid_argument_k A @c NULL executor or output, or a position past
+ *    every stream the executor drives.
+ */
+USEARCH_EXPORT void usearch_executor_stream(usearch_executor_stream_t* arguments);
+
+/** The arguments of @c usearch_executor_follow. */
+typedef struct usearch_executor_follow_t {
+
+    /** The GPU executor whose stream waits. */
+    usearch_executor_t executor;
+
+    /** The waiting stream's position in the executor. */
+    size_t position;
+
+    /** A pointer to a foreign @c CUevent or @c hipEvent_t, exactly as an Arrow device array's
+     *  @c sync_event holds it, or @c NULL when @c stream is set. */
+    void* event;
+
+    /** A foreign @c CUstream or @c hipStream_t whose queued work to wait for, as the CUDA Array
+     *  Interface names it, or @c NULL when @c event is set. */
+    void* stream;
+
+    /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
+    usearch_outcome_t* outcome;
+} usearch_executor_follow_t;
+
+/**
+ *  @brief Queues on the stream at @c position a wait for a foreign producer, so the next call
+ *      reads its memory only once it is written; the host never waits.
+ *
+ *  Takes the executor's claim for its duration, as a call does. A foreign event may come from any
+ *  device; a foreign stream must sit on the waiting stream's device, since the wait marks it with
+ *  that stream's own event.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_contended_k A call holds the executor.
+ *  - @c usearch_status_config_mismatch_k A foreign stream on another device.
+ *  - @c usearch_status_unsupported_k A RAM, NVMe or Metal executor.
+ *  - @c usearch_status_invalid_argument_k Neither or both of @c event and @c stream, a @c NULL
+ *    executor, or a position past the executor's streams.
+ *  - @c usearch_status_device_k The driver refused the wait.
+ */
+USEARCH_EXPORT void usearch_executor_follow(usearch_executor_follow_t* arguments);
+
+/** The arguments of @c usearch_executor_accepts. */
+typedef struct usearch_executor_accepts_t {
+
+    /** The GPU executor whose stream to compare against. */
+    usearch_executor_t executor;
+
+    /** The compared stream's position in the executor. */
+    size_t position;
+
+    /** The foreign @c CUstream or @c hipStream_t a consumer names. */
+    void* stream;
+
+    /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
+    usearch_outcome_t* outcome;
+} usearch_executor_accepts_t;
+
+/**
+ *  @brief Checks that a foreign stream sits on the same device as the stream at @c position, as a
+ *      DLPack export checks the @c stream its consumer passes.
+ *
+ *  The null, legacy and per-thread handles, 0, 1 and 2, name the default streams of the current
+ *  device, which a consumer means as this one's, so they are accepted.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_config_mismatch_k The foreign stream sits on another device.
+ *  - @c usearch_status_unsupported_k A RAM, NVMe or Metal executor.
+ *  - @c usearch_status_invalid_argument_k A @c NULL executor, or a position past the executor's
+ *    streams.
+ *  - @c usearch_status_device_k The driver could not name the foreign stream's device.
+ */
+USEARCH_EXPORT void usearch_executor_accepts(usearch_executor_accepts_t* arguments);
+
 /** Waits until no call holds the executor and its devices finished their work, releases its
- *  scratch, and frees the executor; @c NULL is safe, and it cannot fail, so it takes no
- *  outcome. Every arena it made must be freed first. */
-USEARCH_EXPORT void usearch_executor_free(usearch_executor_t executor);
+ *  scratch, and frees the executor; @c NULL is safe. Answers @c usearch_status_contended_k and
+ *  frees nothing while an arena made with it lives, as @c usearch_arena_free does while an export
+ *  is open. A thread must not free an executor another thread still submits to. */
+USEARCH_EXPORT usearch_status_t usearch_executor_free(usearch_executor_t executor);
 
 /**
  *  @brief Memory the library writes every output whose length scales with a call into, reused
@@ -1604,24 +1718,86 @@ typedef struct usearch_arena_init_t {
 USEARCH_EXPORT void usearch_arena_init(usearch_arena_init_t* arguments);
 
 /**
- *  @brief Frees the arena and every output in it; @c NULL is safe, and it cannot fail, so takes no
- *      outcome.
- *  @param[in,out] arena The arena to be freed; invalid afterwards.
+ *  @brief Frees the arena and every output in it, unless a consumer still holds an export of them;
+ *      @c NULL is safe.
+ *  @param[in,out] arena The arena to be freed; invalid afterwards, unless the free was refused.
  *
  *  Waits out every executor call naming the handle; never call it from their callbacks.
  *  Free a GPU arena once the caller's own device work on its outputs has finished, keeping the
  *  rule @ref usearch_arena_t notes.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_contended_k An export of the arena's outputs is open, so nothing was freed;
+ *    free it again once @ref usearch_arena_export_close closed the last one.
  */
-USEARCH_EXPORT void usearch_arena_free(usearch_arena_t arena);
+USEARCH_EXPORT usearch_status_t usearch_arena_free(usearch_arena_t arena);
 
-/** Where an arena's outputs live. */
+/**
+ *  @brief Counts one more live export of the outputs @p arena holds now, which a binding opens when
+ *      it hands a view of them to a consumer, so no call rewinds them and no free frees them.
+ *
+ *  While any export is open, every call naming the arena answers @c usearch_status_contended_k
+ *  before it claims its executor, and @ref usearch_arena_free frees nothing; a describe still
+ *  answers. Close each export once, from the view's deleter or release callback.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_contended_k A call holds the arena, so its outputs are not final yet.
+ *  - @c usearch_status_invalid_argument_k A @c NULL arena.
+ *  - @c usearch_status_overflow_k The arena already counts @c UINT32_MAX exports.
+ */
+USEARCH_EXPORT usearch_status_t usearch_arena_export_open(usearch_arena_t arena);
+
+/** Ends one export @ref usearch_arena_export_open counted, from any thread and in any order; a
+ *  @c NULL arena or one counting none is left alone. */
+USEARCH_EXPORT void usearch_arena_export_close(usearch_arena_t arena);
+
+/** The arena's generation: every successful call naming the arena advances it exactly once, when
+ *  it takes the arena and finds no export open, before it writes. An output made under @c g is
+ *  current while this answers @c g. @c NULL answers 0. */
+USEARCH_EXPORT uint64_t usearch_arena_generation(usearch_arena_t arena);
+
+/** Whether host code may read an arena's pages. */
+typedef enum usearch_host_access_t {
+
+    /** Host code must not read the pages: CUDA or HIP device memory. */
+    usearch_host_access_refused_k = 0,
+
+    /** Host code may read the pages: host, page-locked, managed and Apple's shared memory. */
+    usearch_host_access_readable_k = 1,
+} usearch_host_access_t;
+
+/**
+ *  @brief Where an arena's outputs live, and whether host code may read them.
+ *
+ *  The device type an export reports derives from these fields alone, here and nowhere else:
+ *  - @c usearch_residency_vram_k with @c usearch_host_access_refused_k is device memory:
+ *    @c kDLCUDA or @c kDLROCM, @c ARROW_DEVICE_CUDA or @c ARROW_DEVICE_ROCM;
+ *  - @c usearch_residency_vram_k with @c usearch_host_access_readable_k is managed memory on
+ *    NVIDIA, @c kDLCUDAManaged and @c ARROW_DEVICE_CUDA_MANAGED, and shared memory on Apple,
+ *    @c kDLMetal and @c ARROW_DEVICE_METAL;
+ *  - @c usearch_residency_ram_k with a @c device of 0 or more is page-locked for that device:
+ *    @c kDLCUDAHost or @c kDLROCMHost, @c ARROW_DEVICE_CUDA_HOST or @c ARROW_DEVICE_ROCM_HOST;
+ *  - @c usearch_residency_ram_k with a @c device of -1 is plain host memory: @c kDLCPU and
+ *    @c ARROW_DEVICE_CPU.
+ *
+ *  The CUDA Array Interface covers NVIDIA device and managed memory only.
+ */
 typedef struct usearch_arena_description_t {
 
     /** RAM for host pages, VRAM for one device's memory. */
     usearch_residency_t residency;
 
-    /** The device's position in @c usearch_gpu_devices, on VRAM; 0 for host pages. */
-    size_t device;
+    /** The device's position in @c usearch_gpu_devices, or -1 for host pages. */
+    int32_t device;
+
+    /** The device's vendor, as @c usearch_gpu_devices reports it; unknown for host pages. */
+    usearch_gpu_vendor_t vendor;
+
+    /** The vendor's own number for the device, or -1 for host pages. */
+    int32_t vendor_ordinal;
+
+    /** Whether host code may read the pages. */
+    usearch_host_access_t host_access;
 } usearch_arena_description_t;
 
 /** The arguments of @c usearch_arena_describe. */
@@ -1671,6 +1847,9 @@ USEARCH_EXPORT char const* usearch_residency_name(usearch_residency_t residency)
 /** Reads a residency back into @p residency, or fails with @c usearch_status_invalid_argument_k. */
 USEARCH_EXPORT usearch_status_t usearch_residency_from_name(usearch_bytes_view_t name, usearch_residency_t* residency);
 
+/** The canonical spelling of a host access: @c usearch_host_access_refused_k spells "refused". */
+USEARCH_EXPORT char const* usearch_host_access_name(usearch_host_access_t host_access);
+
 /** The canonical spelling of a traversal, as @c usearch_traversal_scan_k spells "scan". */
 USEARCH_EXPORT char const* usearch_traversal_name(usearch_traversal_t traversal);
 
@@ -1719,6 +1898,9 @@ USEARCH_EXPORT char const* usearch_gpu_class_name(usearch_gpu_class_t gpu_class)
 
 /** Reads a GPU class back into @p gpu_class, or fails with @c usearch_status_invalid_argument_k. */
 USEARCH_EXPORT usearch_status_t usearch_gpu_class_from_name(usearch_bytes_view_t name, usearch_gpu_class_t* gpu_class);
+
+/** The canonical spelling of a GPU vendor, as @c usearch_gpu_vendor_nvidia_k spells "nvidia". */
+USEARCH_EXPORT char const* usearch_gpu_vendor_name(usearch_gpu_vendor_t vendor);
 
 /** The canonical spelling of an NVMe class, as the I/O engine ladder names its rungs. */
 USEARCH_EXPORT char const* usearch_nvme_class_name(usearch_nvme_class_t nvme_class);

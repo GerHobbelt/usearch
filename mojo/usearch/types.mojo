@@ -1006,6 +1006,9 @@ struct Matches[origin: MutOrigin](Movable, Sized):
     var queries: Int
     """Queries the call answered."""
 
+    var viewing: ArenaRead
+    """The arena the result reads and the generation the call that wrote it brought it to."""
+
     def __len__(self) -> Int:
         """The queries the call answered.
 
@@ -1014,7 +1017,7 @@ struct Matches[origin: MutOrigin](Movable, Sized):
         """
         return self.queries
 
-    def query_keys(ref self, query: Int) -> Span[Key, origin_of(self)]:
+    def query_keys(ref self, query: Int) raises Error -> Span[Key, origin_of(self)]:
         """One query's keys, nearest first, trimmed to the matches that query found.
 
         Args:
@@ -1023,10 +1026,13 @@ struct Matches[origin: MutOrigin](Movable, Sized):
         Returns:
             The keys, viewed from the arena this result reads.
         """
+        self.viewing.open("Matches.query_keys")
         var start = self.view.keys + query * Int(self.view.columns) * size_of[Key]()
-        return _in_arena[Key, origin_of(self)](start, self._found(query))
+        var viewed = _in_arena[Key, origin_of(self)](start, self._found(query))
+        self.viewing.close()
+        return viewed
 
-    def query_distances(ref self, query: Int) -> Span[Distance, origin_of(self)]:
+    def query_distances(ref self, query: Int) raises Error -> Span[Distance, origin_of(self)]:
         """One query's scores, paired positionally with `query_keys`.
 
         Args:
@@ -1035,8 +1041,11 @@ struct Matches[origin: MutOrigin](Movable, Sized):
         Returns:
             The scores, viewed from the arena this result reads.
         """
+        self.viewing.open("Matches.query_distances")
         var start = self.view.scores + query * Int(self.view.columns) * size_of[Distance]()
-        return _in_arena[Distance, origin_of(self)](start, self._found(query))
+        var viewed = _in_arena[Distance, origin_of(self)](start, self._found(query))
+        self.viewing.close()
+        return viewed
 
     def _found(self, query: Int) -> Int:
         """The matches written for one query; a pull with nothing to report left the counts null."""
@@ -1065,7 +1074,13 @@ comptime Verb[Arguments: AnyType] = def(Pointer[Arguments, MutAnyOrigin]) thin a
 """Every struct verb: one argument structure named after it, its outputs written through its pointers."""
 
 comptime Release = def(Address) thin abi("C") -> None
-"""The positional `_free` family - executors, arenas, indexes, cursors, streams; `NULL` is safe."""
+"""The positional `_free` family - executors, indexes, cursors, streams; `NULL` is safe."""
+
+comptime StatusRelease = def(Address) thin abi("C") -> c_int
+"""The arena and executor `_free`: `contended`, with nothing freed, while an export is open or an arena lives."""
+
+comptime ArenaGeneration = def(Address) thin abi("C") -> UInt64
+"""`usearch_arena_generation`: the calls the engine took on an arena, advanced once by each that names it."""
 
 comptime OutcomeStatus = def(Pointer[Outcome, MutAnyOrigin]) thin abi("C") -> c_int
 """`usearch_outcome_wait` and `usearch_outcome_status`: an outcome's status, the first once it is final."""
@@ -1360,9 +1375,10 @@ struct Executor:
 
         The loader reference is surrendered only after the call: reading the entry point is the
         last use of `library`, so without the trailing move Mojo drops the last reference - and
-        `dlclose`s the engine - between the load and the branch to it.
+        `dlclose`s the engine - between the load and the branch to it. Every arena's origin holds the executor, so none lives here
+        and the status is dropped.
         """
-        self.library.symbols().executor_free(self.address)
+        _ = self.library.symbols().executor_free(self.address)
         _ = self.library^
 
     @staticmethod
@@ -1547,13 +1563,56 @@ struct ArenaInitArguments(ImplicitlyCopyable):
 
 
 @fieldwise_init
+struct HostAccess(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """Whether host code may read an arena's outputs - `usearch_host_access_t`."""
+
+    var code: c_int
+    """The raw `usearch_host_access_t` value the ABI exchanges."""
+    comptime REFUSED = Self(0)
+    """Host code must not read the pages."""
+    comptime READABLE = Self(1)
+    """Host, pinned, managed and Apple's shared memory."""
+
+
+@fieldwise_init
+struct GPUVendor(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
+    """The vendor whose runtime drives a GPU - `usearch_gpu_vendor_t`."""
+
+    var code: c_int
+    """The raw `usearch_gpu_vendor_t` value the ABI exchanges."""
+    comptime UNKNOWN = Self(0)
+    """No vendor, as host pages report."""
+    comptime NVIDIA = Self(1)
+    """NVIDIA, through the CUDA driver."""
+    comptime AMD = Self(2)
+    """AMD, through the HIP runtime."""
+    comptime APPLE = Self(3)
+    """Apple, through Metal."""
+
+
+@fieldwise_init
 struct ArenaDescription(ImplicitlyCopyable):
     """`usearch_arena_description_t`: where an arena's outputs live."""
 
     var residency: Residency
     """`RAM` for host pages, `VRAM` for one device's memory."""
-    var device: c_size_t
-    """The device ordinal, as `Executor.for_vram` takes it, on `VRAM`; 0 for host pages."""
+    var device: Int32
+    """The position in `usearch_gpu_devices`, as `Executor.for_vram` takes it, or -1 for host pages."""
+    var vendor: GPUVendor
+    """Which vendor's memory it is, `UNKNOWN` for host pages."""
+    var vendor_ordinal: Int32
+    """The vendor's own device number, which Arrow and DLPack name, or -1 for host pages."""
+    var host_access: HostAccess
+    """Whether host code may read the pages: host, pinned, managed and Apple's shared memory."""
+
+    def host(self) raises Error:
+        """Succeeds when host code may read the outputs.
+
+        Raises:
+            `Error` with `Status.DEVICE` when only the device may read them.
+        """
+        if self.host_access != HostAccess.READABLE:
+            raise Error(Status.DEVICE, "the outputs are memory the host may not read")
 
 
 @fieldwise_init
@@ -1582,6 +1641,25 @@ def _arena_init(library: Library, executor: Address) raises Error -> Address:
     return created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
 
 
+def _arena_describe(library: Library, arena: Address) raises Error -> ArenaDescription:
+    """Where an arena's outputs live, as the executor that made it decided. Calls `usearch_arena_describe`."""
+    var description = stack_allocation[1, ArenaDescription]()
+    description[unsafe_offset=0] = ArenaDescription(
+        Residency.RAM, Int32(-1), GPUVendor.UNKNOWN, Int32(-1), HostAccess.READABLE
+    )
+    var outcome = stack_allocation[1, Outcome]()
+    outcome[unsafe_offset=0] = Outcome()
+    var arguments = stack_allocation[1, ArenaDescribeArguments]()
+    arguments[unsafe_offset=0] = ArenaDescribeArguments(
+        arena,
+        outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+        description.unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    library.symbols().arena_describe(arguments.unsafe_origin_cast[MutAnyOrigin]())
+    library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "usearch_arena_describe")
+    return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
+
+
 struct Arena[origin: ImmOrigin]:
     """The memory every output whose length scales with a call lands in - `usearch_arena_t`, freed
     when it goes out of scope.
@@ -1595,9 +1673,10 @@ struct Arena[origin: ImmOrigin]:
     Every verb takes it as its last required argument, deferred ones too, and the result views it
     in turn, so the arena outlives both; a failed call leaves it valid.
 
-    A result reads the arena in place until its next call rewinds it, and `describe` says where that
-    memory lives, which a caller checks before reading a VRAM arena's results on the host. A VRAM
-    arena serves only calls on the executor that made it. An arena never outlives that executor: its
+    A result reads the arena in place until its next call rewinds it, and every result here is a
+    host view, so an executor whose memory the host may not read makes no arena: the constructor
+    refuses it as `Status.DEVICE`, and Apple's shared memory passes. A VRAM arena serves only calls
+    on the executor that made it. An arena never outlives that executor: its
     origin holds it, so Mojo frees the arena first.
 
     Parameters:
@@ -1630,9 +1709,15 @@ struct Arena[origin: ImmOrigin]:
             executor: The executor whose calls it serves, held until the arena is freed.
 
         Raises:
-            `Error` if the engine cannot allocate the handle.
+            `Error` if the engine cannot allocate the handle, or with `Status.DEVICE` when the host may
+            not read the executor's memory.
         """
         var address = _arena_init(executor.library, executor.address)
+        try:
+            _arena_describe(executor.library, address).host()
+        except error:
+            _ = executor.library.symbols().arena_free(address)
+            raise error
         self._library = executor.library
         self._address = address
 
@@ -1640,32 +1725,22 @@ struct Arena[origin: ImmOrigin]:
         """Frees the arena and every output in it. Calls `usearch_arena_free`.
 
         The loader reference is surrendered only after the call, for the reason `Executor` records.
+        The free refuses only while an Arrow export of the outputs is open, and no Mojo view opens
+        one, so its status is dropped.
         """
-        self._library.symbols().arena_free(self._address)
+        _ = self._library.symbols().arena_free(self._address)
         _ = self._library^
 
     def describe(self) raises Error -> ArenaDescription:
         """Where its outputs live, as the executor that made it decided. Calls `usearch_arena_describe`.
 
         Returns:
-            `VRAM` and the device for device memory, which the host cannot read, and `RAM` otherwise.
+            The residency, the device and its vendor for GPU memory, and whether the host may read it.
 
         Raises:
             `Error` if the engine refuses the query.
         """
-        var description = stack_allocation[1, ArenaDescription]()
-        description[unsafe_offset=0] = ArenaDescription(Residency.RAM, c_size_t(0))
-        var outcome = stack_allocation[1, Outcome]()
-        outcome[unsafe_offset=0] = Outcome()
-        var arguments = stack_allocation[1, ArenaDescribeArguments]()
-        arguments[unsafe_offset=0] = ArenaDescribeArguments(
-            self._address,
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-            description.unsafe_origin_cast[MutUntrackedOrigin](),
-        )
-        self._library.symbols().arena_describe(arguments.unsafe_origin_cast[MutAnyOrigin]())
-        self._library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "usearch_arena_describe")
-        return description.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
+        return _arena_describe(self._library, self._address)
 
 
 def _in_arena[T: Copyable, origin: Origin](address: Address, length: Int) -> Span[T, origin]:
@@ -1688,13 +1763,19 @@ struct Monolith[origin: MutOrigin](Movable):
     var length: Int
     """Bytes the monolith spans."""
 
-    def bytes(ref self) -> Span[UInt8, origin_of(self)]:
+    var viewing: ArenaRead
+    """The arena the result reads and the generation the call that wrote it brought it to."""
+
+    def bytes(ref self) raises Error -> Span[UInt8, origin_of(self)]:
         """The monolith, viewed from the arena this result reads.
 
         Returns:
             The bytes, valid until the arena's next call.
         """
-        return _in_arena[UInt8, origin_of(self)](self.data, self.length)
+        self.viewing.open("Monolith.bytes")
+        var viewed = _in_arena[UInt8, origin_of(self)](self.data, self.length)
+        self.viewing.close()
+        return viewed
 
 
 # endregion Arenas
@@ -1734,6 +1815,41 @@ struct CallHead(ImplicitlyCopyable):
     var completion: Completion
 
 
+@fieldwise_init
+struct ArenaRead(ImplicitlyCopyable):
+    """The arena a result reads, and the generation the call that wrote it brought the arena to."""
+
+    var library: Library
+    """The loaded engine, held so a read can still reach the arena's export count."""
+    var address: Address
+    """The `usearch_arena_t` the call wrote into; null for a call that named none."""
+    var generation: Int
+    """The arena's generation once the call took it, which a later call advances."""
+
+    @staticmethod
+    def stamp(library: Library, address: Address) -> Self:
+        """Names the arena a call took, at the generation it brought it to."""
+        if address == NULL_ADDRESS:
+            return Self(library, address, 0)
+        return Self(library, address, Int(library.symbols().arena_generation(address)))
+
+    def open(self, detail: StaticString) raises Error:
+        """Opens an export on the arena, so no call takes it until `close`, refusing a result a later call
+        rewound, or one a call holds the arena for, as `CONTENDED`."""
+        if self.address == NULL_ADDRESS:
+            return
+        if self.library.symbols().arena_export_open(self.address) != 0:
+            raise Error(Status.CONTENDED, detail)
+        if Int(self.library.symbols().arena_generation(self.address)) != self.generation:
+            self.library.symbols().arena_export_close(self.address)
+            raise Error(Status.CONTENDED, detail)
+
+    def close(self):
+        """Closes the export `open` opened."""
+        if self.address != NULL_ADDRESS:
+            self.library.symbols().arena_export_close(self.address)
+
+
 trait Call(Deinitable, Movable):
     """One verb crossing into the engine: what it passes until final, and how its outputs become a result.
 
@@ -1764,7 +1880,11 @@ trait Call(Deinitable, Movable):
         the call as `SHAPE_MISMATCH` otherwise, as only it sees both lengths."""
         return True
 
-    def conclude(deinit self, outputs: Self.Outputs) -> Self.Result:
+    def arena_handle(self) -> Address:
+        """The `usearch_arena_t` the call writes into, which stamps its result; null for a call with none."""
+        return NULL_ADDRESS
+
+    def conclude(deinit self, outputs: Self.Outputs, viewing: ArenaRead) -> Self.Result:
         """Adopts what the final call wrote, success or not, and builds the result around its arena."""
         ...
 
@@ -1801,7 +1921,8 @@ def _block[C: Call](library: Library, var call: C, index: Address, executor: Add
         Pointer(to=mutable_slots[unsafe_offset=0].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
     )
     var written = mutable_slots[unsafe_offset=0]
-    var result = call^.conclude(written.outputs)
+    var viewing = ArenaRead.stamp(library, call.arena_handle())
+    var result = call^.conclude(written.outputs, viewing)
     library._check(written.outcome, C.symbol)
     return result^
 
@@ -1836,6 +1957,8 @@ struct Deferred[C: Call, origin: ImmOrigin]:
     """The result, once a wait found the call succeeded."""
     var failure: Optional[Error]
     """The failure, once a wait found the call failed."""
+    var viewing: ArenaRead
+    """The arena the call took and the generation it brought it to, which its result reads."""
 
     def __init__(out self, library: Library, var call: Self.C, index: Address, executor: Address):
         """Submits `call` deferred, on the receiver's executor."""
@@ -1844,6 +1967,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
         self.call = call^
         self.answer = None
         self.failure = None
+        self.viewing = ArenaRead(library, NULL_ADDRESS, 0)
         var slots = self._slots()
         _submit(
             self.library,
@@ -1856,6 +1980,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             ),
             Pointer(to=slots[].outputs).unsafe_origin_cast[MutUntrackedOrigin](),
         )
+        self.viewing = ArenaRead.stamp(self.library, self.call.value().arena_handle())
 
     def __deinit__(deinit self):
         """Waits until the call is final, then frees what it passed. Calls `usearch_outcome_wait`."""
@@ -1864,7 +1989,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
                 unsafe_from_address=Int(Pointer(to=self.slots))
             )
             _ = self.library.symbols().outcome_wait(Pointer(to=slots[].outcome))
-            _ = self.call.take().conclude(slots[].outputs)
+            _ = self.call.take().conclude(slots[].outputs, self.viewing)
         _ = self.library^
 
     def _slots(self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
@@ -1889,7 +2014,7 @@ struct Deferred[C: Call, origin: ImmOrigin]:
             var slots = self._slots()
             _ = self.library.symbols().outcome_wait(Pointer(to=slots[].outcome))
             var written = slots[]
-            var result = self.call.take().conclude(written.outputs)
+            var result = self.call.take().conclude(written.outputs, self.viewing)
             if written.outcome.status == c_int(0):
                 self.answer = result^
             else:

@@ -13,6 +13,7 @@
  */
 #pragma once
 
+#include <cassert> // `assert`
 #include <cstddef> // `std::size_t`, `std::ptrdiff_t`
 #include <cstdint> // `std::uint8_t`, `std::uint16_t`, `std::uint32_t`, `std::uint64_t`, `std::int8_t`, `std::int32_t`
 
@@ -467,6 +468,7 @@ struct tape_entries {
 
     /** The values of the entry at @p position, below @c written. */
     std::span<element_type_ const> entry(std::size_t position) const noexcept {
+        assert(position < written && "The entry lies past what the call wrote");
         std::size_t const begin = offset_(position), end = offset_(position + 1);
         element_type_ const* first = static_cast<element_type_ const*>(view.data);
         return {first + begin * lanes_, (end - begin) * lanes_};
@@ -602,9 +604,16 @@ class predicate_t {
 
 #pragma region Executors and Arenas
 
+/** Frees @p executor as its owner dies, which every arena made with it refuses while it lives;
+ *  declaring the executor before its arenas destroys them first. */
+inline void free_executor(usearch_executor_t executor) noexcept {
+    [[maybe_unused]] usearch_status_t const freed = usearch_executor_free(executor);
+    assert(freed == usearch_status_success_k && "Every arena made with the executor dies before it");
+}
+
 /** Owns one executor; an empty one runs every call on the caller's own thread. */
 class executor_t {
-    owner<usearch_executor_t, usearch_executor_free> owner_;
+    owner<usearch_executor_t, free_executor> owner_;
 
   public:
     usearch_executor_t handle() const noexcept { return owner_.handle(); }
@@ -618,8 +627,9 @@ class executor_t {
         return opened_<executor_t>(usearch_executor_for_ram, arguments, &usearch_executor_for_ram_t::executor);
     }
 
-    /** Opens one non-blocking stream on every distinct device @p arguments names, created with the
-     *  executor and destroyed with it; caller @c streams answer @c status_code_t::unsupported_k. */
+    /** Opens or adopts one non-blocking stream on every distinct device @p arguments names: CUDA
+     *  and HIP streams die with the executor, Metal queues are retained and the executor releases
+     *  its own reference, and caller @c streams stay the caller's when creation fails. */
     static expected<executor_t> for_vram(usearch_executor_for_vram_t arguments = {}) noexcept {
         return opened_<executor_t>(usearch_executor_for_vram, arguments, &usearch_executor_for_vram_t::executor);
     }
@@ -660,9 +670,16 @@ expected<owner_type_> opened_(void (*verb)(arguments_type_*), arguments_type_ ar
     return opened_<owner_type_>(verb, arguments, field, executor);
 }
 
-/** Owns one arena; every call writing outputs into it rewinds it first. */
+/** Frees @p arena as its owner dies, which an open export of its outputs refuses, leaving it to the
+ *  export's holder, who closes every export before the owner dies. */
+inline void free_arena(usearch_arena_t arena) noexcept {
+    [[maybe_unused]] usearch_status_t const freed = usearch_arena_free(arena);
+}
+
+/** Owns one arena; every call writing outputs into it rewinds it first. It has to outlive every
+ *  Arrow array exported from it, since a free refused while one is open leaves it allocated. */
 class arena_t {
-    owner<usearch_arena_t, usearch_arena_free> owner_;
+    owner<usearch_arena_t, free_arena> owner_;
 
   public:
     usearch_arena_t handle() const noexcept { return owner_.handle(); }

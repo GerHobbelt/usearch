@@ -70,10 +70,21 @@ namespace fu = ashvardanian::forkunion;
 struct usearch_arena_handle_t {
     util::growing_arena<> memory {util::global_allocator};
 
+    /** The executor the arena was made with, which counts it until its free. */
+    usearch_executor_t executor = nullptr;
+
     /** The outcome of the call holding the arena, from its claim or deferred submission until just
      *  before its final status; null while free. Touched through @c serial_atomic_ref, since calls
      *  on several threads may name it. */
     usearch_outcome_t const* holder = nullptr;
+
+    /** Exports of the arena's outputs a consumer still holds; while any is open, no call rewinds
+     *  the arena and its free frees nothing. Touched through @c serial_atomic_ref. */
+    util::u32_t exports = 0;
+
+    /** Calls that took the arena and found no export open, each advancing it once before writing.
+     *  Touched through @c serial_atomic_ref . */
+    util::u64_t generation = 0;
 };
 
 /** What @c src/arrow.cpp asks of an arena, as @c src/lib.hpp answers it: whether it holds an
@@ -201,7 +212,7 @@ inline bool reject_traversal(usearch_traversal_t traversal, usearch_outcome_t* o
  *  ceiling, and any class narrows to the serial one this stand-in runs. */
 inline bool reject_ceiling(usearch_cpu_class_t ceiling, usearch_outcome_t* outcome) {
     return reject_if(
-        ceiling != usearch_cpu_class_unknown_k && std::string_view(usearch_cpu_class_name(ceiling)) == "unknown",
+        ceiling != usearch_cpu_class_unknown_k && std::string_view(usearch_cpu_class_name(ceiling)) == "unrecognized",
         usearch_status_invalid_argument_k, "The CPU class ceiling is a value no class takes", outcome);
 }
 
@@ -209,7 +220,7 @@ inline bool reject_ceiling(usearch_cpu_class_t ceiling, usearch_outcome_t* outco
  *  for devices; unknown sets no ceiling. */
 inline bool reject_ceiling(usearch_gpu_class_t ceiling, usearch_outcome_t* outcome) {
     return reject_if(
-        ceiling != usearch_gpu_class_unknown_k && std::string_view(usearch_gpu_class_name(ceiling)) == "unknown",
+        ceiling != usearch_gpu_class_unknown_k && std::string_view(usearch_gpu_class_name(ceiling)) == "unrecognized",
         usearch_status_invalid_argument_k, "The GPU class ceiling is a value no class takes", outcome);
 }
 
@@ -342,6 +353,10 @@ struct executor_t {
 
     /** Worker threads the caller asked for; honoured by remembering, never by spawning. */
     std::size_t threads = 1;
+
+    /** Arenas made with the executor and not yet freed, which refuse its free. Touched through
+     *  @c serial_atomic_ref, as any thread may make or free one. */
+    util::u32_t arenas = 0;
 };
 
 /** A call running on its caller's thread. */
@@ -388,8 +403,13 @@ inline bool hold_arena(usearch_arena_t arena, usearch_outcome_t const* call) {
     if (!arena) return true;
     usearch_outcome_t const* holder = nullptr;
     return serial_atomic_ref<usearch_outcome_t const*>(arena->holder)
-               .compare_exchange_strong(holder, call, std::memory_order_acquire, std::memory_order_acquire) ||
+               .compare_exchange_strong(holder, call, std::memory_order_seq_cst, std::memory_order_acquire) ||
            holder == call;
+}
+
+/** Whether a consumer still holds an export of @p arena 's outputs; a null arena has none. */
+inline bool exported(usearch_arena_t arena) {
+    return arena && serial_atomic_ref<util::u32_t>(arena->exports).load(std::memory_order_seq_cst) != 0;
 }
 
 /** Every verb's first act. A call without an executor answers false and runs the verb's body in
@@ -425,6 +445,14 @@ inline usearch_arena_handle_t* claim_arena(usearch_arena_t arena, usearch_outcom
     if (reject_if(!arena, usearch_status_invalid_argument_k, "The arena must not be null", outcome)) return nullptr;
     if (reject_if(!hold_arena(arena, call), usearch_status_contended_k, "The arena serves another call", outcome))
         return nullptr;
+    if (exported(arena)) {
+        usearch_outcome_t const* holder = call;
+        serial_atomic_ref<usearch_outcome_t const*>(arena->holder)
+            .compare_exchange_strong(holder, nullptr, std::memory_order_release, std::memory_order_relaxed);
+        return propagate_error(usearch_status_contended_k, outcome, "An export of the arena's outputs is open"),
+               nullptr;
+    }
+    serial_atomic_ref<util::u64_t>(arena->generation).fetch_add(1, std::memory_order_relaxed);
     for (void const* input : inputs)
         if (reject_if(input && arena->memory.contains(input), usearch_status_invalid_argument_k,
                       "An input lies inside the arena it rewinds", outcome))

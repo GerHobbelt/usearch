@@ -617,6 +617,71 @@ public final class Types {
         }
     }
 
+    /** The GPU vendor whose runtime drives a device, as {@code usearch_gpu_vendor_t} numbers it. */
+    public enum GpuVendor {
+
+        /** No vendor, as host pages report. */
+        UNKNOWN(0),
+        /** NVIDIA, through the CUDA driver. */
+        NVIDIA(1),
+        /** AMD, through the HIP runtime. */
+        AMD(2),
+        /** Apple, through Metal. */
+        APPLE(3);
+
+        private final int code;
+
+        GpuVendor(int code) {
+            this.code = code;
+        }
+
+        /** The C enumerator's numeric value. */
+        public int code() {
+            return code;
+        }
+
+        /** Names the vendor a code holds, UNKNOWN for host pages or a code this build cannot name. */
+        static GpuVendor of(int code) {
+            for (GpuVendor candidate : values()) {
+                if (candidate.code == code) {
+                    return candidate;
+                }
+            }
+            return UNKNOWN;
+        }
+    }
+
+    /** Whether host code may read an arena's pages, as {@code usearch_host_access_t} numbers it. */
+    public enum HostAccess {
+
+        /** Device memory the host must not read. */
+        REFUSED(0),
+        /** Host, pinned, managed or Apple's shared memory. */
+        READABLE(1);
+
+        private final int code;
+
+        HostAccess(int code) {
+            this.code = code;
+        }
+
+        /** The C enumerator's numeric value. */
+        public int code() {
+            return code;
+        }
+
+        /** Names the access a code holds; a code this build cannot name is refused, never read. */
+        static HostAccess of(int code) {
+            return code == READABLE.code ? READABLE : REFUSED;
+        }
+
+        /** Renders the access as its C enumerator's stem. Calls {@code usearch_host_access_name}. */
+        @Override
+        public String toString() {
+            return Library.text(HOST_ACCESS_NAME, code);
+        }
+    }
+
     /** How a search reaches the indexed entries it scores. */
     public enum Traversal {
 
@@ -781,6 +846,8 @@ public final class Types {
          * Drains every thread or stream and releases them. It is idempotent, and a freed executor must
          * not be used again. One the program drops without closing is released once it is unreachable.
          *
+         * @throws USearchException CONTENDED while an arena made with this executor lives; close it first.
+         *
          * <p>
          * Calls {@code usearch_executor_free}.
          */
@@ -856,10 +923,20 @@ public final class Types {
         /**
          * Memory where {@code executor} computes, serving the calls of its residency. A VRAM arena
          * grows, fills and frees on that executor's first stream, so it serves only calls on that
-         * executor and must be closed before it. Calls {@code usearch_arena_init}.
+         * executor and must be closed before it. Every result is a host view, so memory the host may
+         * not read is refused here, before any call runs, while Apple's shared memory passes. Calls
+         * {@code usearch_arena_init}.
+         *
+         * @throws USearchException DEVICE when the executor's memory is memory the host may not read.
          */
         public Arena(Executor executor) {
             this.handle = init(Objects.requireNonNull(executor));
+            try {
+                describe().host();
+            } catch (USearchException refusal) {
+                close();
+                throw refusal;
+            }
         }
 
         private static Handle init(@Nullable Executor executor) {
@@ -905,13 +982,41 @@ public final class Types {
 
         /**
          * Widens a pointer a call wrote to the {@code length} bytes it addresses, readable until the
-         * arena closes, and keeping the arena reachable meanwhile.
+         * arena closes, and keeping the arena reachable meanwhile; the constructor already refused
+         * memory the host may not read.
          *
          * @throws IllegalStateException once the arena was closed.
          */
         @SuppressWarnings("restricted")
         MemorySegment reach(MemorySegment pointer, long length) {
             return length == 0 ? MemorySegment.NULL : pointer.reinterpret(length, views, null);
+        }
+
+        /** The engine's generation of the arena, which every call that takes it advances once. */
+        long generation() {
+            return Library.generation(ARENA_GENERATION, handle.address());
+        }
+
+        /**
+         * Runs {@code copy} under an open export of the arena, so no call takes it meanwhile.
+         *
+         * @throws USearchException CONTENDED when a later call took the arena since {@code generation}
+         *     wrote the result, or a call holds it now.
+         */
+        <T> T read(long generation, java.util.function.Supplier<T> copy) {
+            MemorySegment address = handle.address();
+            if (Library.release(ARENA_EXPORT_OPEN, address) != 0) {
+                throw new USearchException(Status.CONTENDED, "a call holds the arena");
+            }
+            try {
+                if (Library.generation(ARENA_GENERATION, address) != generation) {
+                    throw new USearchException(
+                            Status.CONTENDED, "a later call took the arena since this result was written");
+                }
+                return copy.get();
+            } finally {
+                Library.release(ARENA_EXPORT_CLOSE, address);
+            }
         }
 
         /**
@@ -936,6 +1041,15 @@ public final class Types {
         }
     }
 
+    /** The arena a result reads, and the generation the call that wrote it brought the arena to. */
+    record Stamp(Arena arena, long generation) {
+
+        /** Runs {@code copy}, which reads the result, under an open export; see {@link Arena#read}. */
+        <T> T read(java.util.function.Supplier<T> copy) {
+            return arena.read(generation, copy);
+        }
+    }
+
     /**
      * Where an arena's outputs live, as {@link Arena#describe} reports it.
      *
@@ -943,16 +1057,42 @@ public final class Types {
      * Mirrors {@code usearch_arena_description_t}.
      *
      * @param residency RAM for host pages, VRAM for one device's memory.
-     * @param device the ordinal of the device holding the outputs, empty for host pages.
+     * @param device the device's position in the GPU listing, empty for host pages.
+     * @param vendor the vendor whose memory it is, UNKNOWN for host pages.
+     * @param vendorOrdinal the vendor's own device number, which Arrow and DLPack name, empty for host pages.
+     * @param hostAccess whether host code may read the pages; every host view of the arena checks it.
      */
-    public record ArenaDescription(Residency residency, OptionalInt device) {
+    public record ArenaDescription(
+            Residency residency,
+            OptionalInt device,
+            GpuVendor vendor,
+            OptionalInt vendorOrdinal,
+            HostAccess hostAccess) {
+
+        /**
+         * Lets host code read the outputs, or refuses.
+         *
+         * @throws USearchException DEVICE when the outputs are memory the host may not read.
+         */
+        void host() {
+            if (hostAccess != HostAccess.READABLE) {
+                throw new USearchException(Status.DEVICE, "the outputs are memory the host may not read");
+            }
+        }
 
         /** Lifts a {@code usearch_arena_description_t}. */
         static ArenaDescription lift(MemorySegment description) {
-            Residency residency = Residency.of((int) DESCRIPTION_RESIDENCY.get(description, 0L));
-            long device = (long) DESCRIPTION_DEVICE.get(description, 0L);
             return new ArenaDescription(
-                    residency, residency == Residency.VRAM ? OptionalInt.of((int) device) : OptionalInt.empty());
+                    Residency.of((int) DESCRIPTION_RESIDENCY.get(description, 0L)),
+                    ordinal((int) DESCRIPTION_DEVICE.get(description, 0L)),
+                    GpuVendor.of((int) DESCRIPTION_VENDOR.get(description, 0L)),
+                    ordinal((int) DESCRIPTION_VENDOR_ORDINAL.get(description, 0L)),
+                    HostAccess.of((int) DESCRIPTION_HOST_ACCESS.get(description, 0L)));
+        }
+
+        /** Reads a device number the C side spells -1 for host pages. */
+        private static OptionalInt ordinal(int number) {
+            return number < 0 ? OptionalInt.empty() : OptionalInt.of(number);
         }
     }
 
@@ -963,20 +1103,30 @@ public final class Types {
     public static final class Monolith {
 
         private final MemorySegment bytes;
+        private final Stamp stamp;
 
-        private Monolith(MemorySegment bytes) {
+        private Monolith(MemorySegment bytes, Stamp stamp) {
             this.bytes = bytes;
+            this.stamp = stamp;
         }
 
         /** Lifts the {@code usearch_bytes_view_t} a call wrote into its arena. */
         static Monolith lift(Call call, MemorySegment view) {
-            return new Monolith(call.reach(
-                    (MemorySegment) Library.BYTES_DATA.get(view, 0L), (long) Library.BYTES_LENGTH.get(view, 0L)));
+            return new Monolith(
+                    call.reach(
+                            (MemorySegment) Library.BYTES_DATA.get(view, 0L),
+                            (long) Library.BYTES_LENGTH.get(view, 0L)),
+                    call.stamp());
         }
 
-        /** The bytes in place, which {@link DenseIndex#loadRamBuffer} reads back with no copy. */
+        /**
+         * The bytes in place, which {@link DenseIndex#loadRamBuffer} reads back with no copy; valid until
+         * the arena's next call.
+         *
+         * @throws USearchException CONTENDED once a later call took the arena.
+         */
         public MemorySegment segment() {
-            return bytes;
+            return stamp.read(() -> bytes);
         }
     }
 
@@ -1132,13 +1282,16 @@ public final class Types {
         private final MemorySegment counts;
         private final int queries;
         private final int columns;
+        private final Stamp stamp;
 
-        private Matches(MemorySegment keys, MemorySegment scores, MemorySegment counts, int queries, int columns) {
+        private Matches(
+                MemorySegment keys, MemorySegment scores, MemorySegment counts, int queries, int columns, Stamp stamp) {
             this.keys = keys;
             this.scores = scores;
             this.counts = counts;
             this.queries = queries;
             this.columns = columns;
+            this.stamp = stamp;
         }
 
         /** Lifts the {@code usearch_matches_view_t} a call over {@code queries} wrote into its arena. */
@@ -1150,7 +1303,8 @@ public final class Types {
                     call.reach((MemorySegment) Library.MATCHES_SCORES.get(view, 0L), slots * Double.BYTES),
                     call.reach((MemorySegment) Library.MATCHES_COUNTS.get(view, 0L), queries * Long.BYTES),
                     Extents.toIndex(queries, "the query count"),
-                    Extents.toIndex(columns, "the column count"));
+                    Extents.toIndex(columns, "the column count"),
+                    call.stamp());
         }
 
         /** Columns per query the call wrote, at most its wanted count, and the row width of both matrices. */
@@ -1172,7 +1326,7 @@ public final class Types {
             if (query < 0 || query >= queries) {
                 throw new USearchException(Status.SHAPE_MISMATCH, "the query is outside the batch");
             }
-            return (int) Math.min(counts.getAtIndex(ValueLayout.JAVA_LONG, query), columns);
+            return stamp.read(() -> (int) Math.min(counts.getAtIndex(ValueLayout.JAVA_LONG, query), columns));
         }
 
         /**
@@ -1182,7 +1336,7 @@ public final class Types {
          *     past the matches that query reported.
          */
         public Key key(int query, int rank) {
-            return Key.read(keys, slotOf(query, rank) * Key.BYTES);
+            return stamp.read(() -> Key.read(keys, slotOf(query, rank) * Key.BYTES));
         }
 
         /**
@@ -1192,7 +1346,7 @@ public final class Types {
          *     past the matches that query reported.
          */
         public double score(int query, int rank) {
-            return scores.getAtIndex(ValueLayout.JAVA_DOUBLE, slotOf(query, rank));
+            return stamp.read(() -> scores.getAtIndex(ValueLayout.JAVA_DOUBLE, slotOf(query, rank)));
         }
 
         private long slotOf(int query, int rank) {
@@ -1427,12 +1581,9 @@ public final class Types {
      */
     static final class Handle {
 
-        /** The scope calls reference; closing it is what retires the handle. */
-        final java.lang.foreign.Arena lifetime = java.lang.foreign.Arena.ofShared();
+        private final Cleaner.Cleanable cleanable;
 
-        private final MemorySegment address;
-
-        private final Cleaner.Cleanable release;
+        private final Release release;
 
         Handle(MemorySegment address, MethodHandle free) {
             this(address, free, null);
@@ -1440,19 +1591,52 @@ public final class Types {
 
         /** A handle whose release keeps {@code owner} reachable until it has freed the address. */
         Handle(MemorySegment address, MethodHandle free, @Nullable Object owner) {
-            this.address = address;
-            release = CLEANER.register(this, new Release(lifetime, address, free, owner));
+            release = new Release(address, free, owner);
+            cleanable = CLEANER.register(this, release);
         }
 
-        /** Frees a handle no call references, and leaves one a call still references to a later collection. */
-        private record Release(
-                java.lang.foreign.Arena lifetime,
-                MemorySegment address,
-                MethodHandle free,
-                @Nullable Object owner) implements Runnable {
+        /**
+         * Frees a handle no call references, and leaves one a call still references to a later collection.
+         * It owns the state the cleaner reads, so an explicit close can retire it first.
+         */
+        private static final class Release implements Runnable {
+
+            /** The scope calls reference; closing it is what retires the handle. */
+            volatile java.lang.foreign.Arena lifetime = java.lang.foreign.Arena.ofShared();
+
+            private final MemorySegment address;
+            private final MethodHandle free;
+            private final @Nullable Object owner;
+            private volatile boolean freed;
+
+            Release(MemorySegment address, MethodHandle free, @Nullable Object owner) {
+                this.address = address;
+                this.free = free;
+                this.owner = owner;
+            }
+
+            /** Frees now, or throws and leaves the handle open when the library refuses. */
+            void close() {
+                if (freed) {
+                    return;
+                }
+                if (lifetime.scope().isAlive()) {
+                    lifetime.close();
+                }
+                int status = Library.release(free, address);
+                if (status != 0) {
+                    lifetime = java.lang.foreign.Arena.ofShared();
+                    throw new USearchException(Status.of(status), "an arena made with the handle is alive");
+                }
+                freed = true;
+                Reference.reachabilityFence(owner);
+            }
 
             @Override
             public void run() {
+                if (freed) {
+                    return;
+                }
                 try {
                     if (lifetime.scope().isAlive()) {
                         lifetime.close();
@@ -1461,9 +1645,15 @@ public final class Types {
                     CLEANER.register(new Object(), this);
                     return;
                 }
-                Library.invoke(free, address);
+                freed = true;
+                Library.release(free, address);
                 Reference.reachabilityFence(owner);
             }
+        }
+
+        /** The scope calls reference. */
+        java.lang.foreign.Arena lifetime() {
+            return release.lifetime;
         }
 
         /**
@@ -1472,27 +1662,26 @@ public final class Types {
          * @throws IllegalStateException on a closed handle.
          */
         MemorySegment address() {
-            if (!lifetime.scope().isAlive()) {
+            if (!release.lifetime.scope().isAlive()) {
                 throw new IllegalStateException("usearch: the handle is closed");
             }
-            return address;
+            return release.address;
         }
 
         /**
-         * Frees the handle; idempotent.
+         * Frees the handle; idempotent. Concurrent calls to it are undefined, as for the C free.
          *
          * @throws IllegalStateException while another thread's call references the handle.
+         * @throws USearchException CONTENDED when the library refuses the free, which leaves the handle open.
          */
         void close() {
-            if (lifetime.scope().isAlive()) {
-                lifetime.close();
-            }
-            release.clean();
+            release.close();
+            cleanable.clean();
         }
 
         @Override
         public String toString() {
-            return lifetime.scope().isAlive() ? "at=" + Long.toHexString(address.address()) : "closed";
+            return release.lifetime.scope().isAlive() ? "at=" + Long.toHexString(release.address.address()) : "closed";
         }
     }
 
@@ -1524,6 +1713,9 @@ public final class Types {
         Executor executor;
 
         private @Nullable Arena arena;
+
+        /** The generation the call brings its arena to, which its results read current at. */
+        private long generation;
 
         private Call(Verb verb, java.lang.foreign.Arena memory) {
             this.verb = verb;
@@ -1594,7 +1786,7 @@ public final class Types {
         private void invoke() {
             Handle handle = referenced;
             MemorySegment passed =
-                    handle == null ? arguments : arguments.reinterpret(arguments.byteSize(), handle.lifetime, null);
+                    handle == null ? arguments : arguments.reinterpret(arguments.byteSize(), handle.lifetime(), null);
             Library.invoke(verb.handle(), passed);
         }
 
@@ -1776,7 +1968,13 @@ public final class Types {
         void arena(VarHandle field, Arena held) {
             pointer(field, held.address());
             arena = held;
+            generation = held.generation() + 1;
             pass(held);
+        }
+
+        /** The arena this call writes into, and the generation it brings it to. */
+        Stamp stamp() {
+            return new Stamp(Objects.requireNonNull(arena), generation);
         }
 
         /** Widens a pointer this call wrote into its arena to the {@code length} bytes it addresses. */
@@ -1947,6 +2145,7 @@ public final class Types {
     private static final MethodHandle CPU_CLASS_NAME = Library.namer("usearch_cpu_class_name");
     private static final MethodHandle GPU_CLASS_NAME = Library.namer("usearch_gpu_class_name");
     private static final MethodHandle RESIDENCY_NAME = Library.namer("usearch_residency_name");
+    private static final MethodHandle HOST_ACCESS_NAME = Library.namer("usearch_host_access_name");
     private static final MethodHandle TRAVERSAL_NAME = Library.namer("usearch_traversal_name");
     private static final MethodHandle PHASE_NAME = Library.namer("usearch_phase_name");
 
@@ -2019,7 +2218,7 @@ public final class Types {
     private static final VarHandle DRAIN_MOOD = DRAIN.field("mood");
 
     private static final MethodHandle EXECUTOR_FREE =
-            Library.downcall("usearch_executor_free", FunctionDescriptor.ofVoid(Library.POINTER));
+            Library.downcall("usearch_executor_free", FunctionDescriptor.of(Library.ENUM, Library.POINTER));
 
     /** {@code usearch_arena_init_t}. */
     private static final Verb ARENA_INIT = new Verb(
@@ -2031,15 +2230,32 @@ public final class Types {
 
     private static final VarHandle ARENA_INIT_ARENA = ARENA_INIT.field("arena");
 
+    private static final MethodHandle ARENA_EXPORT_OPEN =
+            Library.downcall("usearch_arena_export_open", FunctionDescriptor.of(Library.ENUM, Library.POINTER));
+
+    private static final MethodHandle ARENA_EXPORT_CLOSE =
+            Library.downcall("usearch_arena_export_close", FunctionDescriptor.ofVoid(Library.POINTER));
+
+    private static final MethodHandle ARENA_GENERATION =
+            Library.downcall("usearch_arena_generation", FunctionDescriptor.of(ValueLayout.JAVA_LONG, Library.POINTER));
+
+    /** {@code usearch_arena_free}, which refuses while an Arrow export of the outputs is open. */
     private static final MethodHandle ARENA_FREE =
-            Library.downcall("usearch_arena_free", FunctionDescriptor.ofVoid(Library.POINTER));
+            Library.downcall("usearch_arena_free", FunctionDescriptor.of(Library.ENUM, Library.POINTER));
 
     /** {@code usearch_arena_description_t}. */
     private static final StructLayout ARENA_DESCRIPTION = MemoryLayout.structLayout(
-            Library.ENUM.withName("residency"), Library.padding(), Library.SIZE.withName("device"));
+            Library.ENUM.withName("residency"),
+            ValueLayout.JAVA_INT.withName("device"),
+            Library.ENUM.withName("vendor"),
+            ValueLayout.JAVA_INT.withName("vendor_ordinal"),
+            Library.ENUM.withName("host_access"));
 
     private static final VarHandle DESCRIPTION_RESIDENCY = Library.field(ARENA_DESCRIPTION, "residency");
     private static final VarHandle DESCRIPTION_DEVICE = Library.field(ARENA_DESCRIPTION, "device");
+    private static final VarHandle DESCRIPTION_VENDOR = Library.field(ARENA_DESCRIPTION, "vendor");
+    private static final VarHandle DESCRIPTION_VENDOR_ORDINAL = Library.field(ARENA_DESCRIPTION, "vendor_ordinal");
+    private static final VarHandle DESCRIPTION_HOST_ACCESS = Library.field(ARENA_DESCRIPTION, "host_access");
 
     /** {@code usearch_arena_describe_t}. */
     private static final Verb ARENA_DESCRIBE = new Verb(

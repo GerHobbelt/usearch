@@ -168,7 +168,7 @@ struct vram_amd_indexes {
     using shards_t = shard_set<index_t, fu::standard_atomic_ref, wait_type_, forkunion_allocator_t>;
 
     /** One batched read's fan-out over every shard's device. */
-    using fanout_t = utilities::vram_shard_fanout<shards_t, hip_vendor_t, typename index_t::distance_t>;
+    using fanout_t = util::vram_shard_fanout<shards_t, hip_vendor_t, typename index_t::distance_t>;
     using shard_t = typename shards_t::shard_t;
     using shard_generation_t = typename shards_t::shard_generation_t;
 
@@ -251,15 +251,15 @@ struct vram_amd_indexes {
     std::size_t shard_capacity() const noexcept { return shards_.shard_capacity(); }
 
     /**
-     *  Appends one shard built here on the device @p stream names, for callers with none to hand
-     *  over.
+     *  @brief Appends one shard built here on the device @p stream names, its storage mapping
+     *      through the virtual-memory entries of @p extensions, for callers with none to hand over.
      *
      *  @par Statuses:
      *  - @c config_mismatch_k The set is reserved, retired shards, or has a shard generation in
      *    flight.
      */
-    status_t emplace(typename executor_t::stream_t const& stream) noexcept {
-        std::unique_ptr<index_t> shard = build_(*stream.api, stream.device);
+    status_t emplace(typename executor_t::stream_t const& stream, hip_extensions_t const& extensions) noexcept {
+        std::unique_ptr<index_t> shard = build_(stream.handle.api(), extensions, static_cast<int>(stream.ordinal));
         if (!shard) return status_code_t::out_of_memory_k;
         return emplace(std::move(shard));
     }
@@ -1001,7 +1001,7 @@ struct vram_amd_indexes {
         }
 
         /** One run per shard on its stream, holding the device scratch in flight across phases. */
-        growing_buffer<typename executor_t::arena_t, forkunion_allocator_t> arenas_;
+        growing_buffer<typename executor_t::scratch_t::arena_t, forkunion_allocator_t> arenas_;
 
         /** One walk context per shard over its run, each pass queued on it across phases. */
         growing_buffer<traversal_context_t, forkunion_allocator_t> traversals_;
@@ -1252,7 +1252,7 @@ struct vram_amd_indexes {
         plan.owner_ = this;
         plan.config_ = config;
         // Tiles follow the devices the call runs on unless the caller overrides them, as on RAM.
-        if (!plan.config_.cache_bytes) plan.config_.cache_bytes = executor.cache_bytes_per_core();
+        if (!plan.config_.cache_bytes) plan.config_.cache_bytes = cache_bytes_per_core(executor);
         if (failed(plan.shard_plans_.reserve_exactly(shards))) return {{}, status_code_t::out_of_memory_k};
         if (status_t const opened = open_walks_(plan, executor, *this, shards, 0); failed(opened)) return {{}, opened};
         if (status_t const opened = plan.open_shards_(); failed(opened)) return {{}, opened};
@@ -1349,7 +1349,7 @@ struct vram_amd_indexes {
                 for (std::size_t shard = 0; shard != plans.size(); ++shard) {
                     if (status_t const waited = plans[shard].wait(traversals[shard]); failed(waited))
                         return {{}, waited};
-                    running |= plans[shard].running();
+                    running |= plans[shard].advance();
                 }
             }
             reachability_t result;
@@ -1762,7 +1762,6 @@ struct vram_amd_indexes {
                 std::size_t const outputs_bytes = taking * dimensions * sizeof(f32_t);
                 std::size_t const block_bytes = outputs_bytes + taking * sizeof(softmax_state_t);
                 byte_t* blocks = nullptr;
-                traversal_context_t* first_traversal = nullptr;
                 auto attend_shard = [&](std::size_t shard, traversal_context_t& traversal,
                                         std::size_t visible) noexcept -> status_t {
                     shard_lookup_t const lookup {shards_[shard].index->device_keys_(), value_lookup};
@@ -1772,14 +1771,12 @@ struct vram_amd_indexes {
                     if (failed(submitted_status)) return submitted_status;
                     if (!shard) {
                         blocks = reinterpret_cast<byte_t*>(submitted);
-                        first_traversal = &traversal;
                         return status_code_t::success_k;
                     }
                     // On the shard's own stream, so the copy follows its walks; unified addressing
                     // tells the two devices apart. Shard 0's staging may have grown on its stream,
-                    // which its context recorded when it queued, so following that mark orders the
-                    // copy after it.
-                    return succeeded(traversal.follow(*first_traversal)) &&
+                    // so following that stream orders the copy after the growth.
+                    return succeeded(fanout.follow_first(shard)) &&
                                    traversal.api().copy_async(blocks + shard * block_bytes, submitted, block_bytes,
                                                               hip_copy_default_k, traversal.stream()) == hip_success_k
                                ? status_code_t::success_k
@@ -1847,7 +1844,7 @@ struct vram_amd_indexes {
                                                                 synchronization_t synchronization) noexcept {
             if (status_t const entered = fanout_t::enter(shards, shard); failed(entered)) return {{}, entered};
             return shards[shard].index->plan_save(columns, synchronization,
-                                                  executor->stream(fanout_t::stream_of(shards, *executor, shard)));
+                                                  executor->stream(util::stream_of(shards, *executor, shard)));
         }
 
         /**
@@ -1865,8 +1862,7 @@ struct vram_amd_indexes {
         expected<typename index_t::load_plan_t> open_shard_load(shards_t& shards, std::size_t shard,
                                                                 std::size_t rows) noexcept {
             if (status_t const entered = fanout_t::enter(shards, shard); failed(entered)) return {{}, entered};
-            return shards[shard].index->plan_load(rows,
-                                                  executor->stream(fanout_t::stream_of(shards, *executor, shard)));
+            return shards[shard].index->plan_load(rows, executor->stream(util::stream_of(shards, *executor, shard)));
         }
 
         void end_save(shards_t& shards) noexcept { shards.reopen(); }
@@ -2350,7 +2346,6 @@ struct vram_amd_indexes {
                 hosted_bytes +
                 round_up_to_multiple<std::size_t>(rows_count * sizeof(vram_gathered_row_t), default_alignment_k) +
                 rows_count * row_bytes;
-            traversal_context_t* first_traversal = nullptr;
             auto gather_shard = [&](std::size_t shard, traversal_context_t& traversal,
                                     std::size_t) noexcept -> status_t {
                 std::size_t const first = shard ? listed_ends[shard - 1] : 0, count = listed_ends[shard] - first;
@@ -2363,12 +2358,11 @@ struct vram_amd_indexes {
                 byte_t* const outputs = traversal.allocator().allocate(outputs_bytes);
                 if (!outputs && outputs_bytes) return status_code_t::out_of_memory_k;
                 if (!shard) {
-                    first_traversal = &traversal;
                     if (hosted_bytes) gathered = {outputs, rows_count, dimensions(), row_bytes, rows.dtype};
                 }
                 // The first shard's staging may have grown on its stream, so later shards follow
-                // its mark before writing into it.
-                else if (failed(traversal.follow(*first_traversal))) return status_code_t::device_k;
+                // that stream before writing into it.
+                else if (failed(fanout.follow_first(shard))) return status_code_t::device_k;
                 if (!count) return status_code_t::success_k;
                 vram_gathered_row_t* const list = reinterpret_cast<vram_gathered_row_t*>(outputs + own_hosted_bytes);
                 std::span<vram_gathered_row_t const> const shard_list {list, count};
@@ -2416,8 +2410,9 @@ struct vram_amd_indexes {
     }
 
     /** One unreserved shard placed on @p device through @p api; null when the allocation fails. */
-    std::unique_ptr<index_t> build_(hip_api_t const& api, int device) const noexcept {
-        typename index_t::vectors_allocator_t const allocator {api, device};
+    std::unique_ptr<index_t> build_(hip_api_t const& api, hip_extensions_t const& extensions,
+                                    int device) const noexcept {
+        typename index_t::vectors_allocator_t const allocator {api, extensions, device};
         return std::unique_ptr<index_t>(new (std::nothrow)
                                             index_t(kernel(), geometry_, allocator, allocator, shards_.allocator()));
     }
@@ -2444,7 +2439,9 @@ struct vram_amd_indexes {
     shard_t build_shard_(shard_t const& like) noexcept {
         int const device = like.index->device_specs().ordinal;
         hip_api_t const& api = like.index->api();
-        std::unique_ptr<index_t> index = hip_set_device(api, device) == hip_success_k ? build_(api, device) : nullptr;
+        std::unique_ptr<index_t> index = hip_set_device(api, device) == hip_success_k
+                                             ? build_(api, like.index->extensions(), device)
+                                             : nullptr;
         if (index) index->share_with_(devices_());
         reserve_capacity_t bounded {};
         bounded.ceiling = shards_.shard_capacity();
@@ -2511,7 +2508,7 @@ struct vram_amd_indexes {
         rounds.owner_ = this;
         rounds.config_ = config.refine;
         // Tiles follow the devices the call runs on unless the caller overrides them, as on RAM.
-        if (!rounds.config_.cache_bytes) rounds.config_.cache_bytes = executor.cache_bytes_per_core();
+        if (!rounds.config_.cache_bytes) rounds.config_.cache_bytes = cache_bytes_per_core(executor);
         for (std::size_t closing = 0; closing != incoming; ++closing)
             if (status_t const closed = plan.incoming_source_(closing)->close_gated_(); failed(closed)) {
                 // Only the sources closed so far reopen; the plan's own release reopens the rest.
@@ -2649,8 +2646,8 @@ struct vram_amd_indexes {
         for (std::size_t shard = 0; shard != shards; ++shard) {
             // The run grows on the current device's stream, so that device is bound first.
             if (status_t const entered = fanout_t::enter(shards_, shard); failed(entered)) return entered;
-            typename executor_t::stream_t& stream = executor.stream(fanout_t::stream_of(shards_, executor, shard));
-            plan.arenas_.push_back_reserved(typename executor_t::arena_t {stream.arena.upstream()});
+            typename executor_t::stream_t& stream = executor.stream(util::stream_of(shards_, executor, shard));
+            plan.arenas_.push_back_reserved(typename executor_t::scratch_t::arena_t {stream.memory.arena.upstream()});
             if (failed(plan.arenas_[shard].reserve_exactly(walk_bytes))) return status_code_t::out_of_memory_k;
             plan.traversals_.push_back_reserved(
                 traversal_context_t {typename traversal_context_t::allocator_t {plan.arenas_[shard], stream}});
@@ -2683,7 +2680,7 @@ struct vram_amd_indexes {
                 if (moves[from].into == into) rows += source.shards_[from].index->size();
             if (status_t const entered = fanout_t::enter(shards_, into); failed(entered)) return entered;
             auto [plan, status] = shards_[into].index->plan_load(
-                rows, executor.stream(fanout_t::stream_of(shards_, executor, into)));
+                rows, executor.stream(util::stream_of(shards_, executor, into)));
             if (failed(status)) return status;
             plans.push_back_reserved(std::move(plan));
         }
@@ -2834,13 +2831,12 @@ struct vram_amd_indexes {
         std::size_t const first_outputs_bytes = walked_bytes + shards * block_bytes + scored_bytes +
                                                 sizeof(std::size_t);
         byte_t* first_outputs = nullptr;
-        traversal_context_t* first_traversal = nullptr;
         auto multiply_shard = [&](std::size_t shard, traversal_context_t& traversal,
                                   std::size_t visible) noexcept -> status_t {
             byte_t* const outputs = traversal.allocator().allocate(shard ? walked_bytes + block_bytes
                                                                          : first_outputs_bytes);
             if (!outputs) return status_code_t::out_of_memory_k;
-            if (!shard) first_outputs = outputs, first_traversal = &traversal;
+            if (!shard) first_outputs = outputs;
             nk::matrix_span<node_id_t> const ids {reinterpret_cast<node_id_t*>(outputs), rows_count, wanted};
             nk::matrix_span<dot_result_t> const products {reinterpret_cast<dot_result_t*>(outputs + ids_bytes),
                                                           rows_count, wanted};
@@ -2853,9 +2849,9 @@ struct vram_amd_indexes {
                                                                                          ranking_of(block), traversal);
                 failed(resolved) || !shard)
                 return resolved;
-            // The first shard's staging may have grown on its stream, which its context recorded
-            // when it queued, so following that mark orders the copy after the growth.
-            if (failed(traversal.follow(*first_traversal))) return status_code_t::device_k;
+            // The first shard's staging may have grown on its stream, so following that stream
+            // orders the copy after the growth.
+            if (failed(fanout.follow_first(shard))) return status_code_t::device_k;
             return fanout_t::vendor_t::copy(traversal.api(), first_outputs + walked_bytes + shard * block_bytes, block,
                                             block_bytes, traversal.stream());
         };
@@ -2934,13 +2930,12 @@ struct vram_amd_indexes {
         std::size_t const first_walk_bytes = walked_bytes + shards * block_bytes + row_offsets_bytes + nominees_bytes +
                                              union_offsets_bytes + queries_count * capacity * sizeof(key_t);
         byte_t* first_outputs = nullptr;
-        traversal_context_t* first_traversal = nullptr;
         auto walk_shard = [&](std::size_t shard, traversal_context_t& traversal,
                               std::size_t visible) noexcept -> status_t {
             byte_t* const outputs = traversal.allocator().allocate(shard ? walked_bytes + block_bytes
                                                                          : first_walk_bytes);
             if (!outputs) return status_code_t::out_of_memory_k;
-            if (!shard) first_outputs = outputs, first_traversal = &traversal;
+            if (!shard) first_outputs = outputs;
             node_id_t* const ids = reinterpret_cast<node_id_t*>(outputs);
             distance_t* const distances = reinterpret_cast<distance_t*>(outputs + ids_bytes);
             auto const [found, found_status] = shards_[shard].index->submit_search_(
@@ -2957,9 +2952,9 @@ struct vram_amd_indexes {
             if (!shard)
                 return fanout_t::vendor_t::copy(traversal.api(), block + shards * block_bytes, row_offsets.data(),
                                                 row_offsets.size_bytes(), traversal.stream());
-            // The first shard's staging may have grown on its stream, which its context recorded
-            // when it queued, so following that mark orders the copy after the growth.
-            if (failed(traversal.follow(*first_traversal))) return status_code_t::device_k;
+            // The first shard's staging may have grown on its stream, so following that stream
+            // orders the copy after the growth.
+            if (failed(fanout.follow_first(shard))) return status_code_t::device_k;
             return fanout_t::vendor_t::copy(traversal.api(), first_outputs + walked_bytes + shard * block_bytes, block,
                                             block_bytes, traversal.stream());
         };
@@ -3048,7 +3043,7 @@ struct vram_amd_indexes {
             std::size_t const own_bytes = shard ? partials_bytes : first_own_bytes;
             byte_t* const outputs = traversal.allocator().allocate(shared_bytes + own_bytes);
             if (!outputs) return status_code_t::out_of_memory_k;
-            if (!shard) first_outputs = outputs, first_traversal = &traversal;
+            if (!shard) first_outputs = outputs;
             byte_t* const device_nominee_offsets = outputs + row_offsets_bytes;
             byte_t* const device_entries = device_nominee_offsets + nominee_offsets_bytes;
             byte_t* const partials = device_entries + entries_bytes;
@@ -3074,7 +3069,7 @@ struct vram_amd_indexes {
                 nk::matrix_span<dot_result_t> {reinterpret_cast<dot_result_t*>(partials), nominees_count, longest},
                 traversal);
             if (failed(status) || !shard) return status;
-            if (failed(traversal.follow(*first_traversal))) return status_code_t::device_k;
+            if (failed(fanout.follow_first(shard))) return status_code_t::device_k;
             byte_t* const first_partials = first_outputs + row_offsets_bytes + nominee_offsets_bytes +
                                            aligned(entries_ends[0] * sizeof(vram_gathered_row_t));
             return fanout_t::vendor_t::copy(shard_api, first_partials + shard * partials_bytes, partials,
@@ -3173,13 +3168,12 @@ struct vram_amd_indexes {
         // stream's run, the first shard every shard's ranking; a single shard resolves straight
         // into the caller's.
         byte_t* first_outputs = nullptr;
-        traversal_context_t* first_traversal = nullptr;
         auto search_shard = [&](std::size_t shard, traversal_context_t& traversal,
                                 std::size_t visible) noexcept -> status_t {
             byte_t* const outputs = traversal.allocator().allocate(shard ? walked_bytes + block_bytes
                                                                          : first_outputs_bytes);
             if (!outputs) return status_code_t::out_of_memory_k;
-            if (!shard) first_outputs = outputs, first_traversal = &traversal;
+            if (!shard) first_outputs = outputs;
             node_id_t* const ids = reinterpret_cast<node_id_t*>(outputs);
             distance_t* const walked_distances = reinterpret_cast<distance_t*>(outputs + ids_bytes);
             auto const [found, found_status] = shards_[shard].index->submit_search_(
@@ -3195,9 +3189,8 @@ struct vram_amd_indexes {
                 return resolved;
             // On the shard's own stream, so the copy follows its resolution; unified addressing
             // tells the two devices apart. The first shard's staging may have grown on its stream,
-            // which its context recorded when it queued, so following that mark orders the copy
-            // after the growth without the host waiting.
-            return succeeded(traversal.follow(*first_traversal)) &&
+            // so following that stream orders the copy after the growth without the host waiting.
+            return succeeded(fanout.follow_first(shard)) &&
                            traversal.api().copy_async(first_outputs + walked_bytes + shard * block_bytes, block,
                                                       block_bytes, hip_copy_default_k,
                                                       traversal.stream()) == hip_success_k

@@ -89,6 +89,7 @@ pub struct usearch_sequence_load_ram_t {
     pub completion: usearch_completion_t,
     pub path: usearch_bytes_view_t,
     pub ram: usearch_ram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub weights: *const usearch_sequence_weights_t,
     pub progress: usearch_progress_t,
@@ -102,6 +103,7 @@ pub struct usearch_sequence_load_ram_buffer_t {
     pub completion: usearch_completion_t,
     pub buffer: usearch_bytes_view_t,
     pub ram: usearch_ram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub weights: *const usearch_sequence_weights_t,
     pub progress: usearch_progress_t,
@@ -115,6 +117,7 @@ pub struct usearch_sequence_load_vram_t {
     pub completion: usearch_completion_t,
     pub path: usearch_bytes_view_t,
     pub vram: usearch_vram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub weights: *const usearch_sequence_weights_t,
     pub progress: usearch_progress_t,
@@ -128,6 +131,7 @@ pub struct usearch_sequence_load_vram_buffer_t {
     pub completion: usearch_completion_t,
     pub buffer: usearch_bytes_view_t,
     pub vram: usearch_vram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub weights: *const usearch_sequence_weights_t,
     pub progress: usearch_progress_t,
@@ -1101,6 +1105,7 @@ impl SequenceIndex {
                 completion: usearch_completion_blocking_k,
                 path: path_view(config.path)?,
                 ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 weights: weights_slot(config.weights.as_ref(), &mut weights),
                 progress,
@@ -1124,6 +1129,7 @@ impl SequenceIndex {
                 completion: usearch_completion_blocking_k,
                 path: path_view(config.path)?,
                 vram: vram_options(config.devices, config.gpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 weights: weights_slot(config.weights.as_ref(), &mut weights),
                 progress,
@@ -1147,6 +1153,7 @@ impl SequenceIndex {
                 completion: usearch_completion_blocking_k,
                 buffer: config.buffer.into(),
                 ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 weights: weights_slot(config.weights.as_ref(), &mut weights),
                 progress,
@@ -1170,6 +1177,7 @@ impl SequenceIndex {
                 completion: usearch_completion_blocking_k,
                 buffer: config.buffer.into(),
                 vram: vram_options(config.devices, config.gpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 weights: weights_slot(config.weights.as_ref(), &mut weights),
                 progress,
@@ -1316,7 +1324,7 @@ pub trait SequenceVerbs<'index>: Copy {
             handles: Handles::of(index, executor),
             key,
             arena,
-            sequences: TapeEntries::new(),
+            sequences: TapeEntries::new(arena),
         })
     }
 
@@ -1569,7 +1577,7 @@ impl<'index> SequenceCursor<'index> {
         arena: &'arena mut Arena<'_>,
     ) -> Result<DenseBatch<'arena>> {
         let mut batch = DenseBatch {
-            arena: PhantomData,
+            arena,
             keys: usearch_keys_view_t::default(),
             links: linked.then(usearch_keys_tape_view_t::default),
             written: 0,
@@ -2237,7 +2245,7 @@ mod tests {
 
         let mut arena = Arena::new().unwrap();
         let stored = index.get(shared, &mut arena).unwrap();
-        assert_eq!(stored.iter().collect::<Vec<_>>(), [&b"kitten"[..], &b"sitting"[..]]);
+        assert_eq!(stored.iter().unwrap().collect::<Vec<_>>(), [&b"kitten"[..], &b"sitting"[..]]);
         assert_eq!(index.get(Key::from(8u64), &mut arena).unwrap().written(), 0, "an absent key yields none");
     }
 
@@ -2279,7 +2287,7 @@ mod tests {
         let index = populated_index(32, 0, case_stream_key(0)).unwrap();
         let mut arena = Arena::new().unwrap();
         let saved = index.save_buffer(&mut arena).unwrap();
-        let monolith = saved.view();
+        let monolith = saved.view().unwrap();
         assert!(!monolith.is_empty());
 
         assert_eq!(SequenceIndex::metadata_buffer(monolith).unwrap().metric, SequenceMetric::LevenshteinBytes);

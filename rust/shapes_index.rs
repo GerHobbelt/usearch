@@ -79,6 +79,7 @@ pub struct usearch_shapes_load_ram_t {
     pub completion: usearch_completion_t,
     pub path: usearch_bytes_view_t,
     pub ram: usearch_ram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub progress: usearch_progress_t,
 }
@@ -91,6 +92,7 @@ pub struct usearch_shapes_load_ram_buffer_t {
     pub completion: usearch_completion_t,
     pub buffer: usearch_bytes_view_t,
     pub ram: usearch_ram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub progress: usearch_progress_t,
 }
@@ -103,6 +105,7 @@ pub struct usearch_shapes_load_vram_t {
     pub completion: usearch_completion_t,
     pub path: usearch_bytes_view_t,
     pub vram: usearch_vram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub progress: usearch_progress_t,
 }
@@ -115,6 +118,7 @@ pub struct usearch_shapes_load_vram_buffer_t {
     pub completion: usearch_completion_t,
     pub buffer: usearch_bytes_view_t,
     pub vram: usearch_vram_options_t,
+    pub connectivity: usize,
     pub values_per_key: usize,
     pub progress: usearch_progress_t,
 }
@@ -1066,6 +1070,7 @@ impl ShapesIndex {
                 completion: usearch_completion_blocking_k,
                 path: path_view(config.path)?,
                 ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 progress,
             })
@@ -1087,6 +1092,7 @@ impl ShapesIndex {
                 completion: usearch_completion_blocking_k,
                 path: path_view(config.path)?,
                 vram: vram_options(config.devices, config.gpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 progress,
             })
@@ -1108,6 +1114,7 @@ impl ShapesIndex {
                 completion: usearch_completion_blocking_k,
                 buffer: config.buffer.into(),
                 ram: ram_options(config.memory_domains, config.cpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 progress,
             })
@@ -1129,6 +1136,7 @@ impl ShapesIndex {
                 completion: usearch_completion_blocking_k,
                 buffer: config.buffer.into(),
                 vram: vram_options(config.devices, config.gpu_class_ceiling),
+                connectivity: 0,
                 values_per_key: config.values_per_key,
                 progress,
             })
@@ -1270,7 +1278,7 @@ pub trait ShapesVerbs<'index>: Copy {
             handles: Handles::of(index, executor),
             key,
             arena,
-            shapes: TapeEntries::new(),
+            shapes: TapeEntries::new(arena),
         })
     }
 
@@ -1518,7 +1526,7 @@ impl<'index> ShapesCursor<'index> {
         arena: &'arena mut Arena<'_>,
     ) -> Result<DenseBatch<'arena>> {
         let mut batch = DenseBatch {
-            arena: PhantomData,
+            arena,
             keys: usearch_keys_view_t::default(),
             links: linked.then(usearch_keys_tape_view_t::default),
             written: 0,
@@ -2193,7 +2201,7 @@ mod tests {
         let mut arena = Arena::new().unwrap();
         let stored = index.get::<f32>(shared, &mut arena).unwrap();
         assert_eq!(stored.written(), 2);
-        for (restored, inserted) in stored.iter().zip(&shapes) {
+        for (restored, inserted) in stored.iter().unwrap().zip(&shapes) {
             assert_eq!(restored.len(), inserted.len());
             let flat = |cloud: &[[f32; 3]]| cloud.iter().flatten().copied().collect::<Vec<f32>>();
             assert_close_rows(&flat(restored), &flat(inserted), 1e-4);
@@ -2239,7 +2247,7 @@ mod tests {
         let index = populated_index(32, 0, case_stream_key(0)).unwrap();
         let mut arena = Arena::new().unwrap();
         let saved = index.save_buffer(&mut arena).unwrap();
-        let monolith = saved.view();
+        let monolith = saved.view().unwrap();
         assert!(!monolith.is_empty());
 
         assert_eq!(ShapesIndex::metadata_buffer(monolith).unwrap().metric, ShapesMetric::Chamfer);

@@ -15,7 +15,7 @@
 #include <cstring> // `std::memcpy` - strided keys and coordinates packed into the arena
 
 #include <array>            // `std::array` - the predicate's batch
-#include <bit>              // `std::bit_cast` - the C key struct & `us::utilities::uuid128_t` share sixteen bytes
+#include <bit>              // `std::bit_cast` - the C key struct & `us::util::uuid128_t` share sixteen bytes
 #include <initializer_list> // `std::initializer_list` - the inputs a call checks against its arena
 #include <memory>           // `std::unique_ptr` - the executor's topology
 #include <mutex>            // `std::lock_guard` over the ticks' lock
@@ -29,7 +29,7 @@
 #include <forkunion/forkunion.hpp>    // `fu::topology_t` - the executor factories' discovery
 #include <forkunion/atomics.hpp>      // `fu::standard_atomic_ref` & kin - the classes' atomic references
 #include <forkunion/capabilities.hpp> // `fu::x86_pause_t`, `fu::arm64_wfe_t` & waiter kin
-#include <forkunion/types.hpp>        // `fu::spin_mutex_t` - the ticks' lock
+#include <forkunion/locks.hpp>        // `fu::spin_mutex_t` - the ticks' lock
 #include <numkong/capabilities.h>     // `nk_capability_t`, `nk_configure_thread_cpu` - compute masks, AMX grant
 #include <stringzilla/capabilities.h> // `sz_capability_t` - the basic modalities' kit masks
 #include <numkong/vector.hpp>         // `nk::vector_view` - the rows a value lookup resolves
@@ -222,7 +222,7 @@ inline bool crossed(util::expected<value_type_> const& result, usearch_traversal
     return result || propagate_error(result.status, outcome);
 }
 
-/** The C key struct and the engine's @c utilities::uuid128_t share sixteen bytes: one bit cast. */
+/** The C key struct and the engine's @c util::uuid128_t share sixteen bytes: one bit cast. */
 inline util::uuid128_t uuid_of(usearch_key_t key) noexcept { return std::bit_cast<util::uuid128_t>(key); }
 
 /** Admits every candidate, for a call that names no predicate. */
@@ -1561,14 +1561,22 @@ constexpr gpu_class_mask_t gpu_class_bit(gpu_class_t gpu_class) noexcept {
     return gpu_class_mask_t {1} << static_cast<util::u32_t>(gpu_class);
 }
 
-/** The GPU side of the process, built at its first VRAM call: every vendor's driver, and every
- *  device they report, NVIDIA first, then AMD, then Apple, a device's position here being its
- *  USearch ordinal, beside the classes whose units its loader took; a device no class runs on is
- *  listed too, and refuses work. */
+using util::kernel_tables;
+
+#pragma region Shared VRAM
+
+/** The GPU side of the process, built at its first VRAM call: every vendor's driver, every device
+ *  they report, NVIDIA first, then AMD, then Apple, a device's position here being its ordinal in
+ *  the C interface, the classes whose bundles loaded on each, and every vendor's kernels, loaded
+ *  once per device and shared by every executor there. A device no class runs on is listed too and
+ *  refuses all work. */
 struct gpu_runtime_t {
     util::gpu_drivers_t drivers;
     util::gpu_device_t devices[3 * util::gpu_devices_capacity_k];
     gpu_class_mask_t loaded[3 * util::gpu_devices_capacity_k] = {};
+    kernel_tables<util::cuda_module_t> cuda_kernels;
+    kernel_tables<util::hip_module_t> hip_kernels;
+    kernel_tables<util::metal_module_t> metal_kernels;
     std::size_t devices_count = 0;
 
     gpu_runtime_t() noexcept;
@@ -1589,10 +1597,21 @@ inline std::span<util::gpu_device_t const> gpu_devices() noexcept {
     return {runtime.devices, runtime.devices_count};
 }
 
-/** The classes whose units load on each device @ref gpu_devices lists, asked once at listing. */
+/** The classes whose bundles load on each device @ref gpu_devices lists, asked once at listing. */
 inline std::span<gpu_class_mask_t const> gpu_classes_loaded() noexcept {
     gpu_runtime_t const& runtime = gpu_runtime();
     return {runtime.loaded, runtime.devices_count};
+}
+
+#pragma endregion Shared VRAM
+
+/** USearch's optional entries of the vendor @p executor drives, which a shard's storage maps
+ *  through. */
+inline util::cuda_extensions_t const& gpu_extensions_of(util::cuda_executor_t const&) noexcept {
+    return gpu_drivers().extensions.cuda;
+}
+inline util::hip_extensions_t const& gpu_extensions_of(util::hip_executor_t const&) noexcept {
+    return gpu_drivers().extensions.hip;
 }
 
 /** Whether the build compiled device code for @p gpu_class, as CMake decided and told the dispatch
@@ -1713,14 +1732,6 @@ inline bool gpu_class_serves(gpu_class_t gpu_class, util::gpu_device_t const& de
     }
 }
 
-inline gpu_runtime_t::gpu_runtime_t() noexcept {
-    devices_count = util::list_gpu_devices(drivers, devices);
-    for (std::size_t position = 0; position != devices_count; ++position)
-        for (usearch_gpu_class_t const gpu_class : gpu_classes_k)
-            if (gpu_class_serves(static_cast<gpu_class_t>(gpu_class), devices[position], drivers))
-                loaded[position] |= gpu_class_bit(static_cast<gpu_class_t>(gpu_class));
-}
-
 /** The class a GPU class extends, the next one down its own lineage, or @c unknown_k past the
  *  lineage's root: the oldest class of each vendor, and CDNA5, which roots its own lineage on the
  *  ROCm floor, since it drops instructions CDNA3 and CDNA4 keep. */
@@ -1793,6 +1804,23 @@ inline gpu_class_t pick_gpu_class(util::gpu_vendor_t vendor, gpu_class_mask_t lo
     case util::gpu_vendor_t::amd_k: return pick_gpu_class(amd_ladder_t {}, loaded, ceiling);
     case util::gpu_vendor_t::apple_k: return pick_gpu_class(apple_ladder_t {}, loaded, ceiling);
     default: return gpu_class_t::unknown_k;
+    }
+}
+
+/** Lists every device the drivers reach, but a vendor whose optional entries USearch's storage
+ *  needs are missing, and keeps the classes whose bundles each one's loader takes. */
+inline gpu_runtime_t::gpu_runtime_t() noexcept {
+    util::gpu_device_t listed[3 * util::gpu_devices_capacity_k];
+    std::size_t const listed_count = util::list_gpu_devices(drivers, listed);
+    for (std::size_t position = 0; position != listed_count; ++position) {
+        util::gpu_device_t const& device = listed[position];
+        if ((device.vendor == util::gpu_vendor_t::nvidia_k && !drivers.extensions.cuda) ||
+            (device.vendor == util::gpu_vendor_t::amd_k && !drivers.extensions.hip))
+            continue;
+        for (usearch_gpu_class_t const gpu_class : gpu_classes_k)
+            if (gpu_class_serves(static_cast<gpu_class_t>(gpu_class), device, drivers))
+                loaded[devices_count] |= gpu_class_bit(static_cast<gpu_class_t>(gpu_class));
+        devices[devices_count++] = device;
     }
 }
 
@@ -1979,6 +2007,25 @@ inline std::size_t named_ordinal(usearch_vram_options_t const& vram, std::size_t
     return vram.devices && vram.devices_count ? static_cast<std::size_t>(vram.devices[shard % vram.devices_count]) : 0;
 }
 
+/** Writes into @p into the listing positions an executor naming no devices drives: the first
+ *  device with a class under @p ceiling, then each later device of its vendor while every device
+ *  taken still shares a class under the ceiling, so the executor spans no devices lacking one. */
+inline util::status_t every_known_gpu(usearch_gpu_class_t ceiling, util::growing_buffer<std::int32_t>& into) noexcept {
+    std::span<util::gpu_device_t const> const listed = gpu_devices();
+    std::span<gpu_class_mask_t const> const loaded = gpu_classes_loaded();
+    if (failed(into.reserve_exactly(listed.size()))) return util::status_code_t::out_of_memory_k;
+    std::size_t first = 0;
+    while (first != listed.size() &&
+           pick_gpu_class(listed[first].vendor, loaded[first], ceiling) == gpu_class_t::unknown_k)
+        ++first;
+    gpu_class_mask_t shared = first != listed.size() ? loaded[first] : 0;
+    for (std::size_t position = first; position != listed.size(); ++position)
+        if (listed[position].vendor == listed[first].vendor &&
+            pick_gpu_class(listed[first].vendor, shared & loaded[position], ceiling) != gpu_class_t::unknown_k)
+            shared &= loaded[position], into.push_back_reserved(static_cast<std::int32_t>(position));
+    return util::status_code_t::success_k;
+}
+
 template <gpu_class_t... classes_>
 consteval std::size_t compiled_rungs(gpu_ladder<classes_...>) noexcept {
     return (std::size_t {gpu_class_compiled(classes_)} + ... + 0);
@@ -2119,6 +2166,10 @@ struct usearch_executor_handle_t {
 
     /** The one call that holds the executor, from its claim to its end. */
     holding_call_t holding_call;
+
+    /** Arenas made with the executor and not yet freed, which refuse its free; set through the
+     *  standard reference, as any thread may make or free one. */
+    util::u32_t arenas = 0;
 
     std::variant<util::ram_executor_t, nvme_executor_t, util::gpu_executor_t> residency;
 };
@@ -2283,6 +2334,23 @@ inline util::status_t visit_executor(usearch_executor_handle_t& executor, visito
         executor.residency);
 }
 
+/** Visits the GPU executor @p executor holds and its stream at @p position, refusing a host
+ *  executor and a position past its streams. */
+template <typename visitor_type_>
+inline util::status_t visit_executor_stream(usearch_executor_handle_t& executor, std::size_t position,
+                                            visitor_type_&& visitor) noexcept {
+    util::gpu_executor_t* const gpus = std::get_if<util::gpu_executor_t>(&executor.residency);
+    if (!gpus) return {util::status_code_t::unsupported_k, "A host executor drives no stream"};
+    return std::visit(
+        [&]<typename kind_type_>(kind_type_& kind) noexcept -> util::status_t {
+            if constexpr (std::is_same_v<kind_type_, std::monostate>) return {util::status_code_t::device_k};
+            else if (position >= kind.size())
+                return {util::status_code_t::invalid_argument_k, "No stream of the executor holds the position"};
+            else return visitor(kind, kind.stream(position));
+        },
+        *gpus);
+}
+
 /** The residency's executor inside @p executor 's variant: an NVMe executor serves RAM work through
  *  its threads, and GPU executors nest one level deeper. */
 template <typename executor_type_>
@@ -2335,8 +2403,8 @@ struct usearch_arena_handle_t {
     /** Device memory on the first stream of the executor the arena was made for, or none. */
     util::gpu_arena_t device_memory;
 
-    /** The executor whose first stream the device memory rides, the only one whose calls it serves;
-     *  null for host pages, which serve any. */
+    /** The executor the arena was made with, which counts it until its free. Device memory rides
+     *  the first stream of a VRAM one and serves only its calls; host pages serve any. */
     usearch_executor_t executor = nullptr;
 
     /** The outcome of the call holding the arena, from its claim until just before its final store;
@@ -2346,20 +2414,40 @@ struct usearch_arena_handle_t {
     /** Executor calls naming the arena that have not ended, which its free waits out. */
     util::u32_t named_calls = 0;
 
+    /** Exports of the arena's outputs a consumer still holds, opened and closed by the bindings;
+     *  while any is open, no call rewinds the arena and its free frees nothing. */
+    util::u32_t exports = 0;
+
+    /** Calls that took the arena and found no export open, each advancing it once before it
+     *  writes, through the standard reference; @c usearch_arena_generation reads it. */
+    util::u64_t generation = 0;
+
     /** Where the memory lives: host pages, or a device's VRAM. */
     arena_residency_t residency() const noexcept {
         return device_memory ? vram_residency(static_cast<std::size_t>(device_memory.device())) : ram_residency_k;
     }
 };
 
-/** Holds @p arena for the call whose outcome is @p call, answering whether it was free or already
- *  that call's; a null arena holds nothing, left for the verb to refuse. */
-inline bool hold_arena(usearch_arena_t arena, usearch_outcome_t const* call) noexcept {
-    if (!arena) return true;
+/** How a call stands with an arena it names: refused by another holder, newly taken, or taken
+ *  before by itself. */
+enum class arena_hold_t { refused_k, taken_k, retaken_k };
+
+/** Holds @p arena for the call whose outcome is @p call ; a null arena holds nothing, left for the
+ *  verb to refuse, and has no generation to advance. */
+inline arena_hold_t hold_arena(usearch_arena_t arena, usearch_outcome_t const* call) noexcept {
+    if (!arena) return arena_hold_t::retaken_k;
     usearch_outcome_t const* holder = nullptr;
-    return fu::standard_atomic_ref<usearch_outcome_t const*>(arena->holder)
-               .compare_exchange_strong(holder, call, std::memory_order_acquire, std::memory_order_acquire) ||
-           holder == call;
+    if (fu::standard_atomic_ref<usearch_outcome_t const*> {arena->holder}.compare_exchange_strong(
+            holder, call, std::memory_order_seq_cst, std::memory_order_acquire))
+        return arena_hold_t::taken_k;
+    return holder == call ? arena_hold_t::retaken_k : arena_hold_t::refused_k;
+}
+
+/** Whether a consumer still holds an export of @p arena 's outputs; a null arena has none. A call
+ *  reads it after taking the arena, and an export after counting itself, so of a call and an export
+ *  racing for one arena, at least one sees the other and backs out. */
+inline bool exported(usearch_arena_t arena) noexcept {
+    return arena && fu::standard_atomic_ref<util::u32_t>(arena->exports).load(std::memory_order_seq_cst) != 0;
 }
 
 /** Lets go of @p arena when the call whose outcome is @p call holds it. */
@@ -2369,24 +2457,34 @@ inline void release_arena(usearch_arena_t arena, usearch_outcome_t const* call) 
             .compare_exchange_strong(call, nullptr, std::memory_order_release, std::memory_order_relaxed);
 }
 
-/** Where @c usearch_gpu_devices lists the device @p arena lives on, or 0 for host pages; the arena
- *  keeps its vendor's own ordinal, which the listing maps back. */
-inline std::size_t arena_device_ordinal(usearch_arena_handle_t const& arena) noexcept {
-    util::gpu_executor_t const* const devices = arena.executor
-                                                    ? std::get_if<util::gpu_executor_t>(&arena.executor->residency)
-                                                    : nullptr;
-    if (!devices) return 0;
-    util::gpu_vendor_t const vendor = std::visit(
-        []<typename executor_type_>(executor_type_ const&) noexcept {
-            if constexpr (is_gpu_executor<executor_type_>) return executor_type_::vendor_k;
-            else return util::gpu_vendor_t::unknown_k;
+/** Where @p arena 's outputs live: host pages, readable and on no device, or one device's memory,
+ *  which host code may read only on Apple's shared memory; the arena keeps its vendor's own
+ *  ordinal, and @c usearch_gpu_devices maps it back to a position. */
+inline usearch_arena_description_t arena_description(usearch_arena_handle_t const& arena) noexcept {
+    usearch_arena_description_t described {usearch_residency_ram_k, -1, usearch_gpu_vendor_unknown_k, -1,
+                                           usearch_host_access_readable_k};
+    std::visit(
+        [&]<typename arena_type_>(arena_type_ const& placed) noexcept {
+            if constexpr (!std::is_same_v<arena_type_, std::monostate>) {
+                constexpr util::gpu_vendor_t vendor = std::is_same_v<arena_type_, util::cuda_device_arena_t>
+                                                          ? util::gpu_vendor_t::nvidia_k
+                                                      : std::is_same_v<arena_type_, util::hip_device_arena_t>
+                                                          ? util::gpu_vendor_t::amd_k
+                                                          : util::gpu_vendor_t::apple_k;
+                int const vendor_ordinal = placed.device();
+                described.residency = usearch_residency_vram_k;
+                described.vendor = static_cast<usearch_gpu_vendor_t>(vendor);
+                described.vendor_ordinal = static_cast<std::int32_t>(vendor_ordinal);
+                if (vendor != util::gpu_vendor_t::apple_k) described.host_access = usearch_host_access_refused_k;
+                std::span<util::gpu_device_t const> const listed = gpu_devices();
+                for (std::size_t ordinal = 0; ordinal != listed.size(); ++ordinal)
+                    if (listed[ordinal].vendor == vendor &&
+                        static_cast<int>(listed[ordinal].vendor_ordinal) == vendor_ordinal)
+                        described.device = static_cast<std::int32_t>(ordinal);
+            }
         },
-        *devices);
-    std::span<util::gpu_device_t const> const listed = gpu_devices();
-    for (std::size_t ordinal = 0; ordinal != listed.size(); ++ordinal)
-        if (listed[ordinal].vendor == vendor && listed[ordinal].vendor_ordinal == arena.residency().device)
-            return ordinal;
-    return 0;
+        arena.device_memory.arena);
+    return described;
 }
 
 /** Whether @p address lies in memory @p arena handed out, which its next rewind reuses or frees. */
@@ -2437,8 +2535,18 @@ inline usearch_arena_handle_t* claim_arena(usearch_arena_t arena, usearch_outcom
         return propagate_error(usearch_status_device_k, outcome,
                                "A device arena serves calls on the executor that made it"),
                nullptr;
-    if (!hold_arena(arena, call))
+    // A call on an executor took the arena at its entry, which checked the exports and advanced it
+    arena_hold_t const hold = hold_arena(arena, call);
+    if (hold == arena_hold_t::refused_k)
         return propagate_error(usearch_status_contended_k, outcome, "The arena serves another call"), nullptr;
+    if (hold == arena_hold_t::taken_k) {
+        if (exported(arena))
+            return release_arena(arena, call),
+                   propagate_error(usearch_status_contended_k, outcome, "An export of the arena's outputs is open"),
+                   nullptr;
+        // Relaxed, as the arena hold's release and the export handshake order it for readers
+        fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
+    }
     for (void const* input : inputs)
         if (input && arena_contains(*arena, input))
             return propagate_error(usearch_status_invalid_argument_k, outcome,
@@ -2882,9 +2990,28 @@ template <auto verb_, typename arguments_type_>
 inline bool submitted(arguments_type_* arguments) noexcept {
     usearch_executor_t const executor = arguments->executor;
     if (!executor || holding_executor_of(*arguments)) return false;
+    if (exported(arena_of(*arguments)))
+        return propagate_error(usearch_status_contended_k, arguments->outcome,
+                               "An export of the arena's outputs is open"),
+               true;
     holding_call_t& call = executor->holding_call;
     if (host_outcome_verbs().take_claim(&call.claim) == call_claim_t::held_k)
         return propagate_error(usearch_status_contended_k, arguments->outcome, "Another call holds the executor"), true;
+    usearch_arena_t const arena = arena_of(*arguments);
+    arena_hold_t const hold = hold_arena(arena, arguments->outcome);
+    // An export opened since the check above sees the hold and backs out, or this load sees it
+    bool const export_open = hold == arena_hold_t::taken_k && exported(arena);
+    if (hold == arena_hold_t::refused_k || export_open) {
+        if (export_open) release_arena(arena, arguments->outcome);
+        host_outcome_verbs().release_claim(&call.claim);
+        return propagate_error(
+                   usearch_status_contended_k, arguments->outcome,
+                   export_open ? "An export of the arena's outputs is open" : "The arena serves another call"),
+               true;
+    }
+    // Relaxed, as the arena hold's release and the export handshake order it for readers
+    if (hold == arena_hold_t::taken_k)
+        fu::standard_atomic_ref<util::u64_t> {arena->generation}.fetch_add(1, std::memory_order_relaxed);
     await_delegated_call(*executor);
     call.outcome = arguments->outcome;
     call.named_calls = raise_named_calls(*arguments);
@@ -2905,9 +3032,11 @@ inline bool submitted(arguments_type_* arguments) noexcept {
         verb_(delegated);
         end_call(held);
     };
-    if (util::failed(threads_of(*executor)->unsafe_for_threads(delegated_body, executor)))
-        return call.recorded = {usearch_status_contended_k, "The pool runs another dispatch"}, end_call(*executor),
-               true;
+    if (util::failed(threads_of(*executor)->unsafe_for_threads(delegated_body, executor))) {
+        // No body runs to let go of the arena the entry took
+        release_arena(arena, arguments->outcome);
+        call.recorded = {usearch_status_contended_k, "The pool runs another dispatch"}, end_call(*executor);
+    }
     return true;
 }
 

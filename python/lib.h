@@ -257,13 +257,12 @@ typedef struct Executor {
     /** The library's executor as verbs read it, NULL once closed. */
     _Atomic(usearch_executor_t) handle;
 
-    /** The library's executor, freed once nothing holds it. */
+    /** The library's executor this object frees as it dies, which no verb, arena or result can
+     *  race, as each holds the object. */
     usearch_executor_t owned;
-
-    /** One while it is open, plus one per GPU arena it made that is still alive, since each frees
-     *  on its first stream. */
-    atomic_size_t holds;
 } Executor;
+
+struct arena_buffer_dlpack_t;
 
 /** The memory every output whose length scales with a call lands in, rewound by the next call
  *  handed it. */
@@ -271,9 +270,13 @@ typedef struct Arena {
     PyObject ob_base;
     usearch_arena_t handle;
 
-    /** The @c Executor a GPU arena serves alone, held until the arena is freed; NULL for host
-     *  pages. */
+    /** The @c Executor that made it, held until the arena is freed; NULL for the calling thread's
+     *  host pages. */
     PyObject* executor;
+
+    /** Dropped DLPack exports still open, whose consumers' streams the arena's stream must follow
+     *  before its next call rewinds the memory, each closed once followed. */
+    _Atomic(struct arena_buffer_dlpack_t*) unfollowed;
 } Arena;
 
 /** A C enum mirrored as an `enum.IntEnum`, its members spelled by the C name table. */
@@ -295,7 +298,8 @@ typedef struct usearch_py_enum_t {
 extern usearch_py_enum_t usearch_py_status, usearch_py_mood, usearch_py_dense_metric, usearch_py_scalar,
     usearch_py_residency, usearch_py_traversal, usearch_py_cpu_class, usearch_py_gpu_class, usearch_py_nvme_class;
 extern usearch_py_enum_t usearch_py_sequence_metric, usearch_py_shapes_metric, usearch_py_geospatial_relation,
-    usearch_py_refine_verdict, usearch_py_phase, usearch_py_predicate_cost;
+    usearch_py_refine_verdict, usearch_py_phase, usearch_py_predicate_cost, usearch_py_gpu_vendor,
+    usearch_py_host_access;
 
 /**
  *  @brief Builds every mirrored enum's class from `enum.IntEnum` and adds it to @p module, one
@@ -379,6 +383,10 @@ typedef struct usearch_py_call_t {
 
     /** The @c Arena the outputs land in, held; NULL for a verb with none. */
     PyObject* arena;
+
+    /** The arena's generation this call makes once it takes the arena, which its answer must
+     *  still find. */
+    uint64_t generation;
 
     /** The object the library writes the outputs into and the call answers; NULL answers None. */
     PyObject* result;
@@ -533,8 +541,8 @@ int usearch_py_matrix_bytes(size_t rows, size_t columns, size_t unit, Py_ssize_t
 int usearch_py_scalar_from_object(PyObject* object, char const* field, usearch_scalar_t* kind);
 
 /**
- *  @brief Views a contiguous-rowed matrix, PEP 3118 first, @c __array_interface__ second, and
- *      an Arrow column third.
+ *  @brief Views a contiguous-rowed matrix through DLPack, versioned then legacy, an Arrow column,
+ *      device then host, the CUDA Array Interface, PEP 3118, then @c __array_interface__ .
  *
  *  A one-dimensional input is read as a single row, matching the C surface's rule that one
  *  vector is a one-row matrix. Only the row stride may vary; a strided column would force a
@@ -542,6 +550,7 @@ int usearch_py_scalar_from_object(PyObject* object, char const* field, usearch_s
  *  that forbids writing is accepted.
  *
  *  @param[in] object The tensor-like input.
+ *  @param[in] executor The call's executor, which follows a producer still writing, or NULL.
  *  @param[in] scalar_hint Names the scalar kind; unknown infers it from the buffer, and a named one
  *      must be as wide as the buffer's own items.
  *  @param[out] view The viewed matrix, whose @c columns counts logical dimensions rather than
@@ -549,8 +558,12 @@ int usearch_py_scalar_from_object(PyObject* object, char const* field, usearch_s
  *  @param[out] backing Storage the view points into; release it with @c usearch_py_buffer_release.
  *  @return 0 on success, -1 with an exception set otherwise.
  */
-int usearch_py_matrix_from_object(PyObject* object, usearch_scalar_t scalar_hint, usearch_matrix_view_t* view,
-                                  usearch_py_buffer_backing_t* backing);
+int usearch_py_matrix_from_object(PyObject* object, usearch_executor_t executor, usearch_scalar_t scalar_hint,
+                                  usearch_matrix_view_t* view, usearch_py_buffer_backing_t* backing);
+
+/** Orders the calls of @p executor after a foreign producer, its @p event or its @p stream, then
+ *  waits for it from the host, as the host may read what it writes; 0, or -1 raising. */
+int usearch_py_executor_follow_and_drain(usearch_executor_t executor, void* event, void* stream);
 
 /**
  *  @brief Views a writable contiguous byte run of exactly @p bytes for state the caller passes a
@@ -669,21 +682,46 @@ int usearch_py_optional_executor_from_object(PyObject* object, usearch_executor_
 /** Asks the library where the outputs of the @c Arena @p arena live; 0, or -1 with an exception. */
 int usearch_py_arena_describe(PyObject* arena, usearch_arena_description_t* description);
 
+/** Whether host code may read the outputs of the @c Arena @p arena: 1 or 0, or -1 with an
+ *  exception set. */
+int usearch_py_host_readable(PyObject* arena);
+
+/** Raises @c DeviceError when host code may not read the outputs of @p arena; 0, or -1 with an
+ *  exception set. Guards every accessor that dereferences an output on the host. */
+int usearch_py_refuse_host_read(PyObject* arena);
+
 /** The handle of the @c Arena @p arena, or NULL for none, which the library refuses. */
 usearch_arena_t usearch_py_arena_handle(PyObject* arena);
 
-/** The handle of the @c Arena @p object, or NULL for None; 0, or -1 with a @c TypeError set. */
-int usearch_py_arena_from_object(PyObject* object, usearch_arena_t* handle);
+/**
+ *  @brief The @c Arena a call through @p receiver writes into: @p object, or, for NULL or None, a
+ *      fresh one where the receiver's executor computes, which only the call's result holds.
+ *  @return A new reference, or NULL with an exception set.
+ */
+PyObject* usearch_py_arena_for_call(usearch_py_receiver_t const* receiver, PyObject* object);
 
-/** Holds the @c Arena @p object in @p call, or none for None; 0, or -1 with a @c TypeError set. */
-int usearch_py_call_hold_arena(usearch_py_call_t* call, PyObject* object);
+/** Holds the @c Arena that @c usearch_py_arena_for_call answers in @p call, stamping the generation
+ *  the call makes; 0, or -1 with an exception set. */
+int usearch_py_call_hold_arena(usearch_py_receiver_t const* receiver, usearch_py_call_t* call, PyObject* object);
 
 /**
- *  @brief Holds the @c Arena @p object in @p call, or none for None, and opens its result of
- *      @p type over it, which leads with its arena as @c ArenaBuffer does.
+ *  @brief Holds the arena of @p object in @p call and opens its result of @p type over it, which
+ *      leads with its arena and generation as @c ArenaBuffer does.
  *  @return The result the library writes into, or NULL with an exception set.
  */
-void* usearch_py_call_arena(usearch_py_call_t* call, PyObject* object, PyTypeObject* type);
+void* usearch_py_call_arena(usearch_py_receiver_t const* receiver, usearch_py_call_t* call, PyObject* object,
+                            PyTypeObject* type);
+
+/**
+ *  @brief Opens one export of the arena @p view reads, a result of any type leading with its arena
+ *      and generation, and checks that generation is current, so no call rewinds the memory until
+ *      @c usearch_py_view_export_close.
+ *  @return 0, or -1 with a @c ValueError set once a later call took the arena.
+ */
+int usearch_py_view_export_open(PyObject* view);
+
+/** Closes one export @c usearch_py_view_export_open opened on the arena @p view reads. */
+void usearch_py_view_export_close(PyObject* view);
 
 /** Opens the result of @p type, a report the library writes into, as the answer of @p call; NULL
  *  with an exception set. */
@@ -695,6 +733,9 @@ typedef struct ArenaBuffer {
 
     /** The arena the output lives in, kept alive so the memory outlives every other name for it. */
     PyObject* arena;
+
+    /** The arena's generation the output was made under; any other reads as stale. */
+    uint64_t generation;
 
     /** The rows a call writes into a @c DenseVectors, which hold its scalar and columns; zeroed
      *  for every other output. */
@@ -709,12 +750,16 @@ typedef struct ArenaBuffer {
     int rank;
     Py_ssize_t shape[3];
     Py_ssize_t strides[3];
+
+    /** Reads of @c __cuda_array_interface__; each counts as an export until the view dies. */
+    atomic_size_t cuda_array_interface_reads;
 } ArenaBuffer;
 
 /** A ranked run a verb writes into an arena, the slot the library writes its view into. */
 typedef struct Matches {
     PyObject ob_base;
     PyObject* arena;
+    uint64_t generation;
     usearch_matches_view_t view;
 
     /** Rows in each output, one per query. */
@@ -725,6 +770,7 @@ typedef struct Matches {
 typedef struct DenseProducts {
     PyObject ob_base;
     PyObject* arena;
+    uint64_t generation;
     usearch_matches_tape_view_t view;
 
     /** The left rows or queries, one fewer than the offsets. */
@@ -749,8 +795,8 @@ PyObject* usearch_py_rows_answer(usearch_py_call_t* call);
  *
  *  @return A new reference, or @c NULL with an exception set.
  */
-PyObject* usearch_py_arena_buffer(PyTypeObject* type, PyObject* arena, void const* data, char const* format,
-                                  Py_ssize_t item_bytes, Py_ssize_t const* shape, int rank);
+PyObject* usearch_py_arena_buffer(PyTypeObject* type, PyObject* arena, uint64_t generation, void const* data,
+                                  char const* format, Py_ssize_t item_bytes, Py_ssize_t const* shape, int rank);
 
 /**
  *  @brief A @c DenseVectors over the @p count rows a call wrote packed into the @c Arena @p arena.
@@ -760,22 +806,25 @@ PyObject* usearch_py_arena_buffer(PyTypeObject* type, PyObject* arena, void cons
  *
  *  @return A new reference, or NULL with an exception set.
  */
-PyObject* usearch_py_rows_new(PyObject* arena, usearch_rows_view_t const* rows, size_t count);
+PyObject* usearch_py_rows_new(PyObject* arena, uint64_t generation, usearch_rows_view_t const* rows, size_t count);
 
-/** A new @c Matches over the @p queries a ranked verb wrote into @p arena; NULL with an exception
- *  set. */
-PyObject* usearch_py_matches_new(PyObject* arena, usearch_matches_view_t const* matches, size_t queries);
+/** A new @c Matches over the @p queries a ranked verb wrote into @p arena under @p generation; NULL
+ *  with an exception set. */
+PyObject* usearch_py_matches_new(PyObject* arena, uint64_t generation, usearch_matches_view_t const* matches,
+                                 size_t queries);
 
 /** A new @c DenseProducts over the @p pairs across @p queries left rows or queries @c multiply or
  *  @c maxsim wrote into @p arena, and the pairs it @p required; NULL with an exception set. */
-PyObject* usearch_py_products_new(PyObject* arena, usearch_matches_tape_view_t const* products, size_t queries,
-                                  size_t pairs, size_t required);
+PyObject* usearch_py_products_new(PyObject* arena, uint64_t generation, usearch_matches_tape_view_t const* products,
+                                  size_t queries, size_t pairs, size_t required);
 
 extern char const doc_version[];
+extern char const doc_refuse_host_read[];
 extern char const doc_capabilities_compiled[];
 extern char const doc_capabilities_available[];
 
 PyObject* api_version(PyObject* self, PyObject* unused);
+PyObject* api_refuse_host_read(PyObject* self, PyObject* description);
 PyObject* api_capabilities_compiled(PyObject* self, PyObject* unused);
 PyObject* api_capabilities_available(PyObject* self, PyObject* unused);
 

@@ -42,6 +42,12 @@ import (
 #cgo nocallback usearch_arena_init
 #cgo noescape usearch_arena_describe
 #cgo nocallback usearch_arena_describe
+#cgo noescape usearch_arena_export_open
+#cgo nocallback usearch_arena_export_open
+#cgo noescape usearch_arena_export_close
+#cgo nocallback usearch_arena_export_close
+#cgo noescape usearch_arena_generation
+#cgo nocallback usearch_arena_generation
 #cgo noescape usearch_status_from_name
 #cgo nocallback usearch_status_from_name
 #cgo noescape usearch_scalar_from_name
@@ -500,6 +506,7 @@ func (call *call) rows(matrix RowsView) C.usearch_rows_view_t {
 type MatchesView struct {
 	raw     C.usearch_matches_view_t
 	queries uint
+	arena   arenaWrite
 }
 
 // Queries reports how many queries the call resolved.
@@ -508,15 +515,20 @@ func (matches MatchesView) Queries() uint { return matches.queries }
 // Columns reports the matches the call made room for per query, at most its wanted - the "k" in "kANN".
 func (matches MatchesView) Columns() uint { return uint(matches.raw.columns) }
 
-// Query views one query's keys and scores from the arena, trimmed to the count that query
-// reported; query must be below Queries.
-func (matches MatchesView) Query(query uint) ([]Key, []Distance) {
+// Query views one query's keys and scores from the arena, trimmed to the count that query reported,
+// refused with StatusDevice when the arena is memory the host may not read; query must be below
+// Queries.
+func (matches MatchesView) Query(query uint) ([]Key, []Distance, error) {
+	if err := matches.arena.open(); err != nil {
+		return nil, nil, err
+	}
+	defer matches.arena.close()
 	columns := matches.Columns()
 	count := min(unsafe.Slice((*uint)(unsafe.Pointer(matches.raw.counts)), matches.queries)[query], columns)
 	from := query * columns
 	keys := unsafe.Slice((*Key)(unsafe.Pointer(matches.raw.keys)), matches.queries*columns)
 	scores := unsafe.Slice((*Distance)(unsafe.Pointer(matches.raw.scores)), matches.queries*columns)
-	return keys[from : from+count], scores[from : from+count]
+	return keys[from : from+count], scores[from : from+count], nil
 }
 
 // MatchesTape is a ragged run of matches a call wrote into its arena, one run per query: every pair
@@ -527,6 +539,7 @@ type MatchesTape struct {
 	queries  uint
 	required uint
 	written  uint
+	arena    arenaWrite
 }
 
 // Queries reports how many left rows the call multiplied, or how many queries it scored.
@@ -540,12 +553,16 @@ func (matches MatchesTape) Required() uint { return matches.required }
 func (matches MatchesTape) Written() uint { return matches.written }
 
 // Query views one query's keys and scores from the arena, a left row's pairs for Multiply; query
-// must be below Queries.
-func (matches MatchesTape) Query(query uint) ([]Key, []Distance) {
+// must be below Queries; refused with StatusDevice when the arena is memory the host may not read.
+func (matches MatchesTape) Query(query uint) ([]Key, []Distance, error) {
+	if err := matches.arena.open(); err != nil {
+		return nil, nil, err
+	}
+	defer matches.arena.close()
 	offsets := unsafe.Slice((*uint)(unsafe.Pointer(matches.raw.offsets)), matches.queries+1)
 	keys := unsafe.Slice((*Key)(unsafe.Pointer(matches.raw.keys)), offsets[matches.queries])
 	scores := unsafe.Slice((*Distance)(unsafe.Pointer(matches.raw.scores)), offsets[matches.queries])
-	return keys[offsets[query]:offsets[query+1]], scores[offsets[query]:offsets[query+1]]
+	return keys[offsets[query]:offsets[query+1]], scores[offsets[query]:offsets[query+1]], nil
 }
 
 // endregion: Matches
@@ -956,6 +973,20 @@ func GPUClassFromName(name string) (GPUClass, error) {
 	return GPUClass(class), nil
 }
 
+// GPUVendor is a GPU maker whose runtime the library drives, as usearch_gpu_devices reports it.
+type GPUVendor int32
+
+const (
+	// GPUVendorUnknown names no vendor, as for host pages.
+	GPUVendorUnknown GPUVendor = C.usearch_gpu_vendor_unknown_k
+	// GPUVendorNVIDIA is NVIDIA, through the CUDA driver.
+	GPUVendorNVIDIA GPUVendor = C.usearch_gpu_vendor_nvidia_k
+	// GPUVendorAMD is AMD, through the HIP runtime.
+	GPUVendorAMD GPUVendor = C.usearch_gpu_vendor_amd_k
+	// GPUVendorApple is Apple, through Metal.
+	GPUVendorApple GPUVendor = C.usearch_gpu_vendor_apple_k
+)
+
 // NvmeClass is an I/O engine USearch drives external memory through, newest first; an NVMe executor
 // pinned to one tries it and degrades down the ladder the media admit.
 type NvmeClass int32
@@ -1042,20 +1073,23 @@ func ExecutorForNvme(
 	return executorOf(block(&call, nil))
 }
 
-// ExecutorForVram opens one non-blocking stream on every named device, created with the executor
-// and destroyed when it closes, all of them driven by the one host thread that calls the verbs -
-// which is why it takes no thread count.
+// ExecutorForVram opens or adopts one non-blocking stream on every named device, destroyed when the
+// executor closes, all of them driven by the one host thread that calls the verbs - which is why it
+// takes no thread count. Empty devices drives every listed device of the first vendor with a known
+// class.
 //
-// Streams is empty; one CUDA stream per device in devices order is declared for the caller's own
-// streams, which answer StatusUnsupported, since the executor drives only its own. Zero
-// scratchLimit lets scratch grow as geometry asks.
+// Streams is empty, or the caller's CUDA or HIP streams, or Metal command queues on Apple, one per
+// device in devices order. A CUDA or HIP stream becomes the executor's, destroyed when it closes; a
+// Metal queue is retained, the executor releasing its own reference while the caller keeps theirs.
+// On an error every stream stays the caller's. Zero scratchLimit lets scratch grow as geometry
+// asks, per device.
 // A gpuClassCeiling no named device loads is refused with StatusUnsupported.
 func ExecutorForVram(
 	devices []int32, gpuClassCeiling GPUClass, streams []unsafe.Pointer, scratchLimit uint,
 ) (*Executor, error) {
 	// The library reads one stream per device from any non-nil pointer, so only this side sees a short list.
 	if len(streams) != 0 && len(streams) != len(devices) {
-		return nil, fail(StatusShapeMismatch, "pass no streams or one per device")
+		return nil, fail(StatusInvalidArgument, "pass no streams or one per device")
 	}
 	var call callWithResult[C.usearch_executor_t]
 	arguments := open[C.usearch_executor_for_vram_t](&call)
@@ -1101,14 +1135,18 @@ func (executor *Executor) Drain(mood Mood) error {
 // Arena is memory the library writes every output whose length scales with a call into - matches,
 // rows, products, monoliths, cursor and stream batches alike - reused so a steady loop allocates once.
 //
-// Every call given an arena rewinds and refills it, so the views of its previous call and every
-// slice they handed out end there, as they do once it is closed; to keep one call's views past the
-// next, give that call another arena. An arena serves one call at a time, and a second overlapping
-// it fails with StatusContended. Deferred verbs view it as blocking ones do, since Close waits for
-// every deferred call naming it. Views over a GPU arena hold device memory, which Describe reports
-// and no Go code may read.
+// Every call given an arena rewinds and refills it, so the views of its previous call end there,
+// as they do once it is closed: their accessors fail with StatusContended, while a slice already
+// handed out is plain memory the next call overwrites, so it is valid only until then. To keep one
+// call's views past the next, give that call another arena. An arena serves one call at a time,
+// and a second overlapping it fails with StatusContended. Deferred verbs view it as blocking ones
+// do, since Close waits for every deferred call naming it. Views over device memory no Go code may
+// read, as Describe reports it, refuse with StatusDevice; Arrow exports of them stay open.
 type Arena struct {
 	handle C.usearch_arena_t
+	// description is where the outputs live, read once as the arena is made, so a view checks it
+	// without crossing into the library.
+	description ArenaDescription
 }
 
 // NewArena makes an empty arena where executor computes, host pages or the memory of its GPU,
@@ -1130,34 +1168,118 @@ func NewArena(executor *Executor) (*Arena, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Arena{handle: arena}, nil
+	description, err := described(arena)
+	if err != nil {
+		C.usearch_arena_free(arena)
+		return nil, err
+	}
+	return &Arena{handle: arena, description: description}, nil
+}
+
+// HostAccess says whether Go code may read an arena's pages.
+type HostAccess int32
+
+const (
+	// HostAccessRefused means the pages are device memory no Go code may read.
+	HostAccessRefused HostAccess = C.usearch_host_access_refused_k
+	// HostAccessReadable means host, pinned, managed or Apple's shared memory, which Go code may read.
+	HostAccessReadable HostAccess = C.usearch_host_access_readable_k
+)
+
+// String renders the host access as the library spells it.
+func (access HostAccess) String() string {
+	return C.GoString(C.usearch_host_access_name(C.usearch_host_access_t(access)))
 }
 
 // ArenaDescription is where an arena's outputs live, which decides whether Go code may read them.
 type ArenaDescription struct {
-	// Residency is ResidencyRam for host pages and ResidencyVram for one device's memory, which no Go
-	// code may read.
+	// Residency is ResidencyRam for host pages and ResidencyVram for one device's memory.
 	Residency Residency
-	// Device is the ordinal of the GPU holding the outputs on ResidencyVram, and 0 for host pages.
-	Device uint
+	// Device is the GPU's position in the library's device listing, and -1 for host pages.
+	Device int32
+	// Vendor is the maker of that GPU, and GPUVendorUnknown for host pages.
+	Vendor GPUVendor
+	// VendorOrdinal is the vendor's own device number, which Arrow names, and -1 for host pages.
+	VendorOrdinal int32
+	// HostAccess says whether Go code may read the outputs; every view refuses with StatusDevice
+	// when it is HostAccessRefused.
+	HostAccess HostAccess
 }
 
 // Describe reports where the arena's outputs live, as the executor that made it decided.
 func (arena *Arena) Describe() (ArenaDescription, error) {
-	handle, err := arena.lower()
+	if _, err := arena.lower(); err != nil {
+		return ArenaDescription{}, err
+	}
+	return arena.description, nil
+}
+
+// described asks the library where a new arena's outputs live, once, as NewArena makes it.
+func described(handle C.usearch_arena_t) (ArenaDescription, error) {
+	var call callWithResult[C.usearch_arena_description_t]
+	arguments := open[C.usearch_arena_describe_t](&call)
+	*arguments = C.usearch_arena_describe_t{arena: handle, outcome: call.outcome(), description: call.result}
+	C.usearch_arena_describe(arguments)
+	description, err := block(&call, nil)
 	if err != nil {
 		return ArenaDescription{}, err
 	}
-	var call callWithResult[ArenaDescription]
-	arguments := open[C.usearch_arena_describe_t](&call)
-	*arguments = C.usearch_arena_describe_t{
-		arena:       handle,
-		outcome:     call.outcome(),
-		description: (*C.usearch_arena_description_t)(unsafe.Pointer(call.result)),
-	}
-	C.usearch_arena_describe(arguments)
-	return block(&call, nil)
+	return ArenaDescription{
+		Residency:     Residency(description.residency),
+		Device:        int32(description.device),
+		Vendor:        GPUVendor(description.vendor),
+		VendorOrdinal: int32(description.vendor_ordinal),
+		HostAccess:    HostAccess(description.host_access),
+	}, nil
 }
+
+// host refuses a host read of outputs the host may not read.
+func (description ArenaDescription) host() error {
+	if description.HostAccess != HostAccessReadable {
+		return fail(StatusDevice, "the outputs are memory the host may not read")
+	}
+	return nil
+}
+
+// arenaWrite is the arena a result reads, and the generation the call that wrote it brought the
+// arena to.
+type arenaWrite struct {
+	arena      *Arena
+	generation uint64
+}
+
+// stamp names the arena a call about to take it writes into, at the generation the call brings it
+// to. The call pins the arena with its other pointers, since its frame holds the result.
+func (call *call) stamp(arena *Arena, handle C.usearch_arena_t) arenaWrite {
+	if arena != nil {
+		call.pinner.Pin(arena)
+	}
+	return arenaWrite{arena: arena, generation: uint64(C.usearch_arena_generation(handle)) + 1}
+}
+
+// open holds an export of the arena, so no call takes it until close, after refusing a closed
+// arena, memory the host may not read, and with [StatusContended] a result a later call overwrote
+// or a call holds the arena for.
+func (write arenaWrite) open() error {
+	handle, err := write.arena.lower()
+	if err != nil {
+		return err
+	}
+	if err := write.arena.description.host(); err != nil {
+		return err
+	}
+	if C.usearch_arena_export_open(handle) != C.usearch_status_success_k {
+		return fail(StatusContended, "a call holds the arena")
+	}
+	if uint64(C.usearch_arena_generation(handle)) != write.generation {
+		C.usearch_arena_export_close(handle)
+		return fail(StatusContended, "a later call took the arena since this result was written")
+	}
+	return nil
+}
+
+// close ends the export open took.
+func (write arenaWrite) close() { C.usearch_arena_export_close(write.arena.handle) }
 
 // endregion: Arenas
 
@@ -1194,6 +1316,22 @@ type call struct {
 type callWithResult[Result any] struct {
 	call
 	result *Result
+	// answer is the result once settled, kept outside the frame so a settled frame holds no Go
+	// pointer.
+	answer Result
+}
+
+// settle settles the call, then moves its result out of the frame, where a Go pointer would
+// outlive the pin that covers it.
+func (request *callWithResult[Result]) settle() error {
+	err := request.call.settle()
+	if request.result != nil {
+		request.answer = *request.result
+		var none Result
+		*request.result = none
+		request.result = nil
+	}
+	return err
 }
 
 // open pins a fresh frame and hands back its argument structure, which a verb fills and passes to
@@ -1241,7 +1379,7 @@ func block[Result any](call *callWithResult[Result], refusal error) (Result, err
 	if err := call.settle(); err != nil {
 		return none, err
 	}
-	return *call.result, nil
+	return call.answer, nil
 }
 
 // configOf reads a nil config as the zero one, by value, so generic verbs allocate nothing for it.
@@ -1368,12 +1506,15 @@ func (executor *Executor) lower() (C.usearch_executor_t, error) {
 }
 
 // Close waits out the call holding the executor, then releases its threads, rings or streams; every
-// arena it made must be closed first. It is idempotent; a closed executor must not be used again.
+// arena it made must be closed first, or it fails with [StatusContended] and frees nothing, so a
+// later Close retries. It is idempotent; a closed executor must not be used again.
 func (executor *Executor) Close() error {
 	if executor == nil || executor.handle == nil {
 		return nil
 	}
-	C.usearch_executor_free(executor.handle)
+	if status := C.usearch_executor_free(executor.handle); status != C.usearch_status_success_k {
+		return fail(Status(status), "an arena made with this executor is still alive")
+	}
 	executor.handle = nil
 	return nil
 }
@@ -1391,13 +1532,16 @@ func (arena *Arena) lower() (C.usearch_arena_t, error) {
 }
 
 // Close releases the memory, waiting for every deferred call naming the arena, and ends every view
-// over it; it comes before the Close of the executor that made the arena. It is idempotent, and a
-// closed arena must not be used again.
+// over it; it comes before the Close of the executor that made the arena. While an Arrow export of
+// its outputs is unreleased it fails with [StatusContended] and frees nothing, so a later Close
+// retries. It is idempotent, and a closed arena must not be used again.
 func (arena *Arena) Close() error {
 	if arena == nil || arena.handle == nil {
 		return nil
 	}
-	C.usearch_arena_free(arena.handle)
+	if status := C.usearch_arena_free(arena.handle); status != C.usearch_status_success_k {
+		return fail(Status(status), "an export of the arena's outputs is still open")
+	}
 	arena.handle = nil
 	return nil
 }
@@ -1632,6 +1776,7 @@ type TapeView struct {
 	raw     C.usearch_tape_view_t
 	written uint
 	width   uint
+	arena   arenaWrite
 }
 
 // Written reports how many entries the call wrote; zero when the key is absent.
@@ -1652,8 +1797,13 @@ func (tape TapeView) span(entry uint) (uint, uint) {
 
 // TapeEntry views one entry's scalars from the arena - a sequence's bytes, or a shape's points
 // with x, y and z interleaved - refused with StatusInvalidArgument when Value is not the scalar
-// type they were written as; entry must be below Written.
+// type they were written as, and with StatusDevice when the arena is memory the host may not read;
+// entry must be below Written.
 func TapeEntry[Value Element](tape TapeView, entry uint) ([]Value, error) {
+	if err := tape.arena.open(); err != nil {
+		return nil, err
+	}
+	defer tape.arena.close()
 	if scalar := scalarOf[Value](); scalar != tape.Scalar() {
 		return nil, fail(StatusInvalidArgument, "elements written as "+tape.Scalar().String()+" cannot be read as "+scalar.String())
 	}
