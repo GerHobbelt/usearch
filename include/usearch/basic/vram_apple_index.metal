@@ -247,8 +247,9 @@ inline bool metal_converged(constant metal_graph_arguments_t& arguments, device 
 }
 
 /** A growth round's second pass, one thread per row: counts the rows proposed to each part, and
- *  empties the next frontier and the round's placed word for the passes after it, since the host
- *  writes nothing between the round's command buffers. */
+ *  empties the next frontier and the round's placed word for the passes after it, converged or not,
+ *  as the CUDA queue fills them before each round, since the host writes nothing between the
+ *  round's command buffers. */
 [[host_name("metal_partition_count_kernel")]] kernel void metal_partition_count_kernel(
     constant metal_graph_arguments_t& arguments [[buffer(metal_graph_arguments_buffer_k)]],
     device uint const* node_parts [[buffer(metal_node_parts_buffer_k)]],
@@ -257,9 +258,9 @@ inline bool metal_converged(constant metal_graph_arguments_t& arguments, device 
     device atomic_uint* round_counts [[buffer(metal_round_counts_buffer_k)]],
     device uint* placed [[buffer(metal_placed_buffer_k)]], uint position [[thread_position_in_grid]],
     uint threads [[threads_per_grid]]) {
-    if (metal_converged(arguments, placed)) return;
     for (uint word = position; word < divide_round_up(arguments.end_id, 32u); word += threads) next_frontier[word] = 0;
     if (position == 0) placed[arguments.round & 1u] = 0;
+    if (metal_converged(arguments, placed)) return;
     for (uint node = position; node < arguments.end_id; node += threads) {
         uint const proposal = proposals[node];
         if (proposal != metal_unknown_k)
@@ -1069,9 +1070,9 @@ struct metal_stitch_t {
 };
 
 /** Puts back what the kept candidates dropped of the @p live_count live links that reachability
- *  needs, exactly as the RAM index's @c keep_reach_ does, on one lane: a member whose last
- *  shallower in-link @p node is, and, when no pick stands closer to the root, the nearest live
- *  member that does. Answers the kept count. */
+ *  needs, exactly as the RAM index's @c keep_reach_ does, on one lane: when no pick stands closer
+ *  to the root, the nearest live member that does, then a member whose last shallower in-link
+ *  @p node is. An in-link is taken only to be dropped for good. Answers the kept count. */
 inline uint metal_keep_reach(thread metal_health_t& health, uint node, metal_stitch_t stitch, uint live_count,
                              uint kept_count, uint connectivity) {
     uint const depth = health.depth_from_root(node), depth_to_root = health.depth_to_root(node);
@@ -1082,10 +1083,14 @@ inline uint metal_keep_reach(thread metal_health_t& health, uint node, metal_sti
             if (stitch.kept[rank] == candidate) return true;
         return false;
     };
+    // A pick the child rule has yet to check gives way untaken; the rule takes its in-link.
+    // The live way to the root never gives way; it fits beside the live children restored.
+    uint first_unchecked = 0, way = metal_unknown_k;
     auto releasable = [&](uint candidate) {
+        if (candidate == way) return false;
         uint const member = stitch.ids[candidate];
-        return child == metal_unknown_depth_k || health.depth_from_root(member) != child || candidate >= live_count ||
-               health.take_shallower_in_link_if_spare(member);
+        return child == metal_unknown_depth_k || health.depth_from_root(member) != child ||
+               candidate >= first_unchecked || health.take_shallower_in_link_if_spare(member);
     };
     // The kept members gather at the tail, ahead of which the farthest releasable pick gives way.
     uint tail_kept = 0;
@@ -1104,23 +1109,26 @@ inline uint metal_keep_reach(thread metal_health_t& health, uint node, metal_sti
         stitch.kept[tail - 1] = candidate;
         ++tail_kept;
     };
-    if (child != metal_unknown_depth_k)
-        for (uint candidate = 0; candidate != live_count; ++candidate) {
-            uint const member = stitch.ids[candidate];
-            if (health.depth_from_root(member) != child || holds(candidate)) continue;
-            if (!health.take_shallower_in_link_if_spare(member)) keep(candidate);
-        }
+    // The way to the root comes first, so it never keeps a link whose in-link the row gave up.
     if (depth_to_root != metal_unknown_depth_k && depth_to_root != 0) {
         uint standing = 0;
-        while (standing != kept_count && health.depth_to_root(stitch.ids[stitch.kept[standing]]) >= depth_to_root)
+        while (standing != kept_count && (stitch.kept[standing] >= live_count ||
+                                          health.depth_to_root(stitch.ids[stitch.kept[standing]]) >= depth_to_root))
             ++standing;
-        uint way = standing != kept_count ? stitch.kept[standing] : metal_unknown_k;
+        if (standing != kept_count) way = stitch.kept[standing];
         for (uint candidate = 0; candidate != live_count && standing == kept_count; ++candidate)
             if (health.depth_to_root(stitch.ids[candidate]) < depth_to_root &&
                 (way == metal_unknown_k || stitch.distances[candidate] < stitch.distances[way]))
                 way = candidate;
         if (way != metal_unknown_k) keep(way);
     }
+    if (child != metal_unknown_depth_k)
+        for (uint candidate = 0; candidate != live_count; ++candidate) {
+            first_unchecked = candidate + 1;
+            uint const member = stitch.ids[candidate];
+            if (health.depth_from_root(member) != child || holds(candidate)) continue;
+            if (!health.take_shallower_in_link_if_spare(member)) keep(candidate);
+        }
     return kept_count;
 }
 

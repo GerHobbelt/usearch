@@ -133,8 +133,8 @@ public readonly struct SequenceOptions
     /// <summary>The upper bound on entries sharing one key; zero is unbounded.</summary>
     public ulong ValuesPerKey { get; init; }
 
-    /// <summary>A protein alignment index, with every optional field derived.</summary>
-    public static SequenceOptions Default => new() { Metric = SequenceMetric.ProteinAlignment };
+    /// <summary>A UTF-8 containment index, with every optional field derived.</summary>
+    public static SequenceOptions Default => new() { Metric = SequenceMetric.Utf8Containment };
 }
 
 /// <summary>The scoring kind and geometry a checkpoint froze. Mirrors
@@ -699,7 +699,7 @@ public readonly unsafe struct SequenceIndexOn
     /// <param name="sequences">The sequences, bytes end to end around byte offsets.</param>
     /// <param name="expansionFactor">The breadth of the build walk; zero derives it.</param>
     /// <param name="stats">The traversal telemetry to fill, when the caller wants any.</param>
-    /// <param name="progress">Hears the call's advance and may cancel it; null runs it unwatched.</param>
+    /// <param name="progress">Hears the entries admitted and cannot cancel; null runs it unwatched.</param>
     public void Insert(
         ReadOnlyMemory<Key> keys, TapeView<byte> sequences, ulong expansionFactor = 0,
         DenseTraversalStats? stats = null, Progress? progress = null) =>

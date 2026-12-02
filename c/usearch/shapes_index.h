@@ -85,7 +85,7 @@
  *  throughout. Per-call outputs - counts and the outcome - belong to their call and must not
  *  be shared between calls that are not final.
  *
- *  An insertion is all-or-nothing per call, and on a RAM handle its entries become visible at
+ *  An insertion on a RAM handle is all-or-nothing per call, and its entries become visible at
  *  once, so a concurrent search sees every entry of the call or none of them.
  *
  *  Entries are permanent. No verb removes one, so an index only ever grows until it is
@@ -277,8 +277,8 @@ typedef struct usearch_shapes_init_ram_t {
  *  @par Statuses:
  *  - @c usearch_status_invalid_argument_k A @c cpu_class_ceiling no class takes.
  *  - @c usearch_status_unknown_kind_k An unknown @c metric.
- *  - @c usearch_status_unsupported_k A @c quantization other than @c f16 or @c f32, or a
- *    @c cpu_class_ceiling below every compiled class this CPU runs.
+ *  - @c usearch_status_unsupported_k A @c quantization other than an @c f16 or @c f32 the build
+ *    keeps, or a @c cpu_class_ceiling below every compiled class this CPU runs.
  */
 USEARCH_EXPORT void usearch_shapes_init_ram(usearch_shapes_init_ram_t* arguments);
 
@@ -318,8 +318,8 @@ typedef struct usearch_shapes_init_vram_t {
  *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes.
  *  - @c usearch_status_unknown_kind_k An unknown @c metric.
  *  - @c usearch_status_unsupported_k A kind other than Chamfer or Hausdorff, a @c quantization
- *    other than @c f16 or @c f32, a @c values_per_key bound, devices that load no class under
- *    @c gpu_class_ceiling, or @c f32 on Apple GPUs, short of the f32 contract.
+ *    other than an @c f16 or @c f32 the build keeps, a @c values_per_key bound, devices that load
+ *    no class under @c gpu_class_ceiling, or @c f32 on Apple GPUs, short of the f32 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes.
  *  - @c usearch_status_device_k A device past the listing, one this build holds no kernels for,
  *    or a build without GPU kernels.
@@ -731,10 +731,12 @@ typedef struct usearch_shapes_insert_t {
  *      a tape of one. Point counts may differ freely between entries. Overlaps safely with
  *      concurrent searches on the same handle. @ref shapes_index_concurrency
  *
- *  An insertion is all-or-nothing per call. Every fallible step runs before the first entry
- *  identity is claimed, so a rejected call publishes nothing - a cancelled one included, which
- *  reports @c usearch_status_cancelled_k - and on a RAM handle the entries of an accepted one
- *  become visible at once.
+ *  The handler reports progress but cannot cancel: a returned @c usearch_cancel_k is ignored. On a
+ *  RAM handle every fallible step runs before the first entry identity is claimed, so a rejected
+ *  call publishes nothing, and the entries of an accepted one become visible at once.
+ *  On a VRAM handle a failure on a later shard can leave earlier shards' entries and keys visible.
+ *  With a handler, a successful nonempty VRAM insert reports once after publication, with both
+ *  counts equal to the batch length regardless of @c steps.
  *
  *  A key already holding @c values_per_key entries rejects the whole call, since a smaller retry
  *  cannot help.
@@ -742,6 +744,7 @@ typedef struct usearch_shapes_insert_t {
  *  @par Statuses:
  *  - @c usearch_status_read_only_k The handle is a view.
  *  - @c usearch_status_shape_mismatch_k An entry's point count differs from a frozen @c points.
+ *  - @c usearch_status_overflow_k The @c expansion_factor passes 32 bits.
  */
 USEARCH_EXPORT void usearch_shapes_insert(usearch_shapes_insert_t* arguments);
 
@@ -815,6 +818,7 @@ typedef struct usearch_shapes_refine_t {
  *    on another index or executor.
  *  - @c usearch_status_read_only_k The handle is an NVMe view.
  *  - @c usearch_status_contended_k An insertion or another refinement holds the handle.
+ *  - @c usearch_status_overflow_k The @c refine.expansion_factor passes 32 bits.
  */
 USEARCH_EXPORT void usearch_shapes_refine(usearch_shapes_refine_t* arguments);
 
@@ -966,6 +970,7 @@ typedef struct usearch_shapes_search_t {
  *    a RAM one.
  *  - @c usearch_status_invalid_argument_k @c hints naming no counts, or columns but no keys.
  *  - @c usearch_status_shape_mismatch_k A hinted query counts more keys than the hints' columns.
+ *  - @c usearch_status_overflow_k A walk's @c expansion_factor passes 32 bits.
  */
 USEARCH_EXPORT void usearch_shapes_search(usearch_shapes_search_t* arguments);
 
@@ -1168,6 +1173,7 @@ typedef struct usearch_shapes_reshard_t {
  *  - @c usearch_status_contended_k An insertion or refinement in flight on a handle named; nothing
  *    moves.
  *  - @c usearch_status_overflow_k A part passes a target shard's ceiling.
+ *  - @c usearch_status_overflow_k The @c refine.expansion_factor passes 32 bits.
  */
 USEARCH_EXPORT void usearch_shapes_reshard(usearch_shapes_reshard_t* arguments);
 

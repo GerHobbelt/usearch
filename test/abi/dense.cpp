@@ -47,10 +47,22 @@ static usearch_rows_view_t rows_of(nk::matrix<nk::f32_t> const& vectors) noexcep
             usearch_scalar_f32_k};
 }
 
-/** @p count rows from @p seed: sign sketches for bits, small integers for every other scalar. */
+/** @p count rows from @p seed: sign sketches for bits, any of the 64 codes for the fp6 floats, so
+ *  their signs and subnormals reach every decode, and small integers for every other scalar. */
 static nk::matrix<nk::f32_t> dense_rows(usearch_scalar_t scalar, std::size_t count, util::u64_t seed) {
-    return scalar == usearch_scalar_u1x8_k ? make_sketched_vectors<nk::f32_t>(count, dense_dimensions_k, seed)
-                                           : make_vectors<nk::f32_t>(count, dense_dimensions_k, seed);
+    if (scalar == usearch_scalar_u1x8_k) return make_sketched_vectors<nk::f32_t>(count, dense_dimensions_k, seed);
+    nk::matrix<nk::f32_t> vectors = make_vectors<nk::f32_t>(count, dense_dimensions_k, seed);
+    if (scalar != usearch_scalar_e3m2_k && scalar != usearch_scalar_e2m3_k) return vectors;
+    split_mix_generator_t random_generator {seed};
+    for (auto row : vectors.rows()) {
+        auto values = row.as_vector();
+        for (std::size_t dimension = 0; dimension != dense_dimensions_k; ++dimension) {
+            auto const code = static_cast<std::uint8_t>(random_generator() & 0x3F);
+            values[dimension] = scalar == usearch_scalar_e3m2_k ? narrow_to_f32(nk::e3m2_t::from_bits(code))
+                                                                : narrow_to_f32(nk::e2m3_t::from_bits(code));
+        }
+    }
+    return vectors;
 }
 
 /** Every row searches for itself: nine in ten must land first, every written key was minted, and
@@ -195,7 +207,7 @@ static void test_dense_foreign_magic() {
 
 /** An executor whose threads may hold a page of scratch refuses an insert that needs more as out
  *  of memory, rather than growing past it. */
-static void test_scratch_limit(util::u64_t seed) {
+static void test_scratch_limit(usearch_scalar_t scalar, util::u64_t seed) {
     usearch_outcome_t outcome {};
     usearch_executor_t executor = nullptr;
     usearch_executor_for_ram_t spawn {};
@@ -204,10 +216,11 @@ static void test_scratch_limit(util::u64_t seed) {
     if (!expect_success(outcome)) return;
     usearch_dense_index_t index = nullptr;
     usearch_dense_init_ram_t init {};
-    init.index = &index, init.outcome = &outcome, init.metric = usearch_dense_metric_angular_k;
-    init.quantization = usearch_scalar_bf16_k, init.dimensions = dense_dimensions_k;
+    init.index = &index, init.outcome = &outcome;
+    init.metric = scalar == usearch_scalar_u1x8_k ? usearch_dense_metric_hamming_k : usearch_dense_metric_angular_k;
+    init.quantization = scalar, init.dimensions = dense_dimensions_k;
     usearch_dense_init_ram(&init);
-    nk::matrix<nk::f32_t> const vectors = dense_rows(usearch_scalar_bf16_k, recall_samples_k, seed);
+    nk::matrix<nk::f32_t> const vectors = dense_rows(scalar, recall_samples_k, seed);
     std::vector<usearch_key_t> keys(recall_samples_k);
     for (std::size_t offset = 0; offset != recall_samples_k; ++offset) keys[offset] = key_of_offset(seed, offset);
     usearch_dense_insert_t insert {};
@@ -218,6 +231,31 @@ static void test_scratch_limit(util::u64_t seed) {
     expect_status(outcome, usearch_status_out_of_memory_k);
     usearch_dense_free(index);
     usearch_executor_free(executor);
+}
+
+/** Every stored scalar the build leaves out is refused as unsupported by an init on either
+ *  residency, before any device is asked. */
+static case_result_t test_dense_dtypes_left_out() {
+    std::uint64_t const compiled = usearch_dense_dtypes_compiled();
+    bool left_out = false;
+    for (usearch_scalar_t const scalar :
+         {usearch_scalar_bf16_k, usearch_scalar_u1x8_k, usearch_scalar_i8_k, usearch_scalar_e4m3_k,
+          usearch_scalar_f16_k, usearch_scalar_u8_k, usearch_scalar_e5m2_k, usearch_scalar_i4x2_k,
+          usearch_scalar_u4x2_k, usearch_scalar_e3m2_k, usearch_scalar_e2m3_k}) {
+        if (kept_in(compiled, scalar)) continue;
+        left_out = true;
+        usearch_dense_metadata_t const geometry {usearch_dense_metric_inner_k, scalar, 64, 0};
+        usearch_dense_index_t index = nullptr;
+        usearch_outcome_t outcome {};
+        dense_verbs_t::init_ram(&index, geometry, {}, &outcome);
+        expect_status(outcome, usearch_status_unsupported_k);
+        expect_true(index == nullptr);
+        std::int32_t const device = 0;
+        dense_verbs_t::init_vram(&index, geometry, {&device, 1, 0, usearch_gpu_class_unknown_k}, &outcome);
+        expect_status(outcome, usearch_status_unsupported_k);
+        expect_true(index == nullptr);
+    }
+    return left_out ? case_result_t {} : case_result_t::skipped("built with every dense dtype");
 }
 
 /** One cell of the dense diagonal, as the file's docblock describes. */
@@ -240,6 +278,7 @@ static void test_dense_behaviors(sweep_cell_t const& cell, util::u64_t seed) {
     expect_gets(index, dense_rows_k);
     expect_self_recall(index, rows, dense_rows_k);
     expect_walk_recall(index, rows, recall_samples_k, dense_expansion_k, 0.9);
+    expect_wide_breadth_refused(index, rows, rows);
     if (cell.residency == usearch_residency_ram_k) expect_repeatable_walks(index, rows, recall_samples_k);
     expect_predicate(index, rows, dense_rows_k);
     expect_hints(index, rows, recall_samples_k, dense_expansion_k,
@@ -251,6 +290,17 @@ static void test_dense_behaviors(sweep_cell_t const& cell, util::u64_t seed) {
     expect_buffer_round_trip(index, rows, recall_samples_k, dense_expansion_k, 0.9, usearch_status_success_k);
     scratch_directory_t const scratch;
     std::string const stem = scratch.path("checkpoint");
+    if (cell.residency == usearch_residency_vram_k) {
+        st::vector<usearch_gpu_device_t> const listed = listed_devices();
+        // AMD and Apple dense indexes refuse an exact scan, as `usearch_dense_search` declares.
+        if (listed[session.devices[0]].vendor == usearch_gpu_vendor_nvidia_k)
+            expect_device_scan(index, rows, recall_samples_k, stem + "-scan", 0);
+        else {
+            copied_matches_t refused;
+            expect_status(scan_reference(index, rows, recall_samples_k, cell_wanted_k, cell_batch_k, refused),
+                          usearch_status_unsupported_k);
+        }
+    }
     expect_widened(index, stem + "-widened");
     expect_persistence(cell, index, rows, rows, recall_samples_k, dense_expansion_k, 0.9, stem,
                        saved_bytes_t::identical_k, 0.0);
@@ -266,9 +316,16 @@ static void test_dense_behaviors(sweep_cell_t const& cell, util::u64_t seed) {
 void run_dense_abi_cases() {
     run_test_case("test_metric_names<dense_verbs_t>", test_metric_names<dense_verbs_t>);
     run_test_case("test_dense_foreign_magic", test_dense_foreign_magic);
-    run_test_case("usearch_executor_for_ram_t::scratch_limit", test_scratch_limit,
+    run_test_case("test_dense_dtypes_left_out", test_dense_dtypes_left_out);
+    usearch_scalar_t const first = probe_scalar();
+    if (first == usearch_scalar_unknown_k) {
+        run_test_case("usearch_executor_for_ram_t::scratch_limit", skip_left_out,
+                      "built with an empty USEARCH_DENSE_DTYPES");
+        return;
+    }
+    run_test_case("usearch_executor_for_ram_t::scratch_limit", test_scratch_limit, first,
                   stream_key(test_run.settings.seed, "usearch_executor_for_ram_t::scratch_limit"));
-    for (sweep_cell_t const& cell : diagonal_sweep(usearch_scalar_bf16_k)) {
+    for (sweep_cell_t const& cell : diagonal_sweep(first)) {
         std::string const name = fmt::format("dense {}", name_of(cell));
         // The stream keeps the name the cell had before its label spelled the constants.
         run_test_case(fmt::format("test_dense_behaviors({}, {}, {}, {})", constant_of(cell.residency),

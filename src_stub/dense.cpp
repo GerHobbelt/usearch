@@ -50,24 +50,21 @@
  */
 #include <cmath> // `std::sqrt`, `std::exp`
 
-#include <algorithm>     // `std::stable_sort`, `std::find`
+#include <algorithm>     // `std::stable_sort`, `std::find`, `std::copy`
 #include <bit>           // `std::has_single_bit` - the connectivity init accepts
 #include <limits>        // `std::numeric_limits`
+#include <numbers>       // `std::numbers::ln2_v` - the engine's empty softmax state
 #include <optional>      // `std::optional`
 #include <span>          // `std::span`
 #include <unordered_map> // `std::unordered_map`
 #include <vector>        // `std::vector`
 
+#include <usearch_features.h> // `dense_dtype_compiled` - generated from `cmake/usearch_features.cmake`
+
 #include "usearch/types.h"
 #include "usearch/dense_index.h"
 
 #include "lib.hpp"
-
-/** How many storage dtypes the engine's build keeps, from the front of its ladder; CMake passes the
- *  engine's own count, so only builds that bypass CMake take this default. */
-#if !defined(USEARCH_DENSE_DTYPES)
-#define USEARCH_DENSE_DTYPES 4
-#endif
 
 namespace util = unum::usearch::utilities;
 
@@ -159,15 +156,15 @@ static bool reject_view(usearch_rows_view_t const& rows, std::size_t count, dens
 }
 
 /** Refuses a quantization the engine never stores - f32, f64, i32 or no scalar at all - and one
- *  its build's @c USEARCH_DENSE_DTYPES leaves off the front of the ladder, as the engine does. */
+ *  its build's @c USEARCH_DENSE_DTYPES leaves out, as the engine does. */
 static bool reject_unstored(usearch_scalar_t quantization, usearch_outcome_t* outcome) {
     static constexpr usearch_scalar_t ladder_k[] = {usearch_scalar_bf16_k, usearch_scalar_u1x8_k, usearch_scalar_i8_k,
                                                     usearch_scalar_e4m3_k, usearch_scalar_f16_k,  usearch_scalar_u8_k,
                                                     usearch_scalar_e5m2_k, usearch_scalar_i4x2_k, usearch_scalar_u4x2_k,
                                                     usearch_scalar_e3m2_k, usearch_scalar_e2m3_k};
-    for (std::size_t rung = 0; rung != std::size(ladder_k); ++rung)
-        if (ladder_k[rung] == quantization)
-            return reject_if(rung >= USEARCH_DENSE_DTYPES, usearch_status_unsupported_k,
+    for (usearch_scalar_t const stored : ladder_k)
+        if (stored == quantization)
+            return reject_if(!dense_dtype_compiled(quantization), usearch_status_unsupported_k,
                              "This build's USEARCH_DENSE_DTYPES leaves the quantization out", outcome);
     return reject_if(true, usearch_status_unknown_kind_k, "Unsupported quantization", outcome);
 }
@@ -261,7 +258,7 @@ static std::size_t search_queries(dense_index_t& index, usearch_rows_view_t cons
             if (!scanning) stats->computed_distances += ranked.size();
             stats->restarts += 1;
         }
-        if (!keep_going(progress, query + 1, count)) return query + 1;
+        if (!keep_going(progress, query + 1, count)) return query;
     }
     return count;
 }
@@ -465,6 +462,7 @@ void usearch_dense_init_ram(usearch_dense_init_ram_t* arguments) {
 void usearch_dense_init_vram(usearch_dense_init_vram_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     *arguments->index = nullptr;
+    if (reject_unstored(arguments->quantization, outcome)) return;
     if (reject_ceiling(arguments->vram.gpu_class_ceiling, outcome)) return;
     propagate_error(usearch_status_device_k, outcome, "This build has no GPU backends");
 }
@@ -474,8 +472,6 @@ void usearch_dense_load_ram(usearch_dense_load_ram_t* arguments) {
     deferred_outcome_t outcome(arguments->outcome);
     *arguments->index = nullptr;
     if (reject_ceiling(arguments->ram.cpu_class_ceiling, outcome)) return;
-    if (!keep_going(arguments->progress, 0, 1))
-        return propagate_error(usearch_status_cancelled_k, outcome, "The caller's handler stopped the checkpoint");
     std::vector<std::byte> blob;
     if (!read_file(arguments->path, blob, outcome)) return;
     usearch_dense_index_handle_t* const index = open_parts<usearch_dense_index_handle_t>(
@@ -483,7 +479,10 @@ void usearch_dense_load_ram(usearch_dense_load_ram_t* arguments) {
         [&](util::bytes_view_t part) { return open_checkpoint<usearch_dense_index_handle_t>(part, outcome); }, outcome);
     if (!index) return;
     index->options.values_per_key = arguments->values_per_key;
-    keep_going(arguments->progress, 1, 1);
+    if (!keep_going(arguments->progress, 1, 1)) {
+        delete index;
+        return propagate_error(usearch_status_cancelled_k, outcome, "The caller's handler stopped the checkpoint");
+    }
     *arguments->index = index;
 }
 
@@ -914,34 +913,56 @@ void usearch_dense_multiply(usearch_dense_multiply_t* arguments) {
     std::size_t const indexed = index.entries.size();
     std::size_t const dimensions = index.options.dimensions;
     std::size_t const row_bytes = row_extent(left.scalar, dimensions);
-    // A kept row holds the first pairs its walk scored - here, the first in storage order.
-    std::size_t const kept = arguments->wanted ? util::min_of(arguments->wanted, indexed) : indexed;
+    // Each row asks the predicate again, as the engine's walk does; a rejected pair is not counted.
+    usearch_predicate_t const predicate = arguments->predicate;
+    std::vector<usearch_key_t> entry_keys;
+    if (predicate.callback && rows_count)
+        for (dense_entry_t const& entry : index.entries) entry_keys.push_back(entry.key);
+    std::vector<usearch_admission_t> admissions;
+    std::size_t const entries_checked = predicate.callback || !arguments->wanted
+                                            ? indexed
+                                            : util::min_of(arguments->wanted, indexed);
 
     // Every row is scored before anything is written, so a cancelled call leaves its outputs null.
     std::vector<double> left_row(dimensions);
-    std::vector<usearch_distance_t> products(rows_count * kept);
-    std::size_t multiplied = 0;
+    std::vector<match_t> kept_matches;
+    std::vector<std::size_t> kept_offsets {0};
+    std::size_t required = 0, multiplied = 0;
     for (std::size_t row = 0; row != rows_count; ++row) {
         read_row(row_at<std::byte>(left.data, row, left.stride, row_bytes), left.scalar, left_row);
-        for (std::size_t column = 0; column != kept; ++column)
-            products[row * kept + column] = dot_product(left_row, index.entries[column].payload);
-        if (arguments->stats) arguments->stats->computed_distances += indexed;
+        if (predicate.callback) ask_predicate(predicate, entry_keys, admissions);
+        // Without a predicate every entry is admitted, so a bounded row reads its first `wanted`.
+        std::size_t admitted = indexed - entries_checked;
+        for (std::size_t entry = 0; entry != entries_checked; ++entry) {
+            if (predicate.callback && admissions[entry] != usearch_admit_k) continue;
+            ++admitted;
+            if (arguments->wanted && kept_matches.size() - kept_offsets.back() == arguments->wanted) continue;
+            kept_matches.push_back({dot_product(left_row, index.entries[entry].payload), index.entries[entry].key});
+        }
+        if (arguments->required) {
+            if (reject_if(admitted > (std::numeric_limits<std::size_t>::max)() - required, usearch_status_overflow_k,
+                          "The admitted pair count would wrap", outcome))
+                return;
+            required += admitted;
+        }
+        if (arguments->stats) arguments->stats->computed_distances += kept_matches.size() - kept_offsets.back();
+        kept_offsets.push_back(kept_matches.size());
+        if (!keep_going(arguments->progress, multiplied + 1, rows_count)) break;
         ++multiplied;
-        if (!keep_going(arguments->progress, multiplied, rows_count)) break;
     }
     if (reject_cancelled(multiplied, rows_count, outcome)) return;
 
-    std::size_t const pairs = rows_count * kept;
+    std::size_t const pairs = kept_matches.size();
     std::size_t* const offsets = carve<std::size_t>(*arena, rows_count + 1, outcome);
     usearch_key_t* const keys = offsets ? carve<usearch_key_t>(*arena, pairs, outcome) : nullptr;
     usearch_distance_t* const scores = keys ? carve<usearch_distance_t>(*arena, pairs, outcome) : nullptr;
     if (!scores) return;
-    for (std::size_t row = 0; row <= rows_count; ++row) offsets[row] = row * kept;
+    std::copy(kept_offsets.begin(), kept_offsets.end(), offsets);
     for (std::size_t pair = 0; pair != pairs; ++pair)
-        keys[pair] = index.entries[pair % kept].key, scores[pair] = products[pair];
+        keys[pair] = kept_matches[pair].key, scores[pair] = kept_matches[pair].distance;
     *arguments->products = {keys, scores, offsets};
     if (arguments->written) *arguments->written = pairs;
-    if (arguments->required) *arguments->required = rows_count * indexed;
+    if (arguments->required) *arguments->required = required;
 }
 
 void usearch_dense_attend(usearch_dense_attend_t* arguments) {
@@ -974,18 +995,14 @@ void usearch_dense_attend(usearch_dense_attend_t* arguments) {
     std::byte* const outputs = carve<std::byte>(*arena, queries_count * output_bytes, outcome);
     if (!outputs) return;
 
-    // Exact attention weighs every entry, so every value row resolves once, up front.
+    // Exact attention weighs every admitted entry; a rejected key resolves no value row.
     std::shared_lock readers(index.mutex);
     std::size_t const indexed = index.entries.size();
-    std::vector<usearch_key_t> keys(indexed);
-    std::vector<void const*> value_rows(indexed);
+    std::vector<usearch_key_t> keys(indexed), admitted_keys;
     for (std::size_t entry = 0; entry != indexed; ++entry) keys[entry] = index.entries[entry].key;
-    if (indexed)
-        arguments->value_lookup(arguments->value_lookup_state, keys.data(), indexed, index.options.quantization,
-                                dimensions, value_rows.data());
-    if (reject_if(std::find(value_rows.begin(), value_rows.end(), nullptr) != value_rows.end(),
-                  usearch_status_shape_mismatch_k, "A scored key resolved to no value row", outcome))
-        return;
+    std::vector<usearch_admission_t> admissions;
+    std::vector<std::size_t> admitted;
+    std::vector<void const*> value_rows;
 
     std::size_t const query_bytes = row_extent(queries.scalar, dimensions);
     std::size_t const value_bytes = row_extent(index.options.quantization, dimensions);
@@ -995,17 +1012,30 @@ void usearch_dense_attend(usearch_dense_attend_t* arguments) {
     std::size_t const tokens = queries_count / head_count;
     std::size_t answered = 0;
     for (std::size_t token = 0; token != tokens; ++token) {
+        // One admission and one value lookup per token, shared by its heads, as the engine's walk.
+        ask_predicate(arguments->predicate, keys, admissions);
+        admitted.clear(), admitted_keys.clear();
+        for (std::size_t entry = 0; entry != indexed; ++entry)
+            if (admissions[entry] == usearch_admit_k) admitted.push_back(entry), admitted_keys.push_back(keys[entry]);
+        value_rows.assign(admitted.size(), nullptr);
+        if (!admitted.empty())
+            arguments->value_lookup(arguments->value_lookup_state, admitted_keys.data(), admitted.size(),
+                                    index.options.quantization, dimensions, value_rows.data());
+        if (reject_if(std::find(value_rows.begin(), value_rows.end(), nullptr) != value_rows.end(),
+                      usearch_status_shape_mismatch_k, "A scored key resolved to no value row", outcome))
+            return;
         for (std::size_t row = token * head_count; row != (token + 1) * head_count; ++row) {
             read_row(row_at<std::byte>(queries.data, row, queries.stride, query_bytes), queries.scalar, query_row);
-            double maximum = std::numeric_limits<double>::lowest(), partition = 0;
-            for (std::size_t entry = 0; entry != indexed; ++entry) {
-                logits[entry] = scale * dot_product(query_row, index.entries[entry].payload);
-                maximum = util::max_of(maximum, logits[entry]);
+            // The engine's empty state: a float floor turned from base 2 to natural log.
+            double maximum = std::numeric_limits<float>::lowest() * std::numbers::ln2_v<float>, partition = 0;
+            for (std::size_t column = 0; column != admitted.size(); ++column) {
+                logits[column] = scale * dot_product(query_row, index.entries[admitted[column]].payload);
+                maximum = util::max_of(maximum, logits[column]);
             }
             std::fill(accumulated.begin(), accumulated.end(), 0.0);
-            for (std::size_t entry = 0; entry != indexed; ++entry) {
-                double const weight = std::exp(logits[entry] - maximum);
-                read_row(row_at<std::byte>(value_rows[entry], 0, 0, value_bytes), index.options.quantization, value);
+            for (std::size_t column = 0; column != admitted.size(); ++column) {
+                double const weight = std::exp(logits[column] - maximum);
+                read_row(row_at<std::byte>(value_rows[column], 0, 0, value_bytes), index.options.quantization, value);
                 partition += weight;
                 for (std::size_t position = 0; position != dimensions; ++position)
                     accumulated[position] += weight * value[position];
@@ -1013,10 +1043,10 @@ void usearch_dense_attend(usearch_dense_attend_t* arguments) {
             for (double& position : accumulated) position = partition > 0 ? position / partition : 0.0;
             write_row(row_at<std::byte>(outputs, row, output_bytes, output_bytes), output_scalar, accumulated);
             if (arguments->carry) arguments->carry[row] = {static_cast<float>(maximum), static_cast<float>(partition)};
-            if (stats) stats->computed_distances += indexed;
+            if (stats) stats->computed_distances += admitted.size();
         }
+        if (!keep_going(arguments->progress, answered + 1, tokens)) break;
         ++answered;
-        if (!keep_going(arguments->progress, answered, tokens)) break;
     }
     if (reject_cancelled(answered, tokens, outcome)) return;
     *arguments->outputs = {outputs, output_bytes, dimensions, output_scalar};
@@ -1109,8 +1139,8 @@ void usearch_dense_maxsim(usearch_dense_maxsim_t* arguments) {
             stats->computed_distances += documents.size() * rows;
             stats->restarts += 1;
         }
+        if (!keep_going(arguments->progress, answered + 1, queries_count)) break;
         ++answered;
-        if (!keep_going(arguments->progress, answered, queries_count)) break;
     }
     if (reject_cancelled(answered, queries_count, outcome)) return;
     std::size_t* const offsets = carve<std::size_t>(*arena, queries_count + 1, outcome);

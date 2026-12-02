@@ -786,6 +786,12 @@ inline constexpr char needs_64_lane_waves_k[] = "needs gpu_device_t::warp_lanes 
 /** Why an AMD case skips in a build that keeps no CDNA3 class. */
 inline constexpr char built_without_cdna3_k[] = "built without USEARCH_TARGET_AMD_CDNA3";
 
+/** A case over a member the build's selection leaves out, skipped for @p reason. */
+inline case_result_t skip_left_out(char const* reason) noexcept { return case_result_t::skipped(reason); }
+
+/** Whether bit @p value of a @c usearch_*_compiled mask is set, a member the build keeps. */
+inline bool kept_in(std::uint64_t mask, unsigned value) noexcept { return value < 64 && ((mask >> value) & 1); }
+
 /** Whether every check since it was made held, so a scenario stops before a broken step. */
 struct checks_held_t {
     std::size_t failed_before = test_run.failed_checks.load();
@@ -1609,6 +1615,11 @@ usearch_outcome_t walk_recall(handle<verbs_type_>& index, typename verbs_type_::
 template <typename verbs_type_>
 void expect_device_scan(handle<verbs_type_>& index, typename verbs_type_::queries_t queries, std::size_t count,
                         std::string_view stem, double score_band) {
+    copied_matches_t on_device;
+    usearch_traversal_stats_t device_stats {};
+    if (!expect_success(search_queries(index, queries, count, cell_batch_k, cell_wanted_k, 0, usearch_traversal_scan_k,
+                                       device_stats, on_device)))
+        return;
     session_t& session = *index.session;
     sz::string_t const path = formatted("{}.safegraphs", stem);
     usearch_outcome_t outcome {};
@@ -1621,12 +1632,18 @@ void expect_device_scan(handle<verbs_type_>& index, typename verbs_type_::querie
     for (sz::string_t const& file : files_starting_with(stem)) std::remove(file.c_str());
     if (!expect_success(outcome)) return;
     handle<verbs_type_> reloaded {copy, session, usearch_residency_ram_k, index.geometry};
-    copied_matches_t on_device, on_host;
-    usearch_traversal_stats_t device_stats {}, host_stats {};
-    if (!expect_success(search_queries(index, queries, count, cell_batch_k, cell_wanted_k, 0, usearch_traversal_scan_k,
-                                       device_stats, on_device)) ||
-        !expect_success(search_queries(reloaded, queries, count, cell_batch_k, cell_wanted_k, 0,
+    copied_matches_t on_host;
+    usearch_traversal_stats_t host_stats {};
+    if (!expect_success(search_queries(reloaded, queries, count, cell_batch_k, cell_wanted_k, 0,
                                        usearch_traversal_scan_k, host_stats, on_host)))
+        return;
+    // An exact scan fills every query, else two empty answers would compare as equal.
+    std::size_t const filled = util::min_of<std::size_t>(cell_wanted_k, describe(index).size);
+    if (!expect_true(on_host.counts.size() == count &&
+                     std::ranges::all_of(on_host.counts, [filled](std::size_t found) { return found == filled; })))
+        return;
+    // Matching infinities would compare as equal ranks, so the RAM scan must score finite first.
+    if (!expect_true(std::ranges::all_of(on_host.scores, [](usearch_distance_t score) { return std::isfinite(score); })))
         return;
     expect_true(equivalent_matches(on_device, on_host, score_band));
     expect_true(device_stats.computed_distances >= count * describe(index).size);
@@ -1645,6 +1662,29 @@ void expect_walk_recall(handle<verbs_type_>& index, typename verbs_type_::querie
     if (!expect_success(scanned) || !expect_success(walk_recall(index, queries, count, expansion, oracle, recall)))
         return;
     expect_true(recall >= floor, "recall at ten {:.3f} under the floor {:.3f}", recall, floor);
+}
+
+/** A walk breadth past 32 bits refuses with @c overflow_k before it narrows: inserting the next
+ *  entry of @p inputs leaves the size as it was, and walking the first of @p queries ranks nothing,
+ *  while an exact scan reads no breadth and runs. */
+template <typename verbs_type_>
+void expect_wide_breadth_refused(handle<verbs_type_>& index, typename verbs_type_::values_t inputs,
+                                 typename verbs_type_::queries_t queries) {
+    if constexpr (sizeof(std::size_t) > sizeof(util::u32_t)) {
+        constexpr std::size_t breadth_k = std::size_t {1} << 32;
+        std::size_t const size = describe(index).size;
+        usearch_traversal_stats_t stats {};
+        usearch_outcome_t const inserted = insert_entries(index, inputs, 1, size, cell_batch_k, breadth_k, stats);
+        expect_true(inserted.status == usearch_status_overflow_k);
+        expect_true(describe(index).size == size);
+        copied_matches_t found;
+        usearch_outcome_t const walked = search_queries(index, queries, 1, cell_batch_k, cell_wanted_k, breadth_k,
+                                                        usearch_traversal_walk_k, stats, found);
+        expect_true(walked.status == usearch_status_overflow_k);
+        usearch_outcome_t const scanned = search_queries(index, queries, 1, cell_batch_k, cell_wanted_k, breadth_k,
+                                                         usearch_traversal_scan_k, stats, found);
+        expect_true(scanned.status != usearch_status_overflow_k);
+    }
 }
 
 /** The first @p count queries' first matches hint a second search of them, which answers
@@ -2257,17 +2297,22 @@ void expect_reshard_gather(handle<verbs_type_>& index, typename verbs_type_::val
 template <typename verbs_type_>
 void expect_cleared(handle<verbs_type_>& index, typename verbs_type_::values_t inputs) {
     usearch_traversal_stats_t stats {};
-    if (!describe(index).size) expect_success(insert_entries(index, inputs, 1, 0, cell_batch_k, 0, stats));
+    if (describe(index).size < 2) expect_success(insert_entries(index, inputs, 2, 0, cell_batch_k, 0, stats));
     usearch_outcome_t outcome {};
     typename verbs_type_::cursor_t cursor = nullptr;
     verbs_type_::cursor_init(index.get(), index.executor(), {}, &cursor, &outcome);
     expect_success(outcome);
+    if (!expect_true(cursor != nullptr)) return;
+    // The first pull stages a block, so the next reads an emptied table from it after the clear.
+    usearch_keys_view_t keys {};
+    std::size_t written = 0;
+    verbs_type_::cursor_next(index.get(), index.executor(), index.arena(), cursor, 1, &keys, nullptr, &written,
+                             &outcome);
+    expect_success(outcome);
+    expect_true(written == 1);
     verbs_type_::clear(index.get(), index.executor(), &outcome);
     expect_success(outcome);
     expect_true(describe(index).size == 0);
-    if (!cursor) return void(expect_true(false));
-    usearch_keys_view_t keys {};
-    std::size_t written = 0;
     verbs_type_::cursor_next(index.get(), index.executor(), index.arena(), cursor, cell_batch_k, &keys, nullptr,
                              &written, &outcome);
     verbs_type_::cursor_free(cursor);

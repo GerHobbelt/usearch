@@ -335,26 +335,28 @@ public sealed class DenseIndexTests : IDisposable
     }
 
     [Fact]
-    public void ABusyArenaRefusesOtherCallsUntilItsDeferredCallIsFinal()
+    public async Task ABusyArenaRefusesOtherCallsUntilItsDeferredCallIsFinalAsync()
     {
         using DenseIndex index = SmallIndex();
         index.Insert(KeysOf(1), Rows(RowOf(1f)));
         using Arena arena = new();
 
-        // The progress handler holds the deferred call on the pool's second thread until the refusals
-        // are checked, since a pool of one thread runs a deferred call on the caller's.
+        // Hold the call until refusals are checked; the stand-in runs it on its submitter.
         using Executor pool = Executor.ForRam(threads: 2);
         using SemaphoreSlim entered = new(0), released = new(0);
-        Deferred<Matches> pending = index.Deferred(pool).Search(
+        Task<Deferred<Matches>> submission = Task.Run(() => index.Deferred(pool).Search(
             Rows(RowOf(1f)), wanted: 1, arena, progress: (_, _) =>
             {
                 entered.Release();
                 released.Wait();
                 return true;
-            });
+            }));
+        Matches found;
         try
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(WaitLimitSeconds)), "A deferred call reaches its progress handler");
+            Assert.True(
+                await entered.WaitAsync(TimeSpan.FromSeconds(WaitLimitSeconds)).ConfigureAwait(true),
+                "A deferred call reaches its progress handler");
             Assert.Equal(Status.Contended, Assert.Throws<USearchException>(() => index.Get<F32>(1UL, arena)).Status);
             using Deferred<DenseVectors> refused = index.Deferred(this._pool).Get<F32>(1UL, arena);
             Assert.Equal(Status.Contended, refused.Status);
@@ -362,11 +364,13 @@ public sealed class DenseIndexTests : IDisposable
         finally
         {
             released.Release(int.MaxValue / 2);
+            // Await the call itself, so the handler finishes before the semaphores dispose.
+            using Deferred<Matches> pending = await submission.ConfigureAwait(true);
+            found = await pending;
         }
 
         // A refused call never rewound the arena, so the busy call's matches stay readable.
-        Assert.Equal(Key.FromUInt64(1), pending.Wait()[0].Keys[0]);
-        pending.Dispose();
+        Assert.Equal(Key.FromUInt64(1), found[0].Keys[0]);
         Assert.Equal(RowOf(1f), index.Get<F32>(1UL, arena).Row<float>(0).ToArray());
 
         SubmitAndDrop(index, this._pool, arena);
@@ -787,6 +791,40 @@ public sealed class DenseIndexTests : IDisposable
         Assert.Equal(new[] { 0.5f, 0.5f, 0f, 0f }, attended.Row<float>(0).ToArray());
         Assert.Equal(2d, carry[0].Partition, 4);
 
+        // A rejected key folds into no head and resolves no value row, so its out-of-range row is never read.
+        DenseVectors filtered = index.On(this._pool).Attend<F32>(
+            Rows(new float[Dimensions]), values, key => key == Key.FromUInt64(1) ? 7 : 1, this._arena,
+            carry: carry, predicate: key => key == Key.FromUInt64(2));
+        float[] admitted = filtered.Row<float>(0).ToArray();
+        float[] expected = [0f, 1f, 0f, 0f];
+        for (int position = 0; position < Dimensions; position++)
+        {
+            Assert.Equal(expected[position], admitted[position], 1e-4f);
+        }
+
+        Assert.Equal(1d, carry[0].Partition, 4);
+
+        // A token admitting no key carries the empty state, finite, rather than a negative infinity.
+        int lookups = 0;
+        DenseVectors none = index.On(this._pool).Attend<F32>(
+            Rows(new float[Dimensions]), values, _ => lookups++, this._arena, carry: carry, predicate: _ => false);
+        Assert.Equal(0, lookups);
+        Assert.Equal(new float[Dimensions], none.Row<float>(0).ToArray());
+        Assert.True(float.IsFinite(carry[0].MaximumScore));
+        Assert.Equal(0d, carry[0].Partition, 4);
+
+        // The heads of a token share its walk, so an admitted key resolves once per token, not per head.
+        int resolved = 0;
+        index.On(this._pool).Attend<F32>(
+            Rows(new float[2 * Dimensions]), values,
+            _ =>
+            {
+                resolved++;
+                return 1;
+            },
+            this._arena, headCount: 2, predicate: key => key == Key.FromUInt64(2));
+        Assert.Equal(1, resolved);
+
         DenseVectors widened = index.Attend<F64>(Rows(new float[Dimensions]), values, _ => 0, this._arena);
         Assert.Equal(Scalar.F64, widened.Scalar);
         Assert.Equal(1d, widened.Row<double>(0)[0], 6);
@@ -908,11 +946,27 @@ public sealed class DenseIndexTests : IDisposable
     public void ProductsAdmitOnlyWhatThePredicateApproves()
     {
         using DenseIndex index = DenseIndex.InitRam(SmallOptions() with { Metric = DenseMetric.Inner });
-        index.On(this._pool).Insert(KeysOf(1, 2), Rows([.. RowOf(1f), .. RowOf(2f)]));
+        index.On(this._pool).Insert(KeysOf(1, 2, 3), Rows([.. RowOf(1f), .. RowOf(2f), .. RowOf(3f)]));
 
+        bool firstRow = true;
         DenseProducts products = index.On(this._pool).Multiply(
-            Rows(RowOf(1f)), this._arena, predicate: key => key == Key.FromUInt64(2));
-        Assert.Equal([Key.FromUInt64(2)], products.Keys(0).ToArray());
+            Rows([.. RowOf(1f), .. RowOf(2f)]), this._arena, wanted: 1,
+            predicate: key => firstRow ? key != Key.FromUInt64(1) : key == Key.FromUInt64(1),
+            progress: (_, _) =>
+            {
+                firstRow = false;
+                return true;
+            });
+        Key first = Assert.Single(products.Keys(0).ToArray());
+        Assert.Contains(first, KeysOf(2, 3));
+        Assert.Equal(Key.FromUInt64(1), Assert.Single(products.Keys(1).ToArray()));
+        Assert.Equal(3UL, products.Required);
+        Assert.Equal(first == Key.FromUInt64(2) ? 40d : 50d, products.Scores(0)[0], 6);
+        Assert.Equal(40d, products.Scores(1)[0], 6);
+
+        DenseProducts none = index.On(this._pool).Multiply(Rows(RowOf(1f)), this._arena, predicate: _ => false);
+        Assert.Empty(none.Keys(0).ToArray());
+        Assert.Equal(0UL, none.Required);
     }
 
     #endregion Filtered Search
@@ -939,6 +993,48 @@ public sealed class DenseIndexTests : IDisposable
             Assert.Throws<USearchException>(
                 () => index.On(this._pool).Search(
                     Rows(queries), wanted: 1, this._arena, progress: (_, _) => false)).Status);
+
+        // The report that closes a call can cancel it too, with nothing left to stop.
+        Assert.Equal(
+            Status.Cancelled,
+            Assert.Throws<USearchException>(
+                () => index.On(this._pool).Search(
+                    Rows(RowOf(1f)), wanted: 1, this._arena, progress: (_, _) => false)).Status);
+        using DenseIndex inner = DenseIndex.InitRam(SmallOptions() with { Metric = DenseMetric.Inner });
+        inner.On(this._pool).Insert(KeysOf(1), Rows(RowOf(1f)));
+        Assert.Equal(
+            Status.Cancelled,
+            Assert.Throws<USearchException>(
+                () => inner.On(this._pool).Multiply(Rows(RowOf(1f)), this._arena, progress: (_, _) => false)).Status);
+        RowsView values = RowsView.RowsOf<ushort>(new ushort[Dimensions], Dimensions, Scalar.BF16);
+        Assert.Equal(
+            Status.Cancelled,
+            Assert.Throws<USearchException>(
+                () => inner.On(this._pool).Attend<F32>(
+                    Rows(RowOf(1f)), values, _ => 0, this._arena, progress: (_, _) => false)).Status);
+        Assert.Equal(
+            Status.Cancelled,
+            Assert.Throws<USearchException>(
+                () => inner.On(this._pool).Maxsim(
+                    Rows(RowOf(1f)), rowsPerQuery: 1, wanted: 1, this._arena, progress: (_, _) => false)).Status);
+
+        // A checkpoint's closing report comes before it publishes, so a stop there publishes nothing.
+        Assert.Equal(
+            Status.Cancelled,
+            Assert.Throws<USearchException>(
+                () => index.On(this._pool).SaveBuffer(this._arena, progress: (_, _) => false)).Status);
+        string path = Path.Combine(Path.GetTempPath(), $"usearch-{Guid.NewGuid():N}.safegraphs");
+        try
+        {
+            Assert.Equal(
+                Status.Cancelled,
+                Assert.Throws<USearchException>(
+                    () => index.On(this._pool).Save(path, progress: (_, _) => false)).Status);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     #endregion Progress

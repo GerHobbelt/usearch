@@ -15,6 +15,7 @@
  */
 #undef NDEBUG // ! A test's oracle must stay live in every build
 
+#include <cmath>   // `std::fmax`, `std::isfinite`
 #include <cstring> // `std::memcpy` - coincident points, prototypes and each query's exact row
 
 #include <algorithm> // `std::nth_element`
@@ -23,6 +24,8 @@
 #include <span>      // `std::span`
 #include <string>    // `std::string` - the cases' labels
 #include <vector>    // `std::vector` - the tape and its offsets
+
+#include <usearch_features.h> // `shapes_dtype_compiled` - the widths the class units define bundles for
 
 #include "usearch/shapes_index.h"
 #include "usearch/shapes/ram_index.hpp"
@@ -185,7 +188,8 @@ using cell_vendor_t = apple_cells_t;
  *      of @p kernel alike.
  *
  *  Every match the GPU reports must hold the pair's serial distance, ascending, and the GPU's
- *  recall at ten must reach the RAM index's at the same breadth, give or take a twentieth.
+ *  recall at ten must reach the RAM index's at the same breadth, give or take a twentieth. A search
+ *  at a breadth of 2²⁷, whose slice passes what 32 bits address, is refused.
  */
 template <typename scalar_type_, typename vram_index_type_>
 static void test_shapes_vram_collection(u64_t seed, cell_vendor_t::executor_t& executor, nk_kernel_kind_t kernel,
@@ -221,6 +225,13 @@ static void test_shapes_vram_collection(u64_t seed, cell_vendor_t::executor_t& e
             serial_kit_t::pack(reinterpret_cast<typename scalar_type_::raw_t const*>(stored_cloud(entry).data()),
                                points[entry], tape.data() + offsets[entry], nullptr) == nk_success_k);
 
+    nk_size_t workspace_bytes = 0;
+    if (kernel == nk_kernel_chamfers_packed_k &&
+        !expect_true(serial_kit_t::chamfers_workspace_size(shapes_max_points_k, shapes_max_points_k,
+                                                           &workspace_bytes) == nk_success_k))
+        return;
+    std::vector<byte_t, nk::aligned_allocator<byte_t>> workspace(workspace_bytes);
+
     // The serial distances of every query to every stored cloud, over the packs the GPU stores, and
     // the `wanted_k`-th of each query's, which bounds a match.
     nk::matrix<distance_t> exact = make_matrix<distance_t>(recall_samples_k, count);
@@ -231,12 +242,13 @@ static void test_shapes_vram_collection(u64_t seed, cell_vendor_t::executor_t& e
             void const* const query_pack = tape.data() + offsets[count + query];
             void const* const entry_pack = tape.data() + offsets[entry];
             distance_t const infinity = std::numeric_limits<distance_t>::infinity();
-            expect_true((kernel == nk_kernel_hausdorffs_packed_k
-                             ? serial_kit_t::hausdorffs(&query_pack, 1, &entry_pack, 1, &exact[query, entry],
-                                                        sizeof(distance_t), nullptr, &infinity, nullptr)
-                             : serial_kit_t::chamfers(&query_pack, 1, &entry_pack, 1, &exact[query, entry],
-                                                      sizeof(distance_t), nullptr, &infinity, nullptr, 0, nullptr)) ==
-                        nk_success_k);
+            nk_status_t const status =
+                kernel == nk_kernel_hausdorffs_packed_k
+                    ? serial_kit_t::hausdorffs(&query_pack, 1, &entry_pack, 1, &exact[query, entry], sizeof(distance_t),
+                                               nullptr, &infinity, nullptr)
+                    : serial_kit_t::chamfers(&query_pack, 1, &entry_pack, 1, &exact[query, entry], sizeof(distance_t),
+                                             nullptr, &infinity, workspace.data(), workspace_bytes, nullptr);
+            if (!expect_true(status == nk_success_k && std::isfinite(exact[query, entry]))) return;
         }
         std::span<distance_t> const nearest = to_writable_span(ranked);
         std::memcpy(nearest.data(), exact.view().row(query).data(), count * sizeof(distance_t));
@@ -245,34 +257,43 @@ static void test_shapes_vram_collection(u64_t seed, cell_vendor_t::executor_t& e
     }
 
     ram_index_t ram_index;
-    shapes_metric<kit_t> metric {kernel, forkunion_allocator_t {}};
     typename ram_index_t::traversal_context_t ram_context {seed};
     typename value_t::allocator_type const value_allocator {ram_index.get_allocator()};
-    expect_true(bool(ram_index.reserve(count)));
-    for (std::size_t entry = 0; entry != count; ++entry) {
-        std::array const cloud {stored_cloud(entry)};
-        auto [value, pack_status] = value_t::make(cloud, value_allocator, serial_kit_t::pack_size, serial_kit_t::pack);
-        if (!expect_true(succeeded(pack_status))) return;
-        util::uuid128_t const key = uuid_of(entry);
-        expect_equal(ram_index
-                         .insert({&value, 1}, {&key, 1}, metric, {}, ram_context,
-                                 us::basic::keep_diverse_t {connectivity_32_k}, {expansion_k})
-                         .status,
-                     status_code_t::success_k);
-    }
     std::size_t ram_matched = 0;
     nk::vector<f64_t> found = make_vector<f64_t>(wanted_k);
-    for (std::size_t query = 0; query != recall_samples_k; ++query) {
-        std::array const cloud {stored_cloud(count + query)};
-        auto const [value, pack_status] = value_t::make(cloud, value_allocator, serial_kit_t::pack_size,
-                                                        serial_kit_t::pack);
-        if (!expect_true(succeeded(pack_status))) return;
-        expect_equal(ram_index.search(value, {expansion_k}, metric, ram_context).status, status_code_t::success_k);
-        std::size_t const found_count = min_of(wanted_k, ram_context.results.size());
-        for (std::size_t rank = 0; rank != found_count; ++rank)
-            found[rank] = static_cast<f64_t>(ram_context.results[rank].distance);
-        ram_matched += matched_count(to_span(found).first(found_count), reaches[query], wanted_k);
-    }
+    // The RAM reference ranks under the cell's kind, which each metric type pins.
+    auto rank_on_ram = [&]<typename metric_type_>(metric_type_ metric) noexcept {
+        expect_true(bool(ram_index.reserve(count)));
+        for (std::size_t entry = 0; entry != count; ++entry) {
+            std::array const cloud {stored_cloud(entry)};
+            auto [value, pack_status] = value_t::make(cloud, value_allocator, serial_kit_t::pack_size,
+                                                      serial_kit_t::pack);
+            if (!expect_true(succeeded(pack_status))) return false;
+            util::uuid128_t const key = uuid_of(entry);
+            expect_equal(ram_index
+                             .insert({&value, 1}, {&key, 1}, metric, {}, ram_context,
+                                     us::basic::keep_diverse_t {connectivity_32_k}, {expansion_k})
+                             .status,
+                         status_code_t::success_k);
+        }
+        for (std::size_t query = 0; query != recall_samples_k; ++query) {
+            std::array const cloud {stored_cloud(count + query)};
+            auto const [value, pack_status] = value_t::make(cloud, value_allocator, serial_kit_t::pack_size,
+                                                            serial_kit_t::pack);
+            if (!expect_true(succeeded(pack_status))) return false;
+            expect_equal(ram_index.search(value, {expansion_k}, metric, ram_context).status, status_code_t::success_k);
+            std::size_t const found_count = min_of(wanted_k, ram_context.results.size());
+            for (std::size_t rank = 0; rank != found_count; ++rank)
+                found[rank] = static_cast<f64_t>(ram_context.results[rank].distance);
+            ram_matched += matched_count(to_span(found).first(found_count), reaches[query], wanted_k);
+        }
+        return true;
+    };
+    bool const ram_ranked =
+        kernel == nk_kernel_hausdorffs_packed_k
+            ? rank_on_ram(shapes_metric<kit_t, nk_kernel_hausdorffs_packed_k> {forkunion_allocator_t {}})
+            : rank_on_ram(shapes_metric<kit_t, nk_kernel_chamfers_packed_k> {forkunion_allocator_t {}});
+    if (!ram_ranked) return;
 
     int const device = static_cast<int>(executor.stream(0).ordinal);
     vram_index_t vram_index {kernel, cell_vendor_t::storage(executor, device)};
@@ -311,6 +332,11 @@ static void test_shapes_vram_collection(u64_t seed, cell_vendor_t::executor_t& e
             vram_index.search({tape.data(), query_offsets}, ids.span(), distances.span(), search_config, context)
                 .status,
             status_code_t::success_k);
+    if (held())
+        expect_equal(
+            vram_index.search({tape.data(), query_offsets}, ids.span(), distances.span(), {1u << 27, wanted_k}, context)
+                .status,
+            status_code_t::overflow_k);
     std::size_t vram_matched = 0;
     error_stats_t distance_errors;
     for (std::size_t query = 0; query != recall_samples_k && held(); ++query) {
@@ -372,12 +398,15 @@ static void run_shapes_vram_class_cases(cell_vendor_t::executor_t& executor, cha
                             {"collinear", "cloud_kind_t::collinear_k", chamfer_k, cloud_kind_t::collinear_k, 1024},
                             {"molecular", "cloud_kind_t::molecular_k", hausdorff_k, cloud_kind_t::molecular_k, 1024}};
     u64_t const seed = test_run.settings.seed;
-    for (cell_t const& cell : cells)
-        run_test_case(
-            fmt::format("test_shapes_vram_collection<nk::f16_t>({}, {})", gpu_class, cell.kind_constant).c_str(),
-            test_shapes_vram_collection<nk::f16_t, shapes_face_t<nk::f16_t, gpu_class_>>, stream_key(seed, cell.name),
-            executor, cell.kernel, cell.kind, cell.count);
-    if constexpr (gpu_class_ == gpu_class_t::nvidia_ampere_k || gpu_class_ == gpu_class_t::amd_cdna3_k)
+    // A width `USEARCH_SHAPES_DTYPES` leaves out has no bundle to link against.
+    if constexpr (shapes_dtype_compiled(usearch_scalar_f16_k))
+        for (cell_t const& cell : cells)
+            run_test_case(
+                fmt::format("test_shapes_vram_collection<nk::f16_t>({}, {})", gpu_class, cell.kind_constant).c_str(),
+                test_shapes_vram_collection<nk::f16_t, shapes_face_t<nk::f16_t, gpu_class_>>,
+                stream_key(seed, cell.name), executor, cell.kernel, cell.kind, cell.count);
+    if constexpr (shapes_dtype_compiled(usearch_scalar_f32_k) &&
+                  (gpu_class_ == gpu_class_t::nvidia_ampere_k || gpu_class_ == gpu_class_t::amd_cdna3_k))
         run_test_case(
             fmt::format("test_shapes_vram_collection<nk::f32_t>({}, cloud_kind_t::molecular_k)", gpu_class).c_str(),
             test_shapes_vram_collection<nk::f32_t, shapes_face_t<nk::f32_t, gpu_class_>>, stream_key(seed, "f32"),
@@ -440,12 +469,15 @@ void run_shapes_vram_cases<metal_executor_t>(gpu_device_t const& device) {
                             {"collinear", "cloud_kind_t::collinear_k", chamfer_k, cloud_kind_t::collinear_k, 1024},
                             {"molecular", "cloud_kind_t::molecular_k", hausdorff_k, cloud_kind_t::molecular_k, 1024}};
     u64_t const seed = test_run.settings.seed;
-    for (cell_t const& cell : cells)
-        run_test_case(
-            fmt::format("test_shapes_vram_collection<nk::f16_t>(gpu_vendor_t::apple_k, {})", cell.kind_constant)
-                .c_str(),
-            test_shapes_vram_collection<nk::f16_t, vram_apple_index<nk::f16_t, u32_t>>, stream_key(seed, cell.name),
-            executor, cell.kernel, cell.kind, cell.count);
+    if constexpr (shapes_dtype_compiled(usearch_scalar_f16_k))
+        for (cell_t const& cell : cells)
+            run_test_case(
+                fmt::format("test_shapes_vram_collection<nk::f16_t>(gpu_vendor_t::apple_k, {})", cell.kind_constant)
+                    .c_str(),
+                test_shapes_vram_collection<nk::f16_t, vram_apple_index<nk::f16_t, u32_t>>, stream_key(seed, cell.name),
+                executor, cell.kernel, cell.kind, cell.count);
+    // Only a kept f32 reaches the Metal precision rule rather than the selection's refusal
+    if constexpr (!shapes_dtype_compiled(usearch_scalar_f32_k)) return;
     // The C interface names devices by their place in the listing, which `device` belongs to.
     std::int32_t const devices[] = {static_cast<std::int32_t>(&device - test::gpu_devices().data())};
     run_test_case("usearch_shapes_init_vram", [&] {
@@ -454,7 +486,10 @@ void run_shapes_vram_cases<metal_executor_t>(gpu_device_t const& device) {
         usearch_shapes_init_vram_t init {};
         init.index = &index;
         init.outcome = &outcome;
-        init.metric = usearch_shapes_metric_chamfer_k;
+        // A kept metric, so the refusal is the f32 precision rule and not an omitted kind.
+        init.metric = kept_in(usearch_shapes_metrics_compiled(), usearch_shapes_metric_chamfer_k)
+                          ? usearch_shapes_metric_chamfer_k
+                          : usearch_shapes_metric_hausdorff_k;
         init.quantization = usearch_scalar_f32_k;
         init.vram = {devices, 1};
         usearch_shapes_init_vram(&init);
