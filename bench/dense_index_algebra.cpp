@@ -49,7 +49,7 @@
 #include <numkong/numkong.h> // `nk_cast_serial` - the value table, the widened rows
 
 #include "abi.hpp"
-#include "bench.hpp" // `humanized`
+#include "harness.hpp" // `humanized`
 
 namespace unum::usearch::bench {
 using namespace unum::usearch::tools;
@@ -350,7 +350,7 @@ inline bool run_attend(handle<dense_verbs_t>& index, usearch_rows_view_t keys, s
                  seconds, humanized(double(tokens) / seconds),
                  humanized(double(totals.computed_distances) / double(tokens)));
 
-    // Softmax weights sum to one, so an attended row carries the values' shift and scale whole.
+    // Softmax weights sum to one, so an attended row holds the values' shift and scale whole.
     for (f32_t& value : attended) value = value / table.scale - table.offset;
     std::vector<exact_attention_t> exact;
     if (algebra.reference.empty()) exact = exact_attention(keys, keys_count, queries, judged, scale, values);

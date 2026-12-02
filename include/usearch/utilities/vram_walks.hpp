@@ -29,7 +29,7 @@ inline constexpr std::size_t gpu_visited_slot_bytes = sizeof(node_id_type_) == s
 
 /** Layout of one warp's slice of the traversal arena, computed on the host: the exact visited set,
  *  the wide frontier's spill tail when it has one, then a builder's scratch when shared memory
- *  cannot fit it. The kernels carry it as their own @c vram_arena_shape_t. */
+ *  cannot fit it. The kernels hold it as their own @c vram_arena_shape_t. */
 struct gpu_arena_shape_t {
     u32_t visited_slots;
     u32_t visited_hash_shift;
@@ -94,22 +94,6 @@ constexpr std::size_t gpu_rung_index(u32_t slots) noexcept {
 /** One bit per node over device-resident words, written concurrently by a whole grid. */
 struct vram_bitset_t {
     u32_t* words = nullptr;
-};
-
-/** One tile of a refinement's sweep over a neighbors matrix, whatever the graph's values: the rows
- *  whose links it reads, its target rows, each row's run offset, the tape the runs share, how many
- *  links the tape holds, and the two words its offset kernel leaves, the rows that it kept and the
- *  links they take. */
-struct vram_sweep_t {
-    u32_t const* neighbors = nullptr;
-    u32_t connectivity = 0;
-    u32_t rows_count = 0;
-    u32_t sources_first = 0, sources_bound = 0;
-    u32_t targets_first = 0, targets_bound = 0;
-    u32_t* incoming_offsets = nullptr;
-    u32_t* back_links = nullptr;
-    u32_t tape_capacity = 0;
-    u32_t* swept = nullptr;
 };
 
 /** What a health check and a round copy into one page-locked slot, in the device's order: the

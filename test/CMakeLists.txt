@@ -72,8 +72,9 @@ function (usearch_test_vram_shards vendor_ architecture_macro_)
 endfunction ()
 
 # One row per vendor: NVIDIA's cells run the newest class the build keeps, on the devices the library picks it for, and
-# AMD compiles for the listed processors of the CDNA3 class, which CDNA3 and CDNA4 run. Neither defines a NumKong or
-# StringZilla kernel, as the library's class units define none.
+# AMD compiles for the listed processors of the CDNA3 class, which CDNA3 and CDNA4 run, its sequence and shapes cells
+# running that class's library code objects. Neither defines a NumKong or StringZilla kernel, as the library's class
+# units define none.
 set(usearch_test_vram_shards_)
 if (USEARCH_CUDA_ARCH)
     usearch_test_vram_shards(
@@ -89,7 +90,8 @@ if (USEARCH_ROCM_ARCH)
         amd USEARCH_ARCH_ROCM_
         ENTRY dense/vram_amd.hip
         DEVICE dense/vram_kernels_amd.hip
-        DEFINITIONS "NUMKONG_TARGET_ROCM=0" "STRINGZILLA_TARGET_ROCM=0"
+        SOURCES sequence/vram_index.cpp shapes/vram_index.cpp geospatial/vram_index.cpp
+        DEFINITIONS ${usearch_gpu_gates_} "NUMKONG_TARGET_ROCM=0" "STRINGZILLA_TARGET_ROCM=0"
         CODES ${usearch_test_rocm_codes_}
     )
 endif ()
@@ -109,7 +111,7 @@ endif ()
 
 # The engine suite: the dense behavior cells, one per mechanism, with each storage dtype's cells in a unit of its own
 # that compiles only when `USEARCH_DENSE_DTYPES` keeps the dtype and registers itself with the runner; the sequence,
-# shapes and geospatial engines; the suites over the C interface; and every vendor's VRAM cells the build carries. It
+# shapes and geospatial engines; the suites over the C interface; and every vendor's VRAM cells the build holds. It
 # links the library, which the suites over the C interface call and the device listing names its classes through.
 # Optimization level comes from the configuration: measured on these units, -O1 costs as much as -O3 and only slows the
 # suite down.

@@ -6,8 +6,6 @@ if (USEARCH_BUILD_TEST AND USEARCH_BUILD_SHARED)
     add_executable(usearch_test_c test.c)
     usearch_setup_target(usearch_test_c)
     target_link_libraries(usearch_test_c PRIVATE ${USEARCH_PUNNED_LIBRARIES})
-    include(CTest)
-    enable_testing()
     add_test(NAME usearch_test_c COMMAND usearch_test_c)
 
     # Export the dynamic symbol table so `backtrace_symbols_fd` can resolve function names when the in-test crash
@@ -22,8 +20,6 @@ if (USEARCH_BUILD_TEST AND USEARCH_BUILD_STUB)
     usearch_setup_target(usearch_test_c_stub)
     # The engine's test reaches libm through the punned libraries; the stand-in links none of them.
     target_link_libraries(usearch_test_c_stub PRIVATE usearch_shared_stub $<$<PLATFORM_ID:Linux,FreeBSD>:m>)
-    include(CTest)
-    enable_testing()
     add_test(NAME usearch_test_c_stub COMMAND usearch_test_c_stub)
     set_target_properties(usearch_test_c_stub PROPERTIES ENABLE_EXPORTS ON)
 endif ()
@@ -41,7 +37,7 @@ endif ()
 # dependencies; the archive takes the objects themselves, since an archive links nothing - and linking a library instead
 # would drop every symbol nothing inside referenced, which is the entire C interface.
 #
-# For the same reason the archive carries its dependencies' objects: one leaving yyjson, NumKong or ForkUnion undefined
+# For the same reason the archive holds its dependencies' objects: one leaving yyjson, NumKong or ForkUnion undefined
 # makes every consumer hunt more archives out of the dependency tree to link one of ours.
 add_library(usearch_shared SHARED ${usearch_library_exclusion_})
 target_link_libraries(usearch_shared PRIVATE ${USEARCH_PUNNED_LIBRARIES})
@@ -64,15 +60,6 @@ target_compile_options(
 target_compile_options(
     usearch_static INTERFACE "$<$<OR:$<COMPILE_LANG_AND_ID:C,MSVC>,$<COMPILE_LANG_AND_ID:CXX,MSVC>>:/utf-8>"
 )
-
-# Set the compile options for the static library
-if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(usearch_static PRIVATE -static-libstdc++)
-    target_link_options(usearch_static PRIVATE -static-libstdc++)
-elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(usearch_static PRIVATE -static)
-    target_link_options(usearch_static PRIVATE -static)
-endif ()
 
 usearch_setup_target(usearch_shared)
 usearch_setup_target(usearch_static)
@@ -104,7 +91,7 @@ if (USEARCH_WITH_JEMALLOC)
     target_link_libraries(usearch_shared PRIVATE ${USEARCH_JEMALLOC_LIBRARY})
 endif ()
 
-# `SOVERSION` carries the major alone, the only break the C ABI admits.
+# `SOVERSION` holds the major alone, the only break the C ABI admits.
 set_target_properties(usearch_shared PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
 
 # Each flavor joins an export set, which the root's install lists name, so `find_package(usearch)` names them

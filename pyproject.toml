@@ -11,7 +11,7 @@ requires = ["scikit-build-core>=0.11"]
 
 [project]
 name = "usearch"
-description = "One Proximity Graph for Search, Sparse Products & Attention, across RAM, VRAM & NVMe"
+description = "One Proximity Graph for Search, Sparse Products & Attention across RAM, VRAM & NVMe"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -20,15 +20,19 @@ dynamic = ["version"]
 authors = [{ name = "Ash Vardanian", email = "info@unum.cloud" }]
 keywords = [
   "vector-search",
-  "vector-database",
   "similarity-search",
-  "nearest-neighbors",
+  "nearest-neighbor-search",
   "embeddings",
-  "semantic-search",
-  "retrieval",
-  "clustering",
-  "simd",
+  "sequence-search",
+  "edit-distance",
+  "shape-search",
+  "point-clouds",
+  "geospatial-search",
+  "proximity-graph",
+  "sparse-matrix-multiplication",
+  "attention",
   "gpu",
+  "nvme",
 ]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
@@ -67,6 +71,7 @@ eval = ["numpy", "tqdm"]
 Homepage = "https://www.unum.cloud/docs/usearch"
 Documentation = "https://www.unum.cloud/docs/usearch/python"
 Repository = "https://github.com/unum-cloud/USearch"
+Issues = "https://github.com/unum-cloud/USearch/issues"
 
 # One CMake tree serves the compiler flags, the instantiation grid and the release artifacts, so the
 # SDK has one native build rather than a second one described in a `setup.py`.
@@ -191,6 +196,7 @@ select = [
   "SIM", # flake8-simplify (needless complexity)
   "TID", # flake8-tidy-imports (relative imports)
   "D",   # pydocstyle (docstrings)
+  "PT",  # flake8-pytest-style (pytest idioms)
 ]
 ignore = [
   "E501",  # line too long (handled by formatter)
@@ -204,7 +210,9 @@ ignore = [
   "E402",
 ] # re-exports and conditional imports
 ".cmake-format.py" = ["F821"] # cmake-format defines `section` when it runs the profile
-"!python/**" = ["D"]
+"!{python,test}/**" = ["D"]
+# Tests owe a docstring on every module-level function (D103) and nothing else from pydocstyle.
+"test/**" = ["D100", "D101", "D102", "D104", "D105", "D106", "D107", "D2", "D3", "D4"]
 "*.pyi" = ["D"]
 
 [tool.ruff.lint.pydocstyle]

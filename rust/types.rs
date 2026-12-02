@@ -372,14 +372,7 @@ pub struct usearch_executor_for_ram_t {
     pub outcome: *mut usearch_outcome_t,
     pub ram: usearch_ram_options_t,
     pub threads: usize,
-}
-
-#[repr(C)]
-pub struct usearch_executor_on_pool_t {
-    pub executor: *mut usearch_executor_t,
-    pub outcome: *mut usearch_outcome_t,
-    pub ram: usearch_ram_options_t,
-    pub pool: *mut c_void,
+    pub scratch_limit: usize,
 }
 
 #[repr(C)]
@@ -396,8 +389,10 @@ pub struct usearch_executor_for_nvme_t {
     pub executor: *mut usearch_executor_t,
     pub outcome: *mut usearch_outcome_t,
     pub nvme: usearch_nvme_options_t,
+    pub ram: usearch_ram_options_t,
     pub threads: usize,
     pub nvme_class: usearch_nvme_class_t,
+    pub scratch_limit: usize,
 }
 
 pub type usearch_mood_t = c_int;
@@ -415,7 +410,6 @@ unsafe extern "C" {
     pub fn usearch_outcome_status(outcome: *mut usearch_outcome_t) -> usearch_status_t;
 
     pub fn usearch_executor_for_ram(arguments: *mut usearch_executor_for_ram_t);
-    pub fn usearch_executor_on_pool(arguments: *mut usearch_executor_on_pool_t);
     pub fn usearch_executor_for_vram(arguments: *mut usearch_executor_for_vram_t);
     pub fn usearch_executor_for_nvme(arguments: *mut usearch_executor_for_nvme_t);
     pub fn usearch_executor_drain(arguments: *mut usearch_executor_drain_t);
@@ -2026,34 +2020,11 @@ impl Executor {
                 outcome: &mut outcome,
                 ram: ram_options(memory_domains, cpu_class_ceiling),
                 threads,
+                scratch_limit: 0,
             })
         };
         let executor = Executor::adopt(handle);
         check(outcome).map(|()| executor)
-    }
-
-    /// Creates a RAM executor over a borrowed ForkUnion pool, so several libraries in one process
-    /// share one set of threads while each keeps its own scratch.
-    ///
-    /// # Safety
-    /// `pool` must address a live ForkUnion `fu_pool_t` that outlives the executor.
-    pub unsafe fn on_pool(
-        memory_domains: &[i32],
-        cpu_class_ceiling: Option<CPUClass>,
-        pool: *mut c_void,
-    ) -> Result<Self> {
-        unsafe {
-            let mut handle = ptr::null_mut();
-            let mut outcome = usearch_outcome_t::default();
-            usearch_executor_on_pool(&mut usearch_executor_on_pool_t {
-                executor: &mut handle,
-                outcome: &mut outcome,
-                ram: ram_options(memory_domains, cpu_class_ceiling),
-                pool,
-            });
-            let executor = Executor::adopt(handle);
-            check(outcome).map(|()| executor)
-        }
     }
 
     /// Spawns host workers for NVMe-resident indexes, one submission ring apiece, across the
@@ -2072,8 +2043,10 @@ impl Executor {
                 executor: &mut handle,
                 outcome: &mut outcome,
                 nvme: nvme_options(&views, cpu_class_ceiling),
+                ram: ram_options(&[], None),
                 threads,
                 nvme_class: 0,
+                scratch_limit: 0,
             })
         };
         let executor = Executor::adopt(handle);
@@ -2442,6 +2415,7 @@ impl<Inputs, Output> Future for Wait<'_, Inputs, Output> {
 mod tests {
     use super::*;
     use crate::DenseVerbs;
+    use crate::testing::skipped;
 
     #[test]
     fn keys_round_trip_through_their_rendering() {
@@ -2601,23 +2575,25 @@ mod tests {
 
     /// An arena lives where the executor that made it computes, and keeps that executor alive.
     #[test]
-    fn arenas_live_where_their_executor_computes() -> Result<()> {
+    fn arenas_live_where_their_executor_computes() {
         let host = ArenaDescription { residency: Residency::Ram, device: None };
-        assert_eq!(Arena::new()?.describe()?, host);
+        assert_eq!(Arena::new().unwrap().describe().unwrap(), host);
 
-        let executor = Executor::for_ram(&[], None, 1)?;
-        let placed = Arena::new_in(&executor)?;
+        let executor = Executor::for_ram(&[], None, 1).unwrap();
+        let placed = Arena::new_in(&executor).unwrap();
         let share = Arc::downgrade(&executor.share);
         drop(executor);
-        assert_eq!(placed.describe()?, host, "an arena outlives its executor's handle");
+        assert_eq!(placed.describe().unwrap(), host, "an arena outlives its executor's handle");
         drop(placed);
         assert!(share.upgrade().is_none(), "the last arena frees its executor");
 
         let Ok(gpu) = Executor::for_vram(&[0], None, 0) else {
-            return Ok(());
+            return skipped("no GPU device");
         };
-        assert_eq!(Arena::new_in(&gpu)?.describe()?, ArenaDescription { residency: Residency::Vram, device: Some(0) });
-        Ok(())
+        assert_eq!(
+            Arena::new_in(&gpu).unwrap().describe().unwrap(),
+            ArenaDescription { residency: Residency::Vram, device: Some(0) }
+        );
     }
 
     #[test]
@@ -2765,39 +2741,37 @@ mod tests {
 
     /// A foreign producer's column inserts in place and answers at its own keys, past its offset.
     #[test]
-    fn arrow_columns_insert_in_place() -> Result<()> {
+    fn arrow_columns_insert_in_place() {
         let options = crate::DenseOptions { dimensions: 4, ..crate::DenseOptions::default() };
-        let index = crate::DenseIndex::init_ram(&options, &[])?;
+        let index = crate::DenseIndex::init_ram(&options, &[]).unwrap();
         let slab = [0.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let keys = [Key::from(7u64), Key::from(9u64)];
         let vectors = hand_made_rows(&slab, 1);
         let identities = hand_made_keys(&keys);
-        assert_eq!(keys_from_arrow(&identities)?, &keys);
-        index.insert(keys_from_arrow(&identities)?, ArrowRows::<f32>::new(&vectors)?)?;
+        assert_eq!(keys_from_arrow(&identities).unwrap(), &keys);
+        index.insert(keys_from_arrow(&identities).unwrap(), ArrowRows::<f32>::new(&vectors).unwrap()).unwrap();
 
-        let mut arena = Arena::new()?;
-        let matches = index.search(&rows(&slab[8..], 4)?, 1, &mut arena)?;
-        assert_eq!(matches.query(0)?.keys, &[Key::from(9u64)]);
+        let mut arena = Arena::new().unwrap();
+        let matches = index.search(&rows(&slab[8..], 4).unwrap(), 1, &mut arena).unwrap();
+        assert_eq!(matches.query(0).unwrap().keys, &[Key::from(9u64)]);
         assert_eq!(ArrowRows::<f64>::new(&vectors).err().map(|error| error.status), Some(Status::UnknownKind));
-        Ok(())
     }
 
     /// Padded matches export their keys and distances as two columns, one row per query.
     #[test]
-    fn matches_export_keys_and_distances_apart() -> Result<()> {
+    fn matches_export_keys_and_distances_apart() {
         let options = crate::DenseOptions { dimensions: 4, ..crate::DenseOptions::default() };
-        let index = crate::DenseIndex::init_ram(&options, &[])?;
+        let index = crate::DenseIndex::init_ram(&options, &[]).unwrap();
         let slab = [1.0f32, 0.0, 0.0, 0.0];
-        index.insert([Key::from(3u64)], &rows(&slab, 4)?)?;
+        index.insert([Key::from(3u64)], &rows(&slab, 4).unwrap()).unwrap();
 
-        let mut arena = Arena::new()?;
-        let matches = index.search(&rows(&slab, 4)?, 1, &mut arena)?;
-        let keys = matches.keys_to_arrow()?;
+        let mut arena = Arena::new().unwrap();
+        let matches = index.search(&rows(&slab, 4).unwrap(), 1, &mut arena).unwrap();
+        let keys = matches.keys_to_arrow().unwrap();
         assert_eq!(keys.schema().format(), Some(c"w:16"));
-        let distances = matches.distances_to_arrow()?;
+        let distances = matches.distances_to_arrow().unwrap();
         assert_eq!(distances.schema().format(), Some(c"+w:1"));
         assert_eq!(distances.array().array.length(), 1);
-        Ok(())
     }
 }
 

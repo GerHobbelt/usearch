@@ -31,6 +31,7 @@ template <typename traits_type_>
 using basic_variant_tables = std::variant<basic_verbs<traits_type_, vendored_residency_t::ram_k> const*,
                                           basic_verbs<traits_type_, vendored_residency_t::nvme_k> const*,
                                           basic_verbs<traits_type_, vendored_residency_t::vram_nvidia_k> const*,
+                                          basic_verbs<traits_type_, vendored_residency_t::vram_amd_k> const*,
                                           basic_verbs<traits_type_, vendored_residency_t::vram_apple_k> const*>;
 
 /**
@@ -246,7 +247,7 @@ bool basic_load_variant(punned_basic_index<traits_type_, residency_> punned, che
     return propagate_error(loaded, outcome);
 }
 
-#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_METAL_
+#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_ROCM_ || USEARCH_ARCH_METAL_
 
 /** Bounds every shard of a GPU variant at @p vram 's shard capacity, then places one shard per
  *  named device, on that device's vendor ordinal; the caller checked every named ordinal against
@@ -271,7 +272,7 @@ status_t place_shards(punned_basic_index<traits_type_, residency_> const& punned
  *
  *  The variant is the first on the modality's ladder of the devices' vendor at or under the best
  *  class every named device loads under the ceiling, whose unit they all load and which serves the
- *  geometry. Devices this build carries a class for but no variant of the geometry are refused with
+ *  geometry. Devices this build holds a class for but no variant of the geometry are refused with
  *  @c unsupported_k, as Apple GPUs are for geospatial and f32 shapes, short of their contract. The
  *  shards are placed once the variant holds its geometry, since each is built as it names; then the
  *  variant goes to <tt>fill(punned_basic_index) → bool</tt>.
@@ -293,8 +294,7 @@ handle_type_* make_basic_vram_handle(typename handle_type_::traits_t::geometry_t
     if (placed_status == status_t::config_mismatch_k)
         return propagate_error(placed_status, outcome, "The devices must share one vendor"), nullptr;
     if (failed(placed_status))
-        return propagate_error(placed_status, outcome,
-                               "The devices share no class this build carries under the ceiling"),
+        return propagate_error(placed_status, outcome, "The devices share no class this build holds under the ceiling"),
                nullptr;
     // Each vendor's ladder serves only its own devices, so at most one of them picks a variant.
     handle_type_* index = nullptr;
@@ -318,10 +318,11 @@ handle_type_* make_basic_vram_handle(typename handle_type_::traits_t::geometry_t
         if (!fill(punned)) delete std::exchange(index, nullptr);
     };
     on_vendor.template operator()<vendored_residency_t::vram_nvidia_k>(typename traits_t::nvidia_gpu_ladder_t {});
+    on_vendor.template operator()<vendored_residency_t::vram_amd_k>(typename traits_t::amd_gpu_ladder_t {});
     on_vendor.template operator()<vendored_residency_t::vram_apple_k>(typename traits_t::apple_gpu_ladder_t {});
     if (picked) return index;
     return propagate_error(usearch_status_unsupported_k, outcome,
-                           "No kernel this build carries serves the geometry on the devices"),
+                           "No kernel this build holds serves the geometry on the devices"),
            nullptr;
 }
 
@@ -332,7 +333,7 @@ template <typename arguments_type_>
 void basic_init_vram(arguments_type_* arguments) noexcept {
     call_outcome_t outcome(*arguments);
     *arguments->index = nullptr;
-#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_METAL_
+#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_ROCM_ || USEARCH_ARCH_METAL_
     using handle_t = handle_of<arguments_type_>;
     typename handle_t::traits_t::geometry_t geometry;
     if (!handle_t::traits_t::state(*arguments, geometry, outcome)) return;
@@ -383,7 +384,7 @@ void basic_load_vram(arguments_type_* arguments, [[maybe_unused]] checkpoint_typ
     if (submitted<verb_>(arguments)) return;
     call_outcome_t outcome(*arguments);
     *arguments->index = nullptr;
-#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_METAL_
+#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_ROCM_ || USEARCH_ARCH_METAL_
     using handle_t = handle_of<arguments_type_>;
     if (checkpoint.empty())
         return propagate_error(usearch_status_invalid_argument_k, outcome, "The checkpoint must not be empty"), void();
@@ -802,8 +803,9 @@ void basic_cursor_init(arguments_type_* arguments) noexcept {
     cursor->basic.tables = arguments->index->basic.tables;
     status_t opened = status_t::success_k;
     visit_basic(*arguments->index, [&](auto punned) noexcept {
-        auto const [walk, status] = punned.verbs.cursor_init(punned.variant,
-                                                             {arguments->starts, arguments->starts_count});
+        auto const [walk, status] = punned.verbs.cursor_init(
+            punned.variant, {arguments->starts, arguments->starts_count},
+            forkunion_allocator_t {memory_domain_of(arguments->executor)});
         cursor->basic.cursor = walk;
         opened = status;
     });

@@ -10,7 +10,7 @@
  *  of its rank, so a few cities hold most places and most towns a handful, scattered over a few
  *  kilometres. Queries are the last observations, kept out of the index, and match entries recorded
  *  at any time, so a relation judges positions and view cones alone; the exact scan tests every
- *  sight line over the terrain the index borrows. A VRAM index places its shards over the devices
+ *  sight line over the terrain the index views. A VRAM index places its shards over the devices
  *  `USEARCH_DEVICES` names, and an NVMe run builds in RAM, saves a checkpoint and searches a view.
  *
  *  @verbatim
@@ -37,6 +37,7 @@
 #include "usearch/geospatial_index.h"
 
 #include "abi.hpp"
+#include "harness.hpp" // `split_mix_generator_t`
 
 namespace unum::usearch::bench {
 using namespace unum::usearch::tools;
@@ -53,7 +54,7 @@ inline std::vector<usearch_geospatial_observation_t> generate_places(std::size_t
     constexpr f64_t degrees_k = 180.0 / 3.14159265358979323846;
     constexpr std::size_t places_per_town_k = 64;
     constexpr f64_t spread_degrees_k = 0.02;
-    splitmix64_t random_generator {seed};
+    split_mix_generator_t random_generator {seed};
     std::size_t const towns = max_of<std::size_t>(1, count / places_per_town_k);
     std::vector<std::array<f64_t, 2>> centres(towns);
     for (std::array<f64_t, 2>& centre : centres)
@@ -142,7 +143,7 @@ int bench_geospatial_index_search(int argc, char const* const* argv) {
         observations = places;
     }
 
-    // A terrain is borrowed in place from its file by the index.
+    // A terrain is viewed in place from its file by the index.
     mapped_rows_t terrain_file;
     usearch_geospatial_terrain_t terrain {};
     if (!terrain_path.empty()) {

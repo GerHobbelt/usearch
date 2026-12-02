@@ -1,9 +1,7 @@
 [package]
 authors = ["Ash Vardanian <info@unum.cloud>"]
-description = "One Proximity Graph for Search, Sparse Products & Attention, across RAM, VRAM & NVMe"
-keywords = ["vector-search", "vector-database", "similarity-search", "embeddings", "nearest-neighbor"]
-documentation = "https://www.unum.cloud/docs/usearch/rust"
-homepage = "https://www.unum.cloud/docs/usearch"
+description = "One Proximity Graph for Search, Sparse Products & Attention across RAM, VRAM & NVMe"
+keywords = ["vector-search", "sequence-search", "shape-search", "geospatial-search", "nearest-neighbor"]
 edition = "2024"
 rust-version = "1.100"
 include = [
@@ -20,7 +18,9 @@ license = "Apache-2.0"
 name = "usearch"
 links = "usearch"
 publish = true
+homepage = "https://www.unum.cloud/docs/usearch"
 repository = "https://github.com/unum-cloud/USearch"
+documentation = "https://www.unum.cloud/docs/usearch/rust"
 version = "3.0.0-rc.1"
 
 [lib]
@@ -30,7 +30,7 @@ path = "rust/lib.rs"
 [dependencies]
 # Each `rev` is the one `cmake/usearch_siblings.cmake` pins, so the crates and the C library carry one
 # copy of every sibling; CMake builds each crate's tree in place of downloading it again.
-forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "7fe655aa759804b6c3a5ceef517650a5fceee02e", default-features = false }
+forkunion = { version = "4.0.0-rc.1", git = "https://github.com/ashvardanian/ForkUnion", rev = "6bd10ce124b3804719ca297ac61092ac5773d627", default-features = false }
 numkong = { version = "8.0.0-rc.1", git = "https://github.com/ashvardanian/NumKong", rev = "0d4115072efd2f8cb93c1c16e095742a9d5cccdf" }
 smashtable = { version = "1.0.0-rc.1", git = "https://github.com/ashvardanian/SmashTable", rev = "09caec7b2084dd20a6563c8f0e87448eebf90d43" }
 stringzilla = { version = "6.0.0-rc.1", git = "https://github.com/ashvardanian/StringZilla", rev = "a01d3e34da6049b871e3d647333688e216325f1b", default-features = false }

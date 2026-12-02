@@ -1,4 +1,4 @@
-//! USearch - One Proximity Graph for Search, Sparse Products & Attention, across RAM, VRAM & NVMe.
+//! USearch - One Proximity Graph for Search, Sparse Products & Attention across RAM, VRAM & NVMe.
 //!
 //! The crate links the precompiled engine, so building it compiles no index.
 //!
@@ -32,6 +32,8 @@ mod dense_index;
 mod geospatial_index;
 mod sequence_index;
 mod shapes_index;
+#[cfg(test)]
+mod testing;
 mod types;
 
 // The C mirror items are public within their modules, so only these names leave the crate.

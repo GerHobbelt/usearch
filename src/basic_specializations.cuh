@@ -16,7 +16,7 @@
 #pragma once
 
 #include <cstddef> // `std::size_t`
-#include <cstring> // `std::memcpy` - an entry an NVMe read borrowed, kept past it
+#include <cstring> // `std::memcpy` - an entry in an NVMe read's buffer, kept past the read
 
 #include <array>       // `std::array` - the one key a view scans for
 #include <bit>         // `std::bit_cast` - the C key struct & `us::utilities::uuid128_t` share sixteen bytes
@@ -32,6 +32,9 @@
 #include "usearch/basic/nvme_indexes.hpp" // `basic::nvme_indexes` and SmashTable's row kits, through its directories
 #if USEARCH_ARCH_CUDA_
 #include "usearch/basic/vram_nvidia_indexes.hpp" // `basic::vram_nvidia_indexes` - every GPU variant's shards
+#endif
+#if USEARCH_ARCH_ROCM_
+#include "usearch/basic/vram_amd_indexes.hpp" // `basic::vram_amd_indexes` - every AMD GPU variant's shards
 #endif
 #if USEARCH_ARCH_METAL_
 #include "usearch/basic/vram_apple_indexes.hpp" // `basic::vram_apple_indexes` - every Apple GPU variant's shards
@@ -149,7 +152,7 @@ using row_kit_of = typename row_kit_for_cpu_class<cpu_class_>::type;
 /** Runs @p per_task over @p tasks taken in ascending order by the executor's threads, answering the
  *  fan-out's refusal rather than running them on one thread, which would hide a held executor. */
 template <template <typename> class atomic_ref_template_, typename per_task_type_>
-status_t drain_in_order(forkunion_executor_t& executor, std::size_t tasks, per_task_type_&& per_task) noexcept {
+status_t drain_in_order(ram_executor_t& executor, std::size_t tasks, per_task_type_&& per_task) noexcept {
     if (!tasks) return status_t::success_k;
     // Every task bumps it, so it takes its own line, away from the locals every thread reads.
     alignas(default_alignment_k) std::size_t cursor = 0;
@@ -179,15 +182,15 @@ struct thread_scratch {
 
     /** Places the per-thread objects in the first arena of @p executor, which @ref prepare
      *  rewinds before it builds them. */
-    explicit thread_scratch(forkunion_executor_t& executor) noexcept
+    explicit thread_scratch(ram_executor_t& executor) noexcept
         : traversals(thread_allocator_t {executor.arena(0)}), metrics(thread_allocator_t {executor.arena(0)}) {}
 
     /** Rewinds every arena, keeping the high-water mark of earlier calls, and builds one context
      *  sized for @p connectivity and @p expansion plus one metric from @p make_metric for each
      *  of the first @p threads threads. */
     template <typename make_metric_type_>
-    status_t prepare(forkunion_executor_t& executor, std::size_t threads, std::size_t connectivity,
-                     std::size_t expansion, u64_t seed, make_metric_type_&& make_metric) noexcept {
+    status_t prepare(ram_executor_t& executor, std::size_t threads, std::size_t connectivity, std::size_t expansion,
+                     u64_t seed, make_metric_type_&& make_metric) noexcept {
         if (status_t const rewound = executor.reserve(0); failed(rewound)) return rewound;
         if (failed(traversals.reserve_exactly(threads)) || failed(metrics.reserve_exactly(threads)))
             return status_t::bad_alloc_k;
@@ -229,7 +232,7 @@ template <typename indexes_type_, typename make_metric_type_, typename build_typ
 expected<traversal_stats_t> insert_entries(indexes_type_& index, usearch_keys_view_t keys, caller_tape_t tape,
                                            std::size_t connectivity, std::size_t expansion,
                                            make_metric_type_&& make_metric, build_type_&& build,
-                                           progress_ticks_t& ticks, forkunion_executor_t& executor) noexcept {
+                                           progress_ticks_t& ticks, ram_executor_t& executor) noexcept {
     using shard_t = typename indexes_type_::index_t;
     using value_t = typename indexes_type_::value_t;
     using key_t = typename indexes_type_::key_t;
@@ -285,7 +288,7 @@ expected<traversal_stats_t> insert_entries(indexes_type_& index, usearch_keys_vi
 template <typename shard_type_, typename plan_type_, typename make_metric_type_>
 expected<thread_scratch<shard_type_, made_metric<make_metric_type_>>> prepare_refinement(
     plan_type_ const& plan, std::size_t widest_list, make_metric_type_&& make_metric,
-    forkunion_executor_t& executor) noexcept {
+    ram_executor_t& executor) noexcept {
     thread_scratch<shard_type_, made_metric<make_metric_type_>> scratch {executor};
     std::size_t const connectivity = max_of(widest_list, plan.connectivity());
     status_t prepared = scratch.prepare(executor, executor.size(), connectivity, connectivity, plan.health().visible,
@@ -308,8 +311,7 @@ expected<thread_scratch<shard_type_, made_metric<make_metric_type_>>> prepare_re
  */
 template <typename plan_type_, typename shard_type_, typename metric_type_, typename selector_type_>
 status_t drive_refinement(plan_type_& plan, thread_scratch<shard_type_, metric_type_>& scratch,
-                          selector_type_ const& selector, progress_ticks_t& ticks,
-                          forkunion_executor_t& executor) noexcept {
+                          selector_type_ const& selector, progress_ticks_t& ticks, ram_executor_t& executor) noexcept {
     using count_ref_t = typename shard_type_::template atomic_ref<std::size_t>;
     // Every task bumps it, so it takes its own line, away from the locals every thread reads.
     alignas(default_alignment_k) std::size_t taken = plan.taken;
@@ -346,7 +348,7 @@ inline constexpr usearch_distance_t distance_unit = 1;
  *  at a time, and an expensive one over that thread's own buffers, reserved for rounds of
  *  @p round_capacity candidates gathered beside @p payload_type_. */
 template <typename payload_type_, typename body_type_>
-status_t with_key_predicates(predicate_t const& predicate, std::size_t round_capacity, forkunion_executor_t& executor,
+status_t with_key_predicates(predicate_t const& predicate, std::size_t round_capacity, ram_executor_t& executor,
                              body_type_&& body) noexcept {
     if (std::holds_alternative<no_predicate_t>(predicate)) {
         body([](std::size_t) noexcept { return dummy_predicate_t {}; });
@@ -394,7 +396,7 @@ template <typename indexes_type_, typename make_metric_type_, typename query_of_
 expected<traversal_stats_t> search_entries(indexes_type_& indexes, std::size_t count, std::size_t connectivity,
                                            make_metric_type_&& make_metric, query_of_type_&& query_of,
                                            matches_outputs_t& outputs, search_config_t search,
-                                           predicate_t const& predicate, forkunion_executor_t& executor,
+                                           predicate_t const& predicate, ram_executor_t& executor,
                                            progress_ticks_t& ticks,
                                            usearch_matches_view_t const* hints = nullptr) noexcept {
     using shard_t = typename indexes_type_::index_t;
@@ -601,7 +603,7 @@ status_t values_under(index_type_ const& index, usearch_key_t key, nvme_executor
     return index.get(identities, entries, held, executor, on_value);
 }
 
-/** Copies @p entry, borrowed for one read, into thread @p thread 's arena as @p kept, which
+/** Copies @p entry, valid only during one read, into thread @p thread 's arena as @p kept, which
  *  outlives the read until the executor's next reservation. */
 inline status_t keep_entry(nvme_executor_t& executor, std::size_t thread, bytes_view_t entry,
                            bytes_view_t& kept) noexcept {
@@ -634,7 +636,7 @@ template <typename indexes_type_, typename make_metric_type_, typename coordinat
 expected<sample_result_t> sample_entries(indexes_type_& indexes, std::size_t connectivity,
                                          make_metric_type_&& make_metric, basic_sample_inputs_t inputs,
                                          basic_sample_outputs_t outputs, sample_config_t config,
-                                         forkunion_executor_t& executor,
+                                         ram_executor_t& executor,
                                          coordinates_type_ const& coordinates_of = {}) noexcept {
     using shard_t = typename indexes_type_::index_t;
     using node_id_t = typename indexes_type_::node_id_t;
@@ -696,7 +698,7 @@ void tally_entry(stats_type_& stats, value_type_ const& value) noexcept {
  *  @p traits_type_ measures any. */
 template <typename traits_type_, typename variant_type_, typename stats_type_>
     requires is_ram_index<variant_type_>
-status_t count_entries(variant_type_& variant, usearch_key_t key, stats_type_& stats, forkunion_executor_t&) noexcept {
+status_t count_entries(variant_type_& variant, usearch_key_t key, stats_type_& stats, ram_executor_t&) noexcept {
     using shard_t = typename variant_type_::shard_t;
     variant.index.find_each(uuid_of(key), [&](shard_t const& shard, typename shard_t::node_id_t node) noexcept {
         ++stats.entries;
@@ -734,8 +736,7 @@ template <typename traits_type_, typename variant_type_>
     requires is_ram_index<variant_type_>
 expected<std::size_t> get_entries(variant_type_& variant, usearch_key_t key,
                                   typename traits_type_::get_outputs_t outputs,
-                                  growing_arena<forkunion_allocator_t>& memory,
-                                  forkunion_executor_t& executor) noexcept {
+                                  growing_arena<forkunion_allocator_t>& memory, ram_executor_t& executor) noexcept {
     if (status_t const rewound = executor.reserve(0); failed(rewound)) return {0, rewound};
     using shard_t = typename variant_type_::shard_t;
     thread_allocator_t const allocator {executor.arena(0)};
@@ -906,7 +907,7 @@ status_t count_entries(variant_type_& variant, usearch_key_t key, stats_type_& s
  *      where the modality reads each stored value back as it writes it.
  *
  *  A modality whose bodies spell no @c keep_stored cannot read its stored bytes back, and a face
- *  that keeps its gather to its sharded index lends none, so both answer @c unsupported_k; shards
+ *  that keeps its gather to its sharded index passes none, so both answer @c unsupported_k; shards
  *  on a device @p executor drives no stream on refuse with @c config_mismatch_k.
  */
 template <typename traits_type_, typename variant_type_>
@@ -995,6 +996,207 @@ expected<std::size_t> get_entries(variant_type_& variant, usearch_key_t key,
 }
 
 #pragma endregion GPU Variants
+#endif
+
+#if USEARCH_ARCH_ROCM_
+#pragma region AMD GPU Variants
+
+/** Reserves @p entries nodes of @p connectivity neighbors and @p bytes of values over every shard
+ *  of a GPU variant's @p index, freezing the connectivity. */
+template <typename indexes_type_>
+status_t vram_amd_reserve(indexes_type_& index, std::size_t entries, std::size_t connectivity,
+                          std::size_t bytes) noexcept {
+    typename indexes_type_::reserve_capacity_t config {};
+    config.capacity = entries;
+    config.connectivity = static_cast<connectivity_t>(connectivity);
+    config.bytes = bytes;
+    return index.reserve(config).status;
+}
+
+/** Writes the live shards of @p index under @p path with @p config 's provenance, through @p codec,
+ *  the wire format the RAM variants share: a lone live shard's monolith, or one per live shard
+ *  beside the manifest @p path names. */
+template <typename indexes_type_, typename codec_type_>
+status_t vram_amd_save(indexes_type_& index, std::string_view path, codec_type_ const& codec,
+                       save_config_t const& config, std::string_view metric, hip_executor_t& executor,
+                       progress_ticks_t& ticks) noexcept {
+    return index.save(path, codec, executor, config, metric, ticks);
+}
+
+/** Inserts the entries of @p tape under the keys of @p keys_view as one batch over the shards of
+ *  @p index, freezing @p connectivity first unless a reservation did. */
+template <typename indexes_type_>
+expected<traversal_stats_t> vram_amd_insert(indexes_type_& index, usearch_keys_view_t keys_view,
+                                            tape_view<byte_t const> tape, std::size_t connectivity,
+                                            std::size_t expansion, progress_ticks_t& ticks,
+                                            hip_executor_t& executor) noexcept {
+    std::size_t const count = tape.size();
+    if (!index.capacity())
+        if (status_t const reserved = vram_amd_reserve(index, count, connectivity,
+                                                       tape.offsets[count] - tape.offsets[0]);
+            failed(reserved))
+            return {{}, reserved};
+    growing_buffer<us::utilities::uuid128_t, forkunion_allocator_t> keys {forkunion_allocator_t {no_memory_domain_k}};
+    if (failed(keys.reserve_exactly(count))) return {{}, status_t::bad_alloc_k};
+    for (std::size_t offset = 0; offset != count; ++offset) keys.push_back_reserved(uuid_of(key_at(keys_view, offset)));
+    typename indexes_type_::insert_config_t const config {static_cast<u32_t>(expansion)};
+    auto const [inserted, status] = index.insert(to_span(keys), tape, executor, config);
+    if (failed(status)) return {{}, status};
+    [[maybe_unused]] continuation_t const heard = ticks(count - 1);
+    return {{.computed_distances = inserted.computed_distances,
+             .visited_members = inserted.visited_members,
+             .restarts = inserted.restarts},
+            status_t::success_k};
+}
+
+/** Searches the queries of @p queries a progress step at a time, each step one merged search over
+ *  every shard of @p index, outputs each query's matches in @p outputs on host pages; a handler
+ *  answering cancel stops the steps not begun. A search wanting no matches answers before it reads
+ *  any of the queries. */
+template <typename indexes_type_>
+expected<traversal_stats_t> vram_amd_search(indexes_type_& index, tape_view<byte_t const> queries, std::size_t wanted,
+                                            std::size_t expansion, matches_outputs_t& outputs, progress_ticks_t& ticks,
+                                            hip_executor_t& executor) noexcept {
+    using face_t = typename indexes_type_::index_t;
+    std::size_t const count = queries.size();
+    if (!wanted) {
+        for (std::size_t query = 0; query != count; ++query) outputs.counts[query] = 0;
+        return {{}, status_t::success_k};
+    }
+    using key_t = us::utilities::uuid128_t;
+    static_assert(sizeof(key_t) == sizeof(usearch_key_t), "Keys land whole in the caller's outputs");
+    typename face_t::search_config_t const config {static_cast<u32_t>(expansion), static_cast<u32_t>(wanted)};
+    std::size_t const step = ticks.slice();
+    traversal_stats_t total;
+    for (std::size_t first = 0; first != count;) {
+        std::size_t const taking = min_of(step, count - first);
+        std::size_t const first_match = first * wanted, matches = taking * wanted;
+        usearch_distance_t* const scores = outputs.scores + first_match;
+        auto const [found, status] = index.search(
+            queries.subview(first, taking),
+            nk::matrix_span<key_t> {reinterpret_cast<key_t*>(outputs.keys + first_match), {taking, wanted}},
+            nk::matrix_span<usearch_distance_t> {scores, {taking, wanted}},
+            std::span<std::size_t> {outputs.counts + first, taking}, config, executor);
+        if (failed(status)) return {total, status};
+        total.visited_members += found.visited_members;
+        total.computed_distances += found.computed_distances;
+        total.restarts += found.restarts;
+        for (std::size_t match = 0; match != matches; ++match) scores[match] *= distance_unit<face_t>;
+        first += taking;
+        if (ticks(first, count) == continuation_t::cancel_k) return {total, status_t::cancelled_k};
+    }
+    return {total, status_t::success_k};
+}
+
+/** Counts the entries a GPU variant stores under @p key on every shard's host key map; their
+ *  values stay on the devices, so the extents stay zero. */
+template <typename traits_type_, typename variant_type_, typename stats_type_>
+    requires is_vram_index<variant_type_>
+status_t count_entries(variant_type_& variant, usearch_key_t key, stats_type_& stats, hip_executor_t&) noexcept {
+    stats.entries = variant.index.count(uuid_of(key));
+    return status_t::success_k;
+}
+
+/**
+ *  @brief Writes the entries a GPU variant stores under @p key to @p outputs, carved from
+ *      @p memory: each shard's node list crosses down at its node width, @c gather_tape_k packs
+ *      its values back to back in the shard's output staging, and one copy brings the tape back,
+ *      where the modality reads each stored value back as it writes it.
+ *
+ *  Shards on a device @p executor drives no stream on refuse with @c config_mismatch_k.
+ */
+template <typename traits_type_, typename variant_type_>
+    requires is_vram_index<variant_type_> && requires(typename variant_bodies<traits_type_>::kept_t& kept) {
+        variant_bodies<traits_type_>::keep_stored(bytes_view_t {}, kept);
+    }
+expected<std::size_t> get_entries(variant_type_& variant, usearch_key_t key,
+                                  typename traits_type_::get_outputs_t outputs,
+                                  growing_arena<forkunion_allocator_t>& memory, hip_executor_t& executor) noexcept {
+    using bodies_t = variant_bodies<traits_type_>;
+    using kept_t = typename bodies_t::kept_t;
+    using graph_t = typename variant_type_::index_t::index_t;
+    using node_id_t = typename graph_t::node_id_t;
+    us::utilities::uuid128_t const identity = uuid_of(key);
+    std::size_t const held = variant.index.count(identity);
+    if (!held) return {0, status_t::success_k};
+    node_id_t* const listed = carve<node_id_t>(memory, held);
+    kept_t* const kept = carve<kept_t>(memory, held);
+    if (!listed || !kept) return {0, status_t::bad_alloc_k};
+    auto [claim, claim_status] = executor.claim();
+    if (failed(claim_status)) return {0, claim_status};
+    std::size_t found = 0;
+    for (graph_t& graph : variant.index.live_shards()) {
+        std::size_t const first = found;
+        graph.find_each(identity, [&](node_id_t node) noexcept {
+            if (found != held) listed[found++] = node;
+        });
+        std::size_t const count = found - first;
+        if (!count) continue;
+        std::size_t stream = 0;
+        while (stream != executor.size() && executor.device(stream) != graph.device_specs().ordinal) ++stream;
+        if (stream == executor.size()) return {0, status_t::config_mismatch_k};
+        hip_api_t const& api = graph.api();
+        // Each node's extent comes off the device's offsets column, so the tape is sized first.
+        u64_t const* const stored_offsets = graph.storage().offsets;
+        std::size_t tape_bytes = 0;
+        for (std::size_t entry = first; entry != found; ++entry) {
+            std::array<u64_t, 2> extent {};
+            if (api.copy(extent.data(), stored_offsets + listed[entry], sizeof(extent), hip_copy_default_k) !=
+                hip_success_k)
+                return {0, status_t::device_error_k};
+            tape_bytes += static_cast<std::size_t>(extent[1] - extent[0]);
+        }
+        std::size_t const listed_bytes = round_up_to_multiple(count * sizeof(node_id_t), default_alignment_k);
+        std::size_t const offsets_bytes = round_up_to_multiple((count + 1) * sizeof(u64_t), default_alignment_k);
+        // The last gather was awaited, so its run rewinds for this carve, which grows it at
+        // most once per call; a stream's first context is born on its device.
+        std::size_t const staging_bytes = listed_bytes + offsets_bytes + tape_bytes;
+        if (status_t const reserved = executor.reserve(staging_bytes, 1); failed(reserved)) return {0, reserved};
+        if (hip_set_device(api, graph.device_specs().ordinal) != hip_success_k) return {0, status_t::device_error_k};
+        std::span<hip_executor_t::traversal_context_t> const stream_traversals = executor.traversals(stream);
+        hip_executor_t::traversal_context_t& context = stream_traversals[0];
+        byte_t* const staging = context.allocator().allocate(staging_bytes);
+        u64_t* const host_offsets = carve<u64_t>(memory, count + 1);
+        byte_t* const host_tape = carve<byte_t>(memory, tape_bytes);
+        if (!staging || !host_offsets || (tape_bytes && !host_tape)) return {0, status_t::bad_alloc_k};
+        node_id_t* const device_listed = reinterpret_cast<node_id_t*>(staging);
+        u64_t* const device_offsets = reinterpret_cast<u64_t*>(staging + listed_bytes);
+        byte_t* const device_tape = staging + listed_bytes + offsets_bytes;
+        host_offsets[0] = 0;
+        if (api.copy(device_listed, listed + first, count * sizeof(node_id_t), hip_copy_default_k) != hip_success_k ||
+            api.copy(device_offsets, host_offsets, sizeof(u64_t), hip_copy_default_k) != hip_success_k)
+            return {0, status_t::device_error_k};
+        if (status_t const gathered = graph.launch_gather_tape_({device_listed, count}, device_tape,
+                                                                {device_offsets, count + 1}, context);
+            failed(gathered))
+            return {0, gathered};
+        if (status_t const waited = context.wait(); failed(waited)) return {0, waited};
+        if (api.copy(host_offsets, device_offsets, (count + 1) * sizeof(u64_t), hip_copy_default_k) != hip_success_k ||
+            (tape_bytes && api.copy(host_tape, device_tape, tape_bytes, hip_copy_default_k) != hip_success_k))
+            return {0, status_t::device_error_k};
+        for (std::size_t entry = 0; entry != count; ++entry) {
+            bytes_view_t const stored {host_tape + host_offsets[entry],
+                                       static_cast<std::size_t>(host_offsets[entry + 1] - host_offsets[entry])};
+            if (status_t const read = bodies_t::keep_stored(stored, kept[first + entry]); failed(read))
+                return {0, read};
+        }
+    }
+    auto kept_at = [&](std::size_t entry) noexcept -> kept_t const& { return kept[entry]; };
+    return {found, bodies_t::write_values(variant, found, kept_at, memory, outputs)};
+}
+
+/** A modality whose bodies spell no @c keep_stored cannot read its stored bytes back from an AMD
+ *  GPU variant, so it answers @c unsupported_k, as on NVIDIA. */
+template <typename traits_type_, typename variant_type_>
+    requires is_vram_index<variant_type_> && (!requires(typename variant_bodies<traits_type_>::kept_t& kept) {
+                 variant_bodies<traits_type_>::keep_stored(bytes_view_t {}, kept);
+             })
+expected<std::size_t> get_entries(variant_type_&, usearch_key_t, typename traits_type_::get_outputs_t,
+                                  growing_arena<forkunion_allocator_t>&, hip_executor_t&) noexcept {
+    return {0, status_t::unsupported_k};
+}
+
+#pragma endregion AMD GPU Variants
 #endif
 
 #if USEARCH_ARCH_METAL_
@@ -1596,12 +1798,13 @@ struct specialized_variant {
         else return of(variant).index.health(executor);
     }
 
-    /** Opens a walk over the variant's shards, breadth-first from @p starts when it names any; an
-     *  NVMe view resolves them on its first pull. */
-    static expected<void*> cursor_init(void* variant, std::span<usearch_key_t const> starts) noexcept {
+    /** Opens a walk over the variant's shards, breadth-first from @p starts when it names any, its
+     *  state placed through @p allocator; an NVMe view resolves them on its first pull. */
+    static expected<void*> cursor_init(void* variant, std::span<usearch_key_t const> starts,
+                                       forkunion_allocator_t allocator) noexcept {
         using cursor_t = typename variant_t::index_t::cursor_t;
         using key_t = typename variant_t::index_t::key_t;
-        cursor_t* const opened = new (std::nothrow) cursor_t(forkunion_allocator_t {no_memory_domain_k});
+        cursor_t* const opened = new (std::nothrow) cursor_t(allocator);
         if (!opened) return {nullptr, status_t::bad_alloc_k};
         std::span<key_t const> const keys {reinterpret_cast<key_t const*>(starts.data()), starts.size()};
         if (status_t const walking = opened->open(of(variant).index, keys); failed(walking))
