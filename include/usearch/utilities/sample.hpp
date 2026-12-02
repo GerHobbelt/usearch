@@ -120,7 +120,7 @@ struct no_fixed_coordinates_t {};
  *  solving from distances; a callable of the wrong signature then fails to compile rather than
  *  falling back silently. */
 template <typename coordinates_type_>
-concept fixed_coordinates = !std::same_as<coordinates_type_, no_fixed_coordinates_t>;
+concept a_coordinates_provider = !std::same_as<coordinates_type_, no_fixed_coordinates_t>;
 
 /** SplitMix64's output at @p counter of the stream @p seed starts: what @c splitmix64_t {seed}
  *  answers after discarding @p counter outputs, its state @p counter + 1 steps on, mixed. */
@@ -249,7 +249,7 @@ inline void sample_gauss_newton(f32_t const* references, f32_t const* distances,
 }
 #pragma float_control(pop)
 
-/** A callback that ignores every node, spelling the callbacks @ref sample_source checks. */
+/** A callback that ignores every node, spelling the callbacks @ref a_sample_source checks. */
 struct ignore_nodes_t {
     template <typename node_id_type_>
     void operator()(shard_node<node_id_type_>) const noexcept {}
@@ -277,7 +277,7 @@ struct ignore_nodes_t {
  *  answers a dense entry's values as f32 for the projection to read.
  */
 template <typename source_type_>
-concept sample_source = requires(
+concept a_sample_source = requires(
     source_type_ const& source, shard_node<typename source_type_::node_id_t> node,
     typename source_type_::key_t const& key, std::span<shard_node<typename source_type_::node_id_t> const> nodes,
     std::span<f32_t> distances, std::span<shard_node<typename source_type_::node_id_t>> chain, ignore_nodes_t sink) {
@@ -328,8 +328,8 @@ std::size_t sample_greedy_walk(source_type_ const& source, shard_node<typename s
 }
 
 /**
- *  @brief One SAMPLE call over a @ref sample_source, its steps run in order: @ref draw, then
- *      @ref assign_ordinals, then @ref assign_coordinates.
+ *  @brief One SAMPLE call over a source satisfying @ref a_sample_source, its steps run in order:
+ *      @ref draw, then @ref assign_ordinals, then @ref assign_coordinates.
  *
  *  A one-call plan: unlike the resumable refine, load and health plans, it lives inside a single
  *  SAMPLE call and has no @c plan_sample opening it. Every buffer is carved once from the
@@ -339,7 +339,7 @@ std::size_t sample_greedy_walk(source_type_ const& source, shard_node<typename s
  *  that solves by it.
  */
 template <typename source_type_>
-    requires sample_source<source_type_>
+    requires a_sample_source<source_type_>
 struct sample_plan {
     using source_t = source_type_;
     using key_t = typename source_t::key_t;
@@ -387,15 +387,15 @@ struct sample_plan {
      *
      *  @par Statuses:
      *  - @c shape_mismatch_k An output's or the shown coordinates' length disagrees.
-     *  - @c bad_alloc_k The scratch is shorter than @ref scratch_bytes.
+     *  - @c out_of_memory_k The scratch is shorter than @ref scratch_bytes.
      */
     status_t draw() noexcept {
         if (outputs_.entry_ordinals.size() != wanted_ || outputs_.parents.size() != wanted_ ||
             outputs_.parent_distances.size() != wanted_ || outputs_.coordinates.size() != wanted_ * 3 ||
             inputs_.shown_coordinates.size() != shown_count_ * 3)
-            return status_t::shape_mismatch_k;
+            return status_code_t::shape_mismatch_k;
         carve_all_();
-        if (carved_bytes_ > reserved_scratch_.size()) return status_t::bad_alloc_k;
+        if (carved_bytes_ > reserved_scratch_.size()) return status_code_t::out_of_memory_k;
         std::memset(drawn_slots_.data(), 0, drawn_slots_.size_bytes());
         std::memset(shown_slots_.data(), 0, shown_slots_.size_bytes());
         std::memset(rooted_shown_.data(), 0, rooted_shown_.size_bytes());
@@ -413,7 +413,7 @@ struct sample_plan {
             ++resolved_shown_count_;
         }
         nearest_shown_count_ = min_of(nearest_shown_stride_, resolved_shown_count_);
-        if (!wanted_) return status_t::success_k;
+        if (!wanted_) return status_code_t::success_k;
 
         std::span<node_id_t const> const watermarks = source_->watermarks();
         u64_t total = 0, drawn_so_far = 0, generation = 0;
@@ -444,7 +444,7 @@ struct sample_plan {
             if (written_ == before && next == quota) break;
             quota = next;
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** Writes which of its key's entries each draw is, as @c get orders them: in one batch where
@@ -464,7 +464,7 @@ struct sample_plan {
                 });
                 ordinals[draw] = ordinal;
             }
-            return status_t::success_k;
+            return status_code_t::success_k;
         }
     }
 
@@ -488,7 +488,7 @@ struct sample_plan {
                 }
             else scale_classically_();
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** What the steps so far drew and spent. */

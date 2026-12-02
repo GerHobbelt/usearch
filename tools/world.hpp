@@ -58,7 +58,10 @@ struct world_t {
     /** This process among those sharing its node, which picks its GPU or memory domain. */
     std::size_t local_rank = 0;
 
-    world_t(int& argc, char**& argv) noexcept;
+    /** The program's arguments once the launcher took its own. */
+    std::span<char*> arguments {};
+
+    explicit world_t(std::span<char*> given) noexcept;
     world_t(world_t const&) = delete;
     world_t& operator=(world_t const&) = delete;
     ~world_t() noexcept;
@@ -173,30 +176,34 @@ inline void verb_stopped(verb_phase_t const& phase) noexcept {
 }
 
 /** The path of part @p part, counted from zero, of the @p parts the manifest at @p manifest_path
- *  commits; empty when it cannot be formatted. */
-inline sz::string_t checkpoint_part_path(std::string_view manifest_path, std::size_t part, std::size_t parts) noexcept {
-    growing_buffer<char> named {global_allocator};
-    return formatted("{}", safegraphs_part_path(named, safegraphs_stem(manifest_path), part, parts).value);
+ *  commits, or the status of formatting it. */
+inline util::expected<sz::string_t> checkpoint_part_path(std::string_view manifest_path, std::size_t part,
+                                                         std::size_t parts) noexcept {
+    util::growing_buffer<char> named {util::global_allocator};
+    auto const [path, status] = safegraphs_part_path(named, util::safegraphs_stem(manifest_path), part, parts);
+    if (failed(status)) return {{}, status};
+    return {formatted("{}", path), status};
 }
 
 /** Appends the parts the checkpoint at @p address spans to @p parts: each part a manifest names,
  *  beside it, or the address itself for a monolith, a transport ID or standard input; answers
  *  false after printing why. */
 inline bool checkpoint_parts_of(std::string_view address, st::vector<sz::string_t>& parts) noexcept {
-    if (address != "-" && !names_transport_id(address)) {
-        auto const [mapping, map_status] = mapped_file_t::read(address);
+    if (address != "-" && !util::names_transport_id(address)) {
+        auto const [mapping, map_status] = util::mapped_file_t::read(address);
         if (failed(map_status)) {
             fmt::println(stderr, "cannot read {}", address);
             return false;
         }
-        if (!safegraphs_is_monolith(mapping.view())) {
-            std::string_view const directory = address.substr(0, address.size() - safegraphs_basename(address).size());
-            auto per_part = [&](safegraphs_part_t part) noexcept {
+        if (!util::safegraphs_is_monolith(mapping.view())) {
+            std::string_view const directory = address.substr(
+                0, address.size() - util::safegraphs_basename(address).size());
+            auto per_part = [&](util::safegraphs_part_t part) noexcept {
                 if (st::failed(parts.push_back(formatted("{}{}", directory, part.path))))
                     exit_out_of_memory("the parts");
             };
-            auto const [summary, summary_status] = safegraphs_read_manifest(address, std::allocator<byte_t> {},
-                                                                            per_part);
+            auto const [summary, summary_status] = util::safegraphs_read_manifest(
+                address, std::allocator<util::byte_t> {}, per_part);
             if (failed(summary_status)) fmt::println(stderr, "{} holds no SafeGraphs monolith or manifest", address);
             return succeeded(summary_status);
         }
@@ -214,22 +221,29 @@ inline std::uint64_t checkpoint_file_bytes(sz::string_t const& path) noexcept {
 
 /** Commits the checkpoint: the manifest at @p manifest_path naming each of @p parts beside it, with
  *  its bytes and nodes. */
-inline bool checkpoint_write_manifest(std::string_view manifest_path, std::span<safegraphs_part_t const> parts) {
-    std::string_view const stem = safegraphs_basename(safegraphs_stem(manifest_path));
-    growing_buffer<char> named {global_allocator};
-    return succeeded(safegraphs_write_manifest(manifest_path, parts.size(), [&](std::size_t part) noexcept {
-        safegraphs_part_t entry = parts[part];
-        entry.path = safegraphs_part_path(named, stem, part, parts.size()).value;
+inline bool checkpoint_write_manifest(std::string_view manifest_path, std::span<util::safegraphs_part_t const> parts) {
+    std::string_view const stem = util::safegraphs_basename(util::safegraphs_stem(manifest_path));
+    util::growing_buffer<char> named {util::global_allocator};
+    return succeeded(util::safegraphs_write_manifest(manifest_path, parts.size(), [&](std::size_t part) noexcept {
+        util::safegraphs_part_t entry = parts[part];
+        auto const [path, status] = safegraphs_part_path(named, stem, part, parts.size());
+        entry.path = succeeded(status) ? path : std::string_view {};
         return entry;
     }));
 }
 
 /** Appends the text @p key prints as to @p text: the entry number it was minted from, or its 32 hex
  *  digits. */
-inline void checkpoint_append_key(sz::string_t& text, uuid128_t const& key) noexcept {
-    if (std::optional<u64_t> const number = identity_of(key)) return append_formatted(text, "{}", *number);
+inline void checkpoint_append_key(sz::string_t& text, util::uuid128_t const& key) noexcept {
+    if (std::optional<util::u64_t> const number = identity_of(key)) return append_formatted(text, "{}", *number);
     for (std::byte const byte : key.bytes) append_formatted(text, "{:02x}", std::to_integer<unsigned>(byte));
 }
+
+/** The names @c --traversal takes, in the order of @c traversals_k. */
+inline constexpr std::array<std::string_view, 2> traversal_names_k {"walk", "scan"};
+
+/** The traversal each name of @c traversal_names_k selects. */
+inline constexpr std::array<usearch_traversal_t, 2> traversals_k {usearch_traversal_walk_k, usearch_traversal_scan_k};
 
 /** Every setting the checkpoint verbs take, each spelled as its flag with dashes; @c session holds
  *  the residency, the NVMe class, the threads and the devices a session opens with. */
@@ -247,7 +261,7 @@ struct checkpoint_settings_t {
     count_t batch {.value = 65536};
     bytes_t memory_limit;
     std::string_view query_keys;
-    usearch_traversal_t traversal = usearch_traversal_walk_k;
+    choice_t traversal {traversal_names_k};
     std::string_view output;
     settings_t session;
 };
@@ -300,13 +314,14 @@ inline st::vector<flag_t> insert_flags(checkpoint_settings_t& settings,
         modality_flags);
 }
 
-/** What an insert indexes: the entries as the modality's verbs take them, how many there are, and
- *  the geometry the empty index opens with. */
+/** What an insert indexes: the entries as the modality's verbs take them, how many there are, the
+ *  geometry the empty index opens with, and each entry's key, or none when they arrive without. */
 template <typename verbs_type_>
 struct checkpoint_entries {
     typename verbs_type_::values_t values {};
     std::size_t count = 0;
     typename verbs_type_::geometry_t geometry {};
+    st::vector<usearch_key_t> keys {};
 };
 
 /** What a search asks: the queries as the modality's verbs take them, how many there are, and the
@@ -328,7 +343,7 @@ handle<verbs_type_> checkpoint_read_piped(session_t& session, usearch_residency_
                      usearch_residency_name(residency));
         return {};
     }
-    st::vector<byte_t> bytes;
+    st::vector<util::byte_t> bytes;
     if (!read_standard_input(bytes)) {
         fmt::println(stderr, "cannot read a checkpoint off standard input");
         return {};
@@ -375,7 +390,7 @@ bool checkpoint_save_piped(handle<verbs_type_> const& index, std::FILE* stream) 
     usearch_bytes_view_t monolith {};
     verbs_type_::save_buffer(index.get(), index.executor(), index.session->arena, &monolith, &outcome);
     if (report_failure(outcome, "saving to standard output")) return false;
-    st::vector<byte_t> copied;
+    st::vector<util::byte_t> copied;
     void const* bytes = monolith.data;
     if (index.residency == usearch_residency_vram_k) {
         if (st::failed(copied.resize(st::assume_uninitialized, monolith.length))) exit_out_of_memory("the checkpoint");
@@ -441,18 +456,18 @@ bool checkpoint_refine_rounds(world_t const& world, handle<verbs_type_> const& i
             if (stopped.phase != usearch_phase_none_k) phase.name = usearch_phase_name(stopped.phase);
             if (!finish_plan(&report)) return false;
         }
-        fmt::println(phase.stream,
-                     "{}refined round {}: {}; {} neighborhoods, widest {}; "               //
-                     "{} links added, {} dropped, {} of {} entries changed; "              //
-                     "{} of {} in one component in {:.1f} s, {:.1f} distances per entry; " //
-                     "{} unreached and {} stranded islands, opened with {} and {}",
-                     rank_label(world), round + 1, usearch_refine_verdict_name(report.verdict), report.neighborhoods,
-                     report.widest_neighborhood, report.added_links, report.dropped_links, report.changed,
-                     report.reselected, report.reachability.reachable, report.reachability.audited,
-                     checkpoint_seconds_since(started),
-                     double(stats.computed_distances) / double(max_of<std::size_t>(report.reachability.audited, 1)),
-                     report.reachability.unreached_islands, report.reachability.stranded_islands,
-                     report.opening.unreached_islands, report.opening.stranded_islands);
+        fmt::println(
+            phase.stream,
+            "{}refined round {}: {}; {} neighborhoods, widest {}; "               //
+            "{} links added, {} dropped, {} of {} entries changed; "              //
+            "{} of {} in one component in {:.1f} s, {:.1f} distances per entry; " //
+            "{} unreached and {} stranded islands, opened with {} and {}",
+            rank_label(world), round + 1, usearch_refine_verdict_name(report.verdict), report.neighborhoods,
+            report.widest_neighborhood, report.added_links, report.dropped_links, report.changed, report.reselected,
+            report.reachability.reachable, report.reachability.audited, checkpoint_seconds_since(started),
+            double(stats.computed_distances) / double(util::max_of<std::size_t>(report.reachability.audited, 1)),
+            report.reachability.unreached_islands, report.reachability.stranded_islands,
+            report.opening.unreached_islands, report.opening.stranded_islands);
         if (report.verdict != usearch_refine_improved_k) break;
     }
     if (!finish_plan(nullptr)) return false;
@@ -466,7 +481,7 @@ template <typename verbs_type_, typename open_entries_type_>
 int checkpoint_insert(world_t& world, int argc, char const* const* argv, std::string_view synopsis,
                       std::span<flag_t const> modality_flags, open_entries_type_&& open_entries) {
     checkpoint_settings_t settings;
-    settings.session.residency = usearch_residency_unknown_k;
+    settings.session.residency.selected = selected_of(residencies_k, usearch_residency_unknown_k);
     st::vector<flag_t> const flags = insert_flags(settings, modality_flags);
     std::array<std::string_view, 1> positionals;
     std::size_t given = 0;
@@ -477,9 +492,10 @@ int checkpoint_insert(world_t& world, int argc, char const* const* argv, std::st
         fmt::println(stderr, "the entries and --save are required");
         return EXIT_FAILURE;
     }
-    if (settings.session.residency == usearch_residency_unknown_k)
-        settings.session.residency = listed_devices().empty() ? usearch_residency_ram_k : usearch_residency_vram_k;
-    if (settings.session.residency == usearch_residency_nvme_k) {
+    if (residencies_k[settings.session.residency.selected] == usearch_residency_unknown_k)
+        settings.session.residency.selected = selected_of(
+            residencies_k, listed_devices().empty() ? usearch_residency_ram_k : usearch_residency_vram_k);
+    if (residencies_k[settings.session.residency.selected] == usearch_residency_nvme_k) {
         fmt::println(stderr, "--residency=nvme builds nothing; insert in ram or vram, then view the checkpoint");
         return EXIT_FAILURE;
     }
@@ -509,9 +525,12 @@ int checkpoint_insert(world_t& world, int argc, char const* const* argv, std::st
     verb_phase_t phase {.name = "insert", .unit = "entries", .stream = steps};
     std::size_t inserted = 0;
     while (inserted < count) {
-        std::size_t const sliced = min_of(batch, count - inserted);
-        for (std::size_t position = 0; position != sliced; ++position)
-            keys[position] = std::bit_cast<usearch_key_t>(uuid_of(first + inserted + position));
+        std::size_t const sliced = util::min_of(batch, count - inserted);
+        for (std::size_t position = 0; position != sliced; ++position) {
+            std::size_t const entry = first + inserted + position;
+            keys[position] = entries->keys.size() ? entries->keys[entry]
+                                                  : std::bit_cast<usearch_key_t>(util::uuid_of(entry));
+        }
         usearch_outcome_t outcome {};
         verbs_type_::insert(index.get(), index.executor(), sliced, keys_view(std::span {keys}.first(sliced)),
                             verbs_type_::slice(entries->values, first + inserted), settings.expansion_add.value,
@@ -569,7 +588,7 @@ int checkpoint_refine(world_t& world, int argc, char const* const* argv) {
     if (std::optional<int> const exit = parse_verb(world, argc, argv, synopsis, flags, positionals, given))
         return *exit;
     if (!runs_alone(world)) return EXIT_FAILURE;
-    bool const in_place = settings.session.residency == usearch_residency_nvme_k;
+    bool const in_place = residencies_k[settings.session.residency.selected] == usearch_residency_nvme_k;
     if (given != 1 || settings.save.empty() != in_place) {
         fmt::println(stderr, "a checkpoint is required, and --save unless --residency=nvme refines it in place");
         return EXIT_FAILURE;
@@ -589,8 +608,9 @@ int checkpoint_refine(world_t& world, int argc, char const* const* argv) {
     session_t session = open_session(settings.session, usearch_cpu_class_unknown_k);
     if (!session) return EXIT_FAILURE;
     handle<verbs_type_> index = in_place ? checkpoint_load_nvme<verbs_type_>(session, positionals[0], steps)
-                                         : checkpoint_open<verbs_type_>(session, positionals[0],
-                                                                        settings.session.residency, widened, steps);
+                                         : checkpoint_open<verbs_type_>(
+                                               session, positionals[0],
+                                               residencies_k[settings.session.residency.selected], widened, steps);
     verb_phase_t phase {.name = "load", .unit = "entries", .stream = steps};
     bool const refined = index &&
                          checkpoint_refine_rounds(world, index, settings.max_refines.value,
@@ -659,7 +679,8 @@ int checkpoint_reshard(world_t& world, int argc, char const* const* argv, std::s
     st::vector<typename verbs_type_::index_t> source_indexes;
     std::size_t source_entries = 0;
     for (sz::string_t const& part : parts) {
-        handle<verbs_type_> source = checkpoint_open<verbs_type_>(session, part, settings.session.residency, {}, steps);
+        handle<verbs_type_> source = checkpoint_open<verbs_type_>(
+            session, part, residencies_k[settings.session.residency.selected], {}, steps);
         if (!source) return EXIT_FAILURE;
         source_entries += describe(source).size;
         if (st::failed(source_indexes.push_back(source.get())) || st::failed(sources.push_back(std::move(source))))
@@ -700,10 +721,14 @@ int checkpoint_reshard(world_t& world, int argc, char const* const* argv, std::s
     if (stopped) verb_stopped(phase);
     if (!split_into) return checkpoint_save(world, sources[0], *admitted, steps) ? EXIT_SUCCESS : EXIT_FAILURE;
 
-    st::vector<safegraphs_part_t> saved;
+    st::vector<util::safegraphs_part_t> saved;
     if (st::failed(saved.resize(split_into))) exit_out_of_memory("the parts");
     for (std::size_t part = 0; part != split_into; ++part) {
-        sz::string_t const part_path = checkpoint_part_path(settings.save, part, split_into);
+        auto const [part_path, path_status] = checkpoint_part_path(settings.save, part, split_into);
+        if (failed(path_status)) {
+            fmt::println(stderr, "cannot name part {} of {}", part, settings.save);
+            return EXIT_FAILURE;
+        }
         std::size_t const nodes = describe(targets[part]).size;
         if (!checkpoint_save(world, targets[part], part_path)) return EXIT_FAILURE;
         saved[part] = {.bytes = checkpoint_file_bytes(part_path), .nodes = nodes};
@@ -720,7 +745,7 @@ int checkpoint_reshard(world_t& world, int argc, char const* const* argv, std::s
 template <typename verbs_type_>
 int checkpoint_health(world_t& world, int argc, char const* const* argv) {
     checkpoint_settings_t settings;
-    settings.session.residency = usearch_residency_nvme_k;
+    settings.session.residency.selected = selected_of(residencies_k, usearch_residency_nvme_k);
     st::vector<flag_t> const flags = with_session_flags(settings.session, {});
     std::array<std::string_view, 1> positionals;
     std::size_t given = 0;
@@ -737,7 +762,8 @@ int checkpoint_health(world_t& world, int argc, char const* const* argv) {
     settings.session.devices = devices_from_environment();
     session_t session = open_session(settings.session, usearch_cpu_class_unknown_k);
     if (!session) return EXIT_FAILURE;
-    handle<verbs_type_> index = checkpoint_open<verbs_type_>(session, positionals[0], settings.session.residency);
+    handle<verbs_type_> index = checkpoint_open<verbs_type_>(session, positionals[0],
+                                                             residencies_k[settings.session.residency.selected]);
     if (!index) return EXIT_FAILURE;
     checkpoint_clock_t::time_point const started = checkpoint_clock_t::now();
     usearch_outcome_t outcome {};
@@ -761,7 +787,7 @@ inline constexpr std::size_t key_rows_header_bytes_k = 2 * sizeof(std::uint32_t)
  *  why, or when it holds other than @p rows rows. */
 inline bool read_key_rows(std::string_view path, std::size_t rows, st::vector<usearch_key_t>& keys,
                           std::size_t& columns, st::vector<std::size_t>& counts) noexcept {
-    auto const [file, status] = mapped_file_t::read(path);
+    auto const [file, status] = util::mapped_file_t::read(path);
     bytes_view_t const bytes = file.view();
     std::array<std::uint32_t, 2> counters {};
     if (failed(status) || bytes.size() < key_rows_header_bytes_k) {
@@ -779,7 +805,7 @@ inline bool read_key_rows(std::string_view path, std::size_t rows, st::vector<us
     }
     counts.clear();
     if (st::failed(keys.resize(rows * columns)) || st::failed(counts.resize(rows, columns))) exit_out_of_memory(path);
-    byte_t const* const integers = bytes.data() + key_rows_header_bytes_k;
+    util::byte_t const* const integers = bytes.data() + key_rows_header_bytes_k;
     // Little-endian integers into keys stored most significant byte first.
     for (std::size_t key = 0; key != keys.size(); ++key)
         for (std::size_t byte = 0; byte != sizeof(usearch_key_t); ++byte)
@@ -800,12 +826,12 @@ inline bool read_key_rows(std::string_view path, std::size_t rows, st::vector<us
 inline bool write_key_rows(std::string_view path, copied_matches_t const& found, std::size_t columns) {
     std::size_t const rows = found.counts.size();
     std::size_t const keys_bytes = key_rows_header_bytes_k + rows * columns * sizeof(usearch_key_t);
-    auto [file, status] = mapped_file_t::write(path, keys_bytes + rows * sizeof(std::uint32_t));
+    auto [file, status] = util::mapped_file_t::write(path, keys_bytes + rows * sizeof(std::uint32_t));
     if (failed(status)) {
         fmt::println(stderr, "cannot write {}", path);
         return false;
     }
-    byte_t* const bytes = file.span().data();
+    util::byte_t* const bytes = file.span().data();
     std::array<std::uint32_t, 2> const counters {static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(columns)};
     std::memcpy(bytes, counters.data(), key_rows_header_bytes_k);
     st::vector<std::size_t> const offsets = match_offsets(found);
@@ -814,8 +840,9 @@ inline bool write_key_rows(std::string_view path, copied_matches_t const& found,
         std::memcpy(bytes + keys_bytes + row * sizeof(std::uint32_t), &count, sizeof(count));
         if (!count) continue;
         for (std::size_t column = 0; column != columns; ++column) {
-            uuid128_t const& key = found.keys[offsets[row] + min_of<std::size_t>(column, count - 1)];
-            byte_t* const integer = bytes + key_rows_header_bytes_k + (row * columns + column) * sizeof(usearch_key_t);
+            util::uuid128_t const& key = found.keys[offsets[row] + util::min_of<std::size_t>(column, count - 1)];
+            util::byte_t* const integer = bytes + key_rows_header_bytes_k +
+                                          (row * columns + column) * sizeof(usearch_key_t);
             for (std::size_t byte = 0; byte != sizeof(usearch_key_t); ++byte)
                 integer[byte] = key.bytes[sizeof(usearch_key_t) - 1 - byte];
         }
@@ -893,7 +920,7 @@ int checkpoint_search(world_t& world, int argc, char const* const* argv, std::st
     if (st::failed(query_keys.assign(queries->keys))) exit_out_of_memory("the query keys");
     if (query_keys.empty() && settings.query_keys.empty()) {
         for (std::size_t query = 0; query != queries->count; ++query)
-            if (st::failed(query_keys.push_back(std::bit_cast<usearch_key_t>(uuid_of(query)))))
+            if (st::failed(query_keys.push_back(std::bit_cast<usearch_key_t>(util::uuid_of(query)))))
                 exit_out_of_memory("the query keys");
     }
     else if (query_keys.empty() &&
@@ -908,8 +935,8 @@ int checkpoint_search(world_t& world, int argc, char const* const* argv, std::st
     settings.session.devices = devices_from_environment();
     session_t session = open_session(settings.session, usearch_cpu_class_unknown_k);
     if (!session) return EXIT_FAILURE;
-    handle<verbs_type_> index = checkpoint_open<verbs_type_>(session, given ? positionals[0] : index_address,
-                                                             settings.session.residency, {}, steps);
+    handle<verbs_type_> index = checkpoint_open<verbs_type_>(
+        session, given ? positionals[0] : index_address, residencies_k[settings.session.residency.selected], {}, steps);
     if (!index) return EXIT_FAILURE;
     checkpoint_clock_t::time_point const started = checkpoint_clock_t::now();
     copied_matches_t found;
@@ -917,7 +944,7 @@ int checkpoint_search(world_t& world, int argc, char const* const* argv, std::st
     verb_phase_t phase {.name = "search", .unit = "queries", .stream = steps};
     usearch_outcome_t const outcome = search_queries(index, queries->queries, queries->count, settings.batch.value,
                                                      settings.wanted.value, settings.expansion_search.value,
-                                                     settings.traversal, totals, found,
+                                                     traversals_k[settings.traversal.selected], totals, found,
                                                      hints_path.empty() ? nullptr : &hints, verb_progress_of(phase));
     // A stopped search writes none of its outputs, which would hold some of the queries alone.
     if (outcome.status == usearch_status_cancelled_k) {

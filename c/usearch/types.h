@@ -27,8 +27,11 @@
  *  @section types_asynchrony Asynchrony
  *
  *  Every call names its @c completion, and blocking and deferred calls share one shape. A blocking
- *  call, the default, returns with its final status stored and every output readable. A call with a
- *  @c NULL executor runs on the calling thread and is final on return, whatever its completion.
+ *  call, the default, returns with its final status stored and every output readable. A @c NULL
+ *  executor runs the call on the calling thread. It creates no pool, thread, ring, SPDK queue pair
+ *  or stream and probes no topology; its scratch and blocking queues live for that call only. Name
+ *  an executor for calls that allocate nothing once warm. Whatever its completion, such a call is
+ *  final on return.
  *
  *  An executor runs one call at a time. A call that finds another one holding its executor, from
  *  any thread, finishes @c usearch_status_contended_k without running.
@@ -81,7 +84,7 @@
  *    attention's @c carry.
  *  - Executors make arenas. @c usearch_arena_init places one where its executor computes, host pages
  *    on its memory domains or the memory of its GPU, decided once; a @c NULL executor makes host
- *    pages for calls on the calling thread. A GPU arena keeps the rule @ref usearch_arena_t notes.
+ *    pages for calls on the calling thread. Every arena is freed before its executor.
  *  - A call rewinds the arena it is given, invalidating the previous call's outputs, and writes views
  *    into it. Any verb may reuse any arena of its residency, one call at a time.
  *  - A call holds the arena from its start until just before its final status.
@@ -405,8 +408,9 @@ typedef enum usearch_status_t {
     usearch_status_invalid_argument_k = 17,
 } usearch_status_t;
 
-/** Outcome of one call: a status every binding can branch on, and a static message holding the
- *  detail the status cannot. Messages are static and @b don't need to be deallocated, and are
+/** Outcome of one call: the status word a deferred call completes through and every binding
+ *  branches on, and a static message naming what broke, a library invariant or a rule of this
+ *  call, else the status's own @ref usearch_status_name. Messages are never freed, and are
  *  @c NULL exactly when the status is @c usearch_status_success_k. */
 typedef struct usearch_outcome_t {
 
@@ -1154,23 +1158,25 @@ typedef enum usearch_admission_t {
 } usearch_admission_t;
 
 /** Admits or rejects @p count candidate keys at once, never zero, writing one admission per key
- *  into @p admissions, a buffer the library owns for the call, so a handler backed by an external
- *  store answers them in one round trip. Called concurrently from the executor's threads. */
+ *  into @p admissions, a buffer the library owns for the call and fills with @c usearch_reject_k
+ *  before every call, so a key the handler leaves unanswered stays rejected. Called concurrently
+ *  from the executor's threads. */
 typedef void (*usearch_predicate_callback_t)(usearch_key_t const* keys, usearch_admission_t* admissions, size_t count,
                                              void* state);
 
-/** How costly one predicate call is, which decides how many keys each call holds. */
+/** What one call costs the predicate's handler, which decides when the library asks it. */
 typedef enum usearch_predicate_cost_t {
 
-    /** Asked as candidates arrive, at most four keys a call, with nothing buffered. */
+    /** Asked as candidates are scored, a few keys a call, with nothing buffered. */
     usearch_predicate_cost_cheap_k = 0,
 
-    /** Asked once per traversal round or scan run about every candidate it gathered, for handlers
+    /** Asked once per round a thread settles, about every candidate it gathered, for handlers
      *  that pay per call, such as a lookup in an external database. */
     usearch_predicate_cost_expensive_k = 1,
 } usearch_predicate_cost_t;
 
-/** Which candidate keys a search may report: a handler and the state it is called with. */
+/** Which candidate keys a search may report: a handler, the state it is called with, and what a
+ *  call costs it. */
 typedef struct usearch_predicate_t {
 
     /** The @b optional handler; @c NULL admits every key. */
@@ -1179,7 +1185,7 @@ typedef struct usearch_predicate_t {
     /** Opaque pointer forwarded into every @c callback call. */
     void* state;
 
-    /** How many keys each @c callback call holds; zero stays cheap. */
+    /** What one @c callback call costs the handler; zero is cheap. */
     usearch_predicate_cost_t cost;
 } usearch_predicate_t;
 
@@ -1289,10 +1295,12 @@ typedef enum usearch_completion_t {
  *  so does @c usearch_executor_drain on the thread running the call's body; a drain from any other
  *  of its threads would wait on itself.
  *
- *  Every verb accepts a @c NULL executor and then runs on the caller's thread, blocking whatever
- *  its @c completion says: RAM work runs single-threaded, VRAM work runs on the per-thread default
- *  stream of the handle's device and synchronizes before returning, and NVMe reads are synchronous.
- *  Its outputs land in any arena of the handle's residency.
+ *  Every verb accepts a @c NULL executor and then runs on the calling thread, blocking whatever
+ *  its @c completion says: RAM work runs single-threaded, VRAM work runs on each device's null
+ *  legacy stream and synchronizes before returning, and NVMe reads block through the files the
+ *  index already holds. An index reading through SPDK answers @c usearch_status_invalid_argument_k
+ *  to a @c NULL executor, since no blocking read reaches its namespaces. Its outputs land in any
+ *  arena of the handle's residency.
  *
  *  The library stages only to change layout on the side that computes, or to make pageable memory
  *  DMA-able, and never routes device bytes through the host:
@@ -1357,9 +1365,8 @@ typedef struct usearch_executor_for_vram_t {
      *  the call returns. */
     usearch_vram_options_t vram;
 
-    /** The CUDA streams to order work on, one per device in @c vram order, which the caller
-     *  destroys after freeing the executor; @c NULL orders work on each device's per-thread default
-     *  stream. The executor creates and destroys no stream. */
+    /** The @b optional CUDA streams of the caller, one per device in @c vram order, which are not
+     *  wired yet; @c NULL lets the executor open its own. */
     void* const* streams;
 
     /** The @b optional ceiling on each stream's run, which every call's scratch and outputs carve
@@ -1369,8 +1376,8 @@ typedef struct usearch_executor_for_vram_t {
 } usearch_executor_for_vram_t;
 
 /**
- *  @brief Orders work on one stream on every distinct device @c vram names, the caller's or the
- *      device's per-thread default one, all of them driven by whichever host thread submits.
+ *  @brief Opens one submission stream on every distinct device @c vram names, which it destroys
+ *      when freed, all of them driven by whichever host thread submits.
  *
  *  One stream per device is the whole design: every shard on a device queues on its stream in
  *  order, a single host thread keeps every device fed, and adding host threads would buy nothing,
@@ -1379,7 +1386,9 @@ typedef struct usearch_executor_for_vram_t {
  *
  *  @par Statuses:
  *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes.
- *  - @c usearch_status_device_k An ordinal past the listing, or no device named.
+ *  - @c usearch_status_unsupported_k Caller @c streams: the executor drives only its own.
+ *  - @c usearch_status_device_k An ordinal past the listing, no device named, or a device refused
+ *    its stream.
  *  - @c usearch_status_config_mismatch_k Devices of more than one vendor.
  */
 USEARCH_EXPORT void usearch_executor_for_vram(usearch_executor_for_vram_t* arguments);
@@ -1473,7 +1482,7 @@ typedef struct usearch_executor_for_nvme_t {
 
 /**
  *  @brief Creates an executor of host threads for NVMe-resident indexes, one submission ring
- *      apiece, interleaved across the compute domains local to the devices the paths name.
+ *      apiece, near the first memory domain @c ram names, else the one the devices sit on.
  *
  *  One ring per thread is what keeps submission lock-free: a thread owns its ring outright, so
  *  an external-memory walk never coordinates with a sibling to issue a read. A ring reports its
@@ -1533,14 +1542,14 @@ typedef struct usearch_executor_drain_t {
 } usearch_executor_drain_t;
 
 /** Waits until no call holds the executor and its devices finished their work, then applies the
- *  mood. Reports only executor-level failures, and @c usearch_status_contended_k from a callback of
- *  the call it would wait on. */
+ *  mood. Holds the executor meanwhile, so a call submitted during a drain finishes
+ *  @c usearch_status_contended_k. Reports only executor-level failures, and
+ *  @c usearch_status_contended_k from a callback of the call it would wait on. */
 USEARCH_EXPORT void usearch_executor_drain(usearch_executor_drain_t* arguments);
 
 /** Waits until no call holds the executor and its devices finished their work, releases its
  *  scratch, and frees the executor; @c NULL is safe, and it cannot fail, so it takes no
- *  outcome. Host arenas it made stay valid until freed, and GPU arenas keep the rule
- *  @ref usearch_arena_t notes. */
+ *  outcome. Every arena it made must be freed first. */
 USEARCH_EXPORT void usearch_executor_free(usearch_executor_t executor);
 
 /**
@@ -1566,7 +1575,7 @@ USEARCH_EXPORT void usearch_executor_free(usearch_executor_t executor);
  *  - A call that fails, is cancelled, or has nothing to report leaves its outputs @c NULL.
  *
  *  @note A GPU arena grows, fills and frees on the first stream of the executor that made it, so it
- *      serves only calls on that executor, and must be freed before that executor is.
+ *      serves only calls on that executor.
  */
 typedef struct usearch_arena_handle_t* usearch_arena_t;
 
@@ -1588,9 +1597,9 @@ typedef struct usearch_arena_init_t {
  *  @brief Creates an empty arena where @c executor computes, so its placement is decided once and
  *      GPU code keeps its outputs on the device without asking.
  *
- *  Nothing is allocated until a call writes into it. An arena of host pages may outlive the
- *  executor that made it, keeping its own memory until it is freed; a GPU arena keeps the rule
- *  @ref usearch_arena_t notes.
+ *  Nothing is allocated until a call writes into it. An arena must not outlive the executor that
+ *  made it: free every arena before its executor. An arena made with a @c NULL executor has none,
+ *  and lives until it is freed.
  */
 USEARCH_EXPORT void usearch_arena_init(usearch_arena_init_t* arguments);
 
@@ -1673,6 +1682,14 @@ USEARCH_EXPORT char const* usearch_mood_name(usearch_mood_t mood);
 
 /** Reads a mood back into @p mood, or fails with @c usearch_status_invalid_argument_k. */
 USEARCH_EXPORT usearch_status_t usearch_mood_from_name(usearch_bytes_view_t name, usearch_mood_t* mood);
+
+/** The canonical spelling of a predicate cost, as @c usearch_predicate_cost_expensive_k spells
+ *  "expensive". */
+USEARCH_EXPORT char const* usearch_predicate_cost_name(usearch_predicate_cost_t cost);
+
+/** Reads a predicate cost back into @p cost, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_predicate_cost_from_name(usearch_bytes_view_t name,
+                                                                 usearch_predicate_cost_t* cost);
 
 /** The canonical spelling of a refine verdict, as @c usearch_refine_stalled_k spells "stalled". */
 USEARCH_EXPORT char const* usearch_refine_verdict_name(usearch_refine_verdict_t verdict);

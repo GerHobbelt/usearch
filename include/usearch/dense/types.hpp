@@ -36,7 +36,7 @@ static_assert(sizeof(shard_node_t) == 8);
  *  CPU's in @c ram_metric.hpp, NVIDIA's in @c vram_nvidia_metric.cuh - specializes it under a
  *  constraint on @p caps_. Reading order is the priority order; the first kit this build compiled
  *  whose @c capability_k @p caps_ admits wins, else the fallback does. */
-template <nk::numeric_dtype scalar_, nk_capability_t caps_>
+template <nk::a_numeric_dtype scalar_, nk_capability_t caps_>
 struct quads_ladder;
 
 /** The GPU kernels only dense indexes launch, the first template argument of each vendor's dense
@@ -288,11 +288,11 @@ std::span<key_type_ const> hints_of(ranked_hints_view<key_type_> const& hints, s
  */
 template <typename key_type_>
 status_t hints_refusal(ranked_hints_view<key_type_> const& hints, std::size_t queries) noexcept {
-    if (hints.counts.empty()) return status_t::success_k;
-    if (hints.counts.size() != queries || hints.keys.extent(0) != queries) return status_t::config_mismatch_k;
+    if (hints.counts.empty()) return status_code_t::success_k;
+    if (hints.counts.size() != queries || hints.keys.extent(0) != queries) return status_code_t::config_mismatch_k;
     for (std::size_t const count : hints.counts)
-        if (count > hints.keys.extent(1)) return status_t::shape_mismatch_k;
-    return status_t::success_k;
+        if (count > hints.keys.extent(1)) return status_code_t::shape_mismatch_k;
+    return status_code_t::success_k;
 }
 
 /**
@@ -331,16 +331,18 @@ struct products_tape {
      */
     status_t refusal(std::size_t queries, std::span<std::size_t const> scored) const noexcept {
         if (count() != queries || scored.size() != queries || scores.size() < keys.size())
-            return status_t::config_mismatch_k;
-        return status_t::success_k;
+            return status_code_t::config_mismatch_k;
+        return status_code_t::success_k;
     }
 
     /** Publishes every offset after the first from the one before it, each query keeping the
-     *  @p scored pairs it ranked, at most a stride, and moves each run from its staging down to
-     *  its offset, in order, so a move overwrites only runs already moved. */
-    void publish_runs(std::span<std::size_t const> scored) const noexcept {
+     *  @p scored pairs it ranked, at most @p wanted when bounded and a stride always. Each run
+     *  then moves from its staging down to its offset in query order, so a move only ever
+     *  overwrites runs that already moved. */
+    void publish_runs(std::span<std::size_t const> scored, std::size_t wanted = 0) const noexcept {
+        std::size_t const room = wanted ? min_of(wanted, stride) : stride;
         for (std::size_t query = 0; query != count(); ++query) {
-            std::size_t const kept = min_of(scored[query], stride), start = offsets[query];
+            std::size_t const kept = min_of(scored[query], room), start = offsets[query];
             std::size_t const staged = staging_of(query);
             offsets[query + 1] = start + kept;
             if (!kept || start == staged) continue;
@@ -398,7 +400,7 @@ static_assert(sizeof(index_header_t) == 32 && std::is_trivially_copyable_v<index
 
 /** Whether @p scalar_type_ stores real numbers, as indexer scoring needs of its keys. */
 template <typename scalar_type_>
-concept floating_scalar = !nk::is_integral_dtype<scalar_type_>();
+concept a_floating_scalar = !nk::is_integral_dtype<scalar_type_>();
 
 /** A lightning indexer, as DeepSeek V4 and GLM 5 pick sparse-attention keys: a node scores <tt>Σₕ
  *  wₕ·ReLU(qₕ·k)</tt> against these heads, and its distance is <tt>1 − score</tt>, while the walk
@@ -442,17 +444,17 @@ expected<search_result_type_> for_each_window(std::size_t rows, std::size_t wind
                                               window_type_&& window) noexcept {
     search_result_type_ total;
     for (std::size_t first = 0; first < rows; first += window_rows) {
-        expected<search_result_type_> const searched = window(first, min_of(window_rows, rows - first));
-        total.count += searched.value.count;
-        total.visited_members += searched.value.visited_members;
-        total.computed_distances += searched.value.computed_distances;
-        total.restarts += searched.value.restarts;
-        total.tail_compactions += searched.value.tail_compactions;
-        total.tail_dropped += searched.value.tail_dropped;
-        total.visited_saturations += searched.value.visited_saturations;
-        if (!searched) return {total, searched.status};
+        auto const [searched, status] = window(first, min_of(window_rows, rows - first));
+        total.count += searched.count;
+        total.visited_members += searched.visited_members;
+        total.computed_distances += searched.computed_distances;
+        total.restarts += searched.restarts;
+        total.tail_compactions += searched.tail_compactions;
+        total.tail_dropped += searched.tail_dropped;
+        total.visited_saturations += searched.visited_saturations;
+        if (failed(status)) return {total, status};
     }
-    return {total, status_t::success_k};
+    return {total, status_code_t::success_k};
 }
 
 /**
@@ -465,9 +467,9 @@ expected<search_result_type_> for_each_window(std::size_t rows, std::size_t wind
  */
 template <typename value_type_>
 status_t rows_refusal(std::size_t rows, nk::matrix_span<value_type_> span, std::size_t columns) noexcept {
-    if (span.extent(0) != rows || (rows && span.extent(1) < columns)) return status_t::config_mismatch_k;
-    if (rows && span.stride_bytes(1) != sizeof(value_type_)) return status_t::unsupported_layout_k;
-    return status_t::success_k;
+    if (span.extent(0) != rows || (rows && span.extent(1) < columns)) return status_code_t::config_mismatch_k;
+    if (rows && span.stride_bytes(1) != sizeof(value_type_)) return status_code_t::unsupported_layout_k;
+    return status_code_t::success_k;
 }
 
 /** Whether @p first and @p second walk by one kernel over one geometry, as two shards of a sharded
@@ -493,11 +495,11 @@ nk::shape_storage_<2> rows_shape_of(std::size_t rows, std::size_t stride, std::s
 
 /** A scalar rows may hold: a NumKong scalar, or a builtin float the engines keep as their own. */
 template <typename scalar_type_>
-concept row_scalar = nk::numeric_dtype<scalar_type_> || std::is_same_v<scalar_type_, f32_t> ||
-                     std::is_same_v<scalar_type_, f64_t>;
+concept a_row_scalar = nk::a_numeric_dtype<scalar_type_> || std::is_same_v<scalar_type_, f32_t> ||
+                       std::is_same_v<scalar_type_, f64_t>;
 
 /** The NumKong dtype rows of @p scalar_type_ hold. */
-template <row_scalar scalar_type_>
+template <a_row_scalar scalar_type_>
 constexpr nk_dtype_t dtype_of() noexcept {
     if constexpr (std::is_same_v<scalar_type_, f32_t>) return nk_f32_k;
     else if constexpr (std::is_same_v<scalar_type_, f64_t>) return nk_f64_k;
@@ -523,11 +525,11 @@ struct rows_view_t {
     rows_view_t(byte_t const* data, std::size_t rows, std::size_t columns, std::size_t stride,
                 nk_dtype_t dtype) noexcept
         : data(data), rows(rows), columns(columns), stride(stride), dtype(dtype) {}
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     rows_view_t(nk::matrix_view<scalar_type_> typed) noexcept
         : data(reinterpret_cast<byte_t const*>(typed.byte_data())), rows(typed.extent(0)), columns(typed.extent(1)),
           stride(static_cast<std::size_t>(typed.stride_bytes(0))), dtype(dtype_of<scalar_type_>()) {}
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     rows_view_t(nk::matrix_span<scalar_type_> typed) noexcept : rows_view_t(nk::matrix_view<scalar_type_>(typed)) {}
 
     byte_t const* row(std::size_t row) const noexcept { return data + row * stride; }
@@ -538,13 +540,13 @@ struct rows_view_t {
     }
 
     /** Whether the rows can be viewed as @p scalar_type_ in place: that scalar, not repeated. */
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     bool holds() const noexcept {
         return dtype == dtype_of<scalar_type_>() && stride;
     }
 
     /** The rows as @p scalar_type_, which they must @ref holds. */
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     nk::matrix_view<scalar_type_> as() const noexcept {
         return {reinterpret_cast<char const*>(data), rows_shape_of<scalar_type_>(rows, stride, columns)};
     }
@@ -562,7 +564,7 @@ struct rows_span_t {
     rows_span_t() = default;
     rows_span_t(byte_t* data, std::size_t rows, std::size_t columns, std::size_t stride, nk_dtype_t dtype) noexcept
         : data(data), rows(rows), columns(columns), stride(stride), dtype(dtype) {}
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     rows_span_t(nk::matrix_span<scalar_type_> typed) noexcept
         : data(reinterpret_cast<byte_t*>(typed.byte_data())), rows(typed.extent(0)), columns(typed.extent(1)),
           stride(static_cast<std::size_t>(typed.stride_bytes(0))), dtype(dtype_of<scalar_type_>()) {}
@@ -575,13 +577,13 @@ struct rows_span_t {
     }
 
     /** Whether the rows already are @p scalar_type_, so a verb may write them in place. */
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     bool holds() const noexcept {
         return dtype == dtype_of<scalar_type_>();
     }
 
     /** The rows as @p scalar_type_, which they must @ref holds. */
-    template <row_scalar scalar_type_>
+    template <a_row_scalar scalar_type_>
     nk::matrix_span<scalar_type_> as() const noexcept {
         return {reinterpret_cast<char*>(data), rows_shape_of<scalar_type_>(rows, stride, columns)};
     }
@@ -642,12 +644,12 @@ class maxsim_reducer {
      */
     status_t reserve(std::size_t rows_per_query, std::size_t width) noexcept {
         std::size_t const hits = rows_per_query * width;
-        if (hits > (std::numeric_limits<u32_t>::max)()) return status_t::config_mismatch_k;
+        if (hits > (std::numeric_limits<u32_t>::max)()) return status_code_t::config_mismatch_k;
         rows_per_query_ = rows_per_query;
         if (status_t const sized = staged_.resize_uninitialized(hits); failed(sized)) return sized;
         if (status_t const sized = row_best_.resize_uninitialized(rows_per_query); failed(sized)) return sized;
         for (std::size_t row = 0; row != rows_per_query; ++row) row_best_[row] = unscored_k;
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /**
@@ -734,10 +736,10 @@ template <typename key_type_, typename score_type_>
 status_t rankings_refusal(std::size_t queries, nk::matrix_span<key_type_> keys,
                           nk::matrix_span<score_type_> scores) noexcept {
     if (keys.extent(0) != queries || scores.extent(0) != queries || scores.extent(1) != keys.extent(1))
-        return status_t::config_mismatch_k;
+        return status_code_t::config_mismatch_k;
     if (keys.stride_bytes(1) != sizeof(key_type_) || scores.stride_bytes(1) != sizeof(score_type_))
-        return status_t::unsupported_layout_k;
-    return status_t::success_k;
+        return status_code_t::unsupported_layout_k;
+    return status_code_t::success_k;
 }
 
 } // namespace unum::usearch::dense

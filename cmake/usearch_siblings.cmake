@@ -57,37 +57,30 @@ set(SMASHTABLE_CUDA_ARCH "${USEARCH_CUDA_ARCH}")
 # directories of the NVMe indexes.
 usearch_sibling(
     numkong FETCHCONTENT_SOURCE_DIR_NUMKONG https://github.com/ashvardanian/NumKong
-    0d4115072efd2f8cb93c1c16e095742a9d5cccdf
+    310ee417fa73bf85baaac7e707910f081427ede5
 )
 usearch_sibling(
     forkunion FETCHCONTENT_SOURCE_DIR_FORKUNION https://github.com/ashvardanian/ForkUnion
-    6bd10ce124b3804719ca297ac61092ac5773d627
+    59662d01e66ee40a87d8f5b28387a29d16c78ddd
 )
 usearch_sibling(
     stringzilla FETCHCONTENT_SOURCE_DIR_STRINGZILLA https://github.com/ashvardanian/StringZilla
-    a01d3e34da6049b871e3d647333688e216325f1b
+    135694cbbbb1b0fb06d807d7c1bf41596e98db82
 )
 usearch_sibling(
     smashtable FETCHCONTENT_SOURCE_DIR_SMASHTABLE https://github.com/ashvardanian/SmashTable
-    09caec7b2084dd20a6563c8f0e87448eebf90d43
+    e44798287a3aca9a263ba4fd7a98076d7a803f7f
 )
 
-# The siblings are the engine rather than an option: every header reaches for them unguarded, so `usearch_header`
-# holds them all. Include directories are copied onto it, because `usearch_setup_target` reads
-# `INTERFACE_INCLUDE_DIRECTORIES` directly, a genex that sees only what this target declares, to keep the C++20 feature
-# requirement off the pure-C targets. The export set collects them, as their interfaces hold a language level and
-# `Threads::Threads` the copied paths do not, and each sibling's `header` export takes a name that cannot collide with
-# ours under `usearch::`.
-set(usearch_sibling_targets_)
-foreach (sibling_ IN ITEMS numkong forkunion stringzilla smashtable)
-    target_link_libraries(usearch_header INTERFACE ${sibling_}::header)
-    target_include_directories(
-        usearch_header SYSTEM INTERFACE $<TARGET_PROPERTY:${sibling_}::header,INTERFACE_INCLUDE_DIRECTORIES>
-    )
-    get_target_property(sibling_target_ ${sibling_}::header ALIASED_TARGET)
-    if (NOT sibling_target_)
-        set(sibling_target_ ${sibling_}::header)
-    endif ()
-    set_target_properties(${sibling_target_} PROPERTIES EXPORT_NAME ${sibling_}_header)
-    list(APPEND usearch_sibling_targets_ ${sibling_target_})
-endforeach ()
+# The siblings are what `dense/`, the NVMe and VRAM tiers and the modalities are written against, while `usearch::header`
+# stays the dependency-free RAM tier of `basic/` and links none of them. `usearch_setup_target` puts their include
+# directories on every compiled target, rather than linking the targets, to keep the C++20 feature requirement off the
+# pure-C ones; each `header` carries the C ABI it links. ForkUnion's `cpp/` holds `fu::pool_t`, which the executors own,
+# and its archive comes with the engine that links `forkunion::cpp`.
+set(usearch_sibling_includes_
+    $<TARGET_PROPERTY:numkong::header,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:forkunion::header,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:stringzilla::header,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:smashtable::header,INTERFACE_INCLUDE_DIRECTORIES>
+    $<TARGET_PROPERTY:forkunion::cpp,INTERFACE_INCLUDE_DIRECTORIES>
+)

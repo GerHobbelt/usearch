@@ -5,15 +5,15 @@
  *  @brief Throughput benchmarks for @c dense/ram_metric.hpp distance functions for 1-to-1, 1-to-4,
  *      and tiled kernels against NumKong's monolithic 1-to-1 reference.
  *
- *  Mirrors the structure of @c test/dense/ram_metric.hpp - the @c dense::quads_supported concept
- *  gates each cell so unadapted (kernel, scalar, caps) tuples never run, and new kits or ladders
- *  light up matching rows automatically. Three flavors per supported tuple: USearch's @c distance
- *  (1-to-1), USearch's @c distances (1-to-4 fan-out), and NumKong's @c nk::dot / @c nk::angular /
- *  @c nk::euclidean / @c nk::hamming / @c nk::jaccard monolithic baseline using the
- *  @c nk::default_capabilities() mask (run once per kernel-scalar, since the baseline isn't
- *  caps-parameterized). Where a tile engine is adapted and the machine offers it, a fourth row
- *  measures one 16×16 tile of distances per call - gather, pack, and the depth walk - so the tile
- *  engine's primitive throughput reads next to 256 quads-path distances.
+ *  Mirrors the structure of @c test/dense/ram_metric.hpp: the concept
+ *  @c dense::a_quads_supported_kernel gates each cell so unadapted kernel, scalar and capability
+ *  tuples never run, and new kits or ladders light up matching rows automatically. Three flavors
+ *  per supported tuple: USearch's @c distance (1-to-1), USearch's @c distances (1-to-4 fan-out),
+ *  and NumKong's @c nk::dot / @c nk::angular / @c nk::euclidean / @c nk::hamming / @c nk::jaccard
+ *  monolithic baseline using the @c nk::default_capabilities() mask (run once per kernel-scalar,
+ *  since the baseline isn't caps-parameterized). Where a tile engine is adapted and the machine
+ *  offers it, a fourth row measures one 16×16 tile of distances per call - gather, pack, and the
+ *  depth walk - so the tile engine's primitive throughput reads next to 256 quads-path distances.
  *
  *  Rows are named <tt>dense.ram_metric.<kernel>.<scalar>.<caps>.<shape>.<dimensions></tt>, like
  *  <tt>dense.ram_metric.dot.f32.neon.1to4.768d</tt>, and every setting has a default:
@@ -34,6 +34,7 @@
 #include <type_traits> // `std::is_same_v`
 #include <vector>      // `std::vector`
 
+#include <fmt/chrono.h> // `std::chrono::milliseconds` through `{}`
 #include <fmt/format.h>
 
 #include <numkong/dot.hpp>
@@ -160,18 +161,13 @@ class loop_t {
     }
 };
 
-/** Spells @p duration as a user types it: whole seconds as "10s", anything else as "1500ms". */
-inline std::string spell_duration(std::chrono::milliseconds duration) {
-    auto const count = duration.count();
-    return count % 1000 ? std::to_string(count) + "ms" : std::to_string(count / 1000) + "s";
-}
-
 /** Prints each setting as "- Name: value", in the grammar its flag parses from. */
 inline void print(bench_settings_t const& settings) {
     fmt::println("- Seed: {}", settings.seed);
-    fmt::println("- Filter: {}", settings.filter.pattern.empty() ? std::string_view("none") : settings.filter.pattern);
-    fmt::println("- Warm-up: {}", spell_duration(settings.warmup));
-    fmt::println("- Time limit: {}", spell_duration(settings.time_limit));
+    fmt::println("- Filter: {}",
+                 settings.regex_filter.text.empty() ? std::string_view("none") : settings.regex_filter.text);
+    fmt::println("- Warm-up: {}", settings.warmup);
+    fmt::println("- Time limit: {}", settings.time_limit);
 }
 
 /** The capabilities this binary holds and this machine runs. */
@@ -208,7 +204,7 @@ struct environment_t {
 template <typename measure_type_, typename... arguments_types_>
 void run_benchmark(environment_t const& env, std::string const& name, measure_type_ measure,
                    arguments_types_... arguments) {
-    if (!env.settings.filter.selects(name)) return;
+    if (!env.settings.regex_filter.selects(name)) return;
     loop_t loop(env.settings.warmup, env.settings.time_limit);
     measure(loop, env, arguments...);
     print(loop.row(name));
@@ -221,12 +217,13 @@ constexpr std::array<std::size_t, 3> dimensions_to_bench = {256, 768, 1536};
 /** True iff USearch has any kit for this (kernel, scalar) pair across capability
  *  tiers - serial is the always-available floor, so checking it covers the matrix. */
 template <nk_kernel_kind_t kernel_, typename scalar_>
-concept quads_in_scope = quads_supported<kernel_, scalar_, nk_cap_serial_k>;
+concept a_quads_scoped_kernel = a_quads_supported_kernel<kernel_, scalar_, nk_cap_serial_k>;
 
 /** True iff a tile engine is compiled for this tuple - the tiles ladder always names
  *  a kit, so the gate is its @c has_tiles_k verdict, never the alias's existence. */
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
-concept tiles_supported = quads_supported<kernel_, scalar_, caps_> && tiles_ladder<scalar_, caps_>::has_tiles_k;
+concept a_tiles_supported_kernel = a_quads_supported_kernel<kernel_, scalar_, caps_> &&
+                                   tiles_ladder<scalar_, caps_>::has_tiles_k;
 
 /** Whether this machine runs every bit of @p caps_; serial always runs. */
 template <nk_capability_t caps_>
@@ -304,21 +301,21 @@ struct candidate_pool {
  *  Each row is populated with a different cyclic rotation so the branch predictor can't
  *  shortcut on identical content; correctness isn't tested here. */
 template <typename scalar_>
-static candidate_pool<scalar_> make_candidate_pool(std::size_t dim) {
+static nk::expected<candidate_pool<scalar_>> make_candidate_pool(std::size_t dim) {
     constexpr std::size_t dims_per_value = nk::dimensions_per_value<scalar_>();
     std::size_t const row_bytes = (dim / dims_per_value) * sizeof(scalar_);
     std::size_t const target_rows = max_of<std::size_t>(8, candidate_pool_target_bytes_k / row_bytes);
     std::size_t const row_count = round_up_pow2(target_rows);
 
-    candidate_pool<scalar_> pool {
-        nk::tensor<scalar_, nk::aligned_allocator<scalar_, 64>, 2>::zeros({row_count, dim}).value,
-        {}};
+    auto [matrix, status] = nk::tensor<scalar_, nk::aligned_allocator<scalar_, 64>, 2>::zeros({row_count, dim});
+    if (nk::failed(status)) return {{}, status};
+    candidate_pool<scalar_> pool {std::move(matrix), {}};
     for (std::size_t row = 0; row < row_count; ++row) fill_cyclic(pool.matrix.span().row(row).as_vector(), row);
     pool.norms.reserve(row_count);
     for (std::size_t row = 0; row < row_count; ++row)
         pool.norms.push_back(
             norms<typename quads_ladder<scalar_, nk_cap_serial_k>::kit_t>(pool.matrix.view().row(row).as_vector()));
-    return pool;
+    return {std::move(pool), nk::status_t::success_k};
 }
 
 /** Reports distances, candidate bytes - the query is reused - and scalar operations per call, one distance
@@ -341,9 +338,11 @@ template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
 static void measure_distance(loop_t& loop, environment_t const& env, std::size_t dim) {
     if (!runs_on<caps_>(env.machine)) return loop.skip("capabilities missing at runtime");
     using quads_kit_t = typename quads_ladder<scalar_, caps_>::kit_t;
-    auto query = nk::vector<scalar_>::zeros(dim).value;
+    auto [query, query_status] = nk::vector<scalar_>::zeros(dim);
+    if (nk::failed(query_status)) return loop.skip("query allocation failed");
     fill_cyclic(query.span(), 0);
-    auto pool = make_candidate_pool<scalar_>(dim);
+    auto [pool, pool_status] = make_candidate_pool<scalar_>(dim);
+    if (nk::failed(pool_status)) return loop.skip("candidate pool allocation failed");
     auto query_view = query.view();
     auto query_norms = norms<quads_kit_t>(query_view);
 
@@ -365,9 +364,11 @@ template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
 static void measure_distances_quad(loop_t& loop, environment_t const& env, std::size_t dim) {
     if (!runs_on<caps_>(env.machine)) return loop.skip("capabilities missing at runtime");
     using quads_kit_t = typename quads_ladder<scalar_, caps_>::kit_t;
-    auto query = nk::vector<scalar_>::zeros(dim).value;
+    auto [query, query_status] = nk::vector<scalar_>::zeros(dim);
+    if (nk::failed(query_status)) return loop.skip("query allocation failed");
     fill_cyclic(query.span(), 0);
-    auto pool = make_candidate_pool<scalar_>(dim);
+    auto [pool, pool_status] = make_candidate_pool<scalar_>(dim);
+    if (nk::failed(pool_status)) return loop.skip("candidate pool allocation failed");
     auto query_view = query.view();
     auto query_norms = norms<quads_kit_t>(query_view);
 
@@ -396,9 +397,11 @@ static void measure_distances_quad(loop_t& loop, environment_t const& env, std::
  *  candidate per call, randomly picked from the same overflowed pool as the USearch rows. */
 template <nk_kernel_kind_t kernel_, typename scalar_>
 static void measure_baseline(loop_t& loop, environment_t const& env, std::size_t dim) {
-    auto query = nk::vector<scalar_>::zeros(dim).value;
+    auto [query, query_status] = nk::vector<scalar_>::zeros(dim);
+    if (nk::failed(query_status)) return loop.skip("query allocation failed");
     fill_cyclic(query.span(), 0);
-    auto pool = make_candidate_pool<scalar_>(dim);
+    auto [pool, pool_status] = make_candidate_pool<scalar_>(dim);
+    if (nk::failed(pool_status)) return loop.skip("candidate pool allocation failed");
     auto query_view = query.view();
 
     std::size_t const row_index_mask = pool.matrix.extent(0) - 1;
@@ -441,7 +444,7 @@ static void measure_baseline(loop_t& loop, environment_t const& env, std::size_t
  *  matrix engine, then the quads kit's finalizer - comparable against as many quads-path
  *  distances. */
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
-    requires tiles_supported<kernel_, scalar_, caps_>
+    requires a_tiles_supported_kernel<kernel_, scalar_, caps_>
 static void measure_distances_tile(loop_t& loop, environment_t const& env, std::size_t dim) {
     if (!runs_on<caps_>(env.machine)) return loop.skip("capabilities missing at runtime");
     nk_capability_t available = 0;
@@ -453,14 +456,16 @@ static void measure_distances_tile(loop_t& loop, environment_t const& env, std::
     constexpr std::size_t queries_k = tiles_kit_t::tile_columns_k, rows_k = 256;
 
     using lanes_t = std::array<typename quads_kit_t::finalized_vec_t, queries_k / 4>;
-    auto storage = nk::matrix<scalar_>::zeros({queries_k + rows_k, dim}).value;
+    auto [storage, storage_status] = nk::matrix<scalar_>::zeros({queries_k + rows_k, dim});
+    if (nk::failed(storage_status)) return loop.skip("storage allocation failed");
     for (std::size_t row = 0; row != queries_k + rows_k; ++row) fill_cyclic(storage.row(row).as_vector(), row);
     nk::matrix_view<scalar_> const queries = storage(nk::range(std::size_t {0}, queries_k), nk::slice);
     nk::matrix_view<scalar_> const rows = storage(nk::range(queries_k, queries_k + rows_k), nk::slice);
     std::size_t const stride = static_cast<std::size_t>(queries.stride_bytes(0));
     nk_size_t packed_bytes = 0;
     if (tiles_kit_t::pack_size(queries_k, dim, &packed_bytes) != nk_success_k) return loop.skip("pack size failed");
-    auto packed = nk::vector<nk::u8_t>::zeros(packed_bytes).value;
+    auto [packed, packed_status] = nk::vector<nk::u8_t>::zeros(packed_bytes);
+    if (nk::failed(packed_status)) return loop.skip("packed allocation failed");
     if (tiles_kit_t::pack(queries.raw_values_data(), queries_k, dim, stride, packed.data(), 0, queries_k, nullptr) !=
         nk_success_k)
         return loop.skip("pack failed");
@@ -475,7 +480,8 @@ static void measure_distances_tile(loop_t& loop, environment_t const& env, std::
     std::array<typename scalar_::dot_result_t, rows_k> row_sumsqs;
     for (std::size_t row = 0; row != rows_k; ++row)
         row_sumsqs[row] = norms<quads_kit_t>(rows.row(row).as_vector()).sumsq;
-    auto dots = nk::matrix<raw_dot_t>::zeros({rows_k, queries_k}).value;
+    auto [dots, dots_status] = nk::matrix<raw_dot_t>::zeros({rows_k, queries_k});
+    if (nk::failed(dots_status)) return loop.skip("dots allocation failed");
     std::array<std::array<std::array<f32_t, 4>, queries_k / 4>, rows_k> distances;
 
     for ([[maybe_unused]] std::size_t call : loop) {
@@ -498,7 +504,7 @@ static void measure_distances_tile(loop_t& loop, environment_t const& env, std::
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
 static void bench_quads(environment_t const& env, std::string_view kernel_name, std::string_view scalar_name,
                         std::string_view caps_name) {
-    if constexpr (quads_supported<kernel_, scalar_, caps_>)
+    if constexpr (a_quads_supported_kernel<kernel_, scalar_, caps_>)
         for (std::size_t const dim : dimensions_to_bench) {
             run_benchmark(env,
                           fmt::format("dense.ram_metric.{}.{}.{}.1to1.{}d", kernel_name, scalar_name, caps_name, dim),
@@ -513,7 +519,7 @@ static void bench_quads(environment_t const& env, std::string_view kernel_name, 
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
 static void bench_tiles(environment_t const& env, std::string_view kernel_name, std::string_view scalar_name,
                         std::string_view caps_name) {
-    if constexpr (tiles_supported<kernel_, scalar_, caps_>)
+    if constexpr (a_tiles_supported_kernel<kernel_, scalar_, caps_>)
         for (std::size_t const dim : dimensions_to_bench)
             run_benchmark(env,
                           fmt::format("dense.ram_metric.{}.{}.{}.tiles.{}d", kernel_name, scalar_name, caps_name, dim),
@@ -523,7 +529,7 @@ static void bench_tiles(environment_t const& env, std::string_view kernel_name, 
 template <nk_kernel_kind_t kernel_, typename scalar_>
 static void bench_kernel(environment_t const& env, std::string_view kernel_name, std::string_view scalar_name) {
     // The NumKong baseline is caps-agnostic: its `nk::default_capabilities()` mask picks the best backend it holds.
-    if constexpr (quads_in_scope<kernel_, scalar_>)
+    if constexpr (a_quads_scoped_kernel<kernel_, scalar_>)
         for (std::size_t const dim : dimensions_to_bench)
             run_benchmark(env, fmt::format("dense.ram_metric.{}.{}.numkong.1to1.{}d", kernel_name, scalar_name, dim),
                           measure_baseline<kernel_, scalar_>, dim);

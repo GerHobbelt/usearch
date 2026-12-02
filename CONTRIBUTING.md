@@ -19,7 +19,7 @@ That's how we bring in NumKong and other optional dependencies to test all of th
 git submodule update --init --recursive
 ```
 
-The repository carries its own hooks, gating each staged file against the formatter its language uses and skipping the rest:
+The repository holds its own hooks, gating each staged file against the formatter its language uses and skipping the rest:
 
 ```sh
 git config core.hooksPath .githooks
@@ -107,7 +107,7 @@ The CMakeLists.txt file has a number of options you can pass:
   - `USEARCH_BUILD_BENCH` - build the C++ benchmark suite
   - `USEARCH_BUILD_SHARED` - build and install the shared and static C libraries by default; without it they build only for a target that links them
   - `USEARCH_BUILD_STUB` - a brute-force stand-in answering the same verbs over the standard library alone, for isolating a binding from the engine while bisecting one.
-    It carries the same library names in a `stub/` subdirectory, so pointing a binding at it is a search path rather than a different link line.
+    It holds the same library names in a `stub/` subdirectory, so pointing a binding at it is a search path rather than a different link line.
   - `USEARCH_CUDA_ARCH`, `USEARCH_ROCM_ARCH`, `USEARCH_METAL_ARCH` - build the NVIDIA, AMD or Apple variants and suites for the codes they name below, each empty and off unless a preset or `-D` names one
   - `USEARCH_DENSE_DTYPES` - how many dense storage dtypes the library, tests and benchmarks compile, from the front of bf16, u1, i8, e4m3, f16, u8, e5m2, i4, u4, e3m2, e2m3, `4` by default and `11` wherever a prebuilt package comes from: the `library`, `wasm` and `msvc2026_x64` presets, `pyproject.toml`, the npm scripts, `build.gradle`, `pixi.toml` and the per-binding recipes below. Binding suites skip the kinds a narrower build refuses.
     The C interface refuses a dtype the build left out with `usearch_status_unsupported_k`; the Rust crate builds from source and keeps the default four.
@@ -115,15 +115,15 @@ The CMakeLists.txt file has a number of options you can pass:
   - `USEARCH_MARCH` - the floor of USearch's own units, seeded from the environment variable of the same name: empty for the architecture's floor, an ISA level like `x86-64-v3`, `native` for this host, or a CPU name like `graniterapids` or `neoverse-v2`, also when cross-compiling.
     Every class unit adds its class's flags over it, the tests and benchmarks drop their host tuning for it, and NumKong, StringZilla, ForkUnion and SmashTable take the same value.
   - `USEARCH_MULTIVERSIONED` - the build kind, `ON` by default and seeded from the environment too: a multiversioned build compiles every CPU class the toolchain compiles above the floor, picked at runtime, and with `OFF` a monoversioned build compiles one `monoversioned` class and no named class, `serial` included.
-    The monoversioned class carries every capability NumKong, StringZilla and ForkUnion enabled: what the floor implies, plus what `-D <LIB>_TARGET_<CAP>=1` vouches for where no compiler macro reports it, like `FORKUNION_TARGET_ARM64_WFET=1` on Vera.
+    The monoversioned class holds every capability NumKong, StringZilla and ForkUnion enabled: what the floor implies, plus what `-D <LIB>_TARGET_<CAP>=1` vouches for where no compiler macro reports it, like `FORKUNION_TARGET_ARM64_WFET=1` on Vera.
     Each modality and residency compiles one unit for it, and a handle whose `cpu_class_ceiling` sits below it, or run on a CPU lacking it, gets `usearch_status_unsupported_k`.
     `-D USEARCH_MARCH=native -D USEARCH_MULTIVERSIONED=OFF` is the native build, and the siblings take the same build kind.
 - Which GPUs to target:
   - `USEARCH_CUDA_ARCH` - the NVIDIA code the library, tests and benchmarks compile for: `all` for the release set, `native` for each GPU `nvidia-smi` lists, mapped to its family code like `100f` on a B200 or B300, or one code like `90a`.
-    A GPU class exists only when a code names it, `100`, `100a`, `100f`, `103a` or `103f` for datacenter Blackwell, so a monoversioned `100f` build compiles the Blackwell class alone, carrying every modality, and refuses a code no class runs.
-    A multiversioned build also always compiles the Ampere class, the floor, at `compute_80` PTX, which every GPU newer than any class runs, and which alone carries the sequence, shapes, geospatial and basic kernels, datacenter Blackwell adding its packed f16 shapes.
-    The release set compiles each class at the lowest code its kernels need, as PTX alone where a plain code suffices, so every later GPU runs it, and never below CUDA 13's Turing floor: `compute_80` for the Ampere floor, whose kernels carry NumKong's Ampere `bf16x2` casts and `mma.sync`, `compute_89` for Ada's FP8, and `compute_120` for the RTX line.
-    Hopper's `wgmma` and datacenter Blackwell's `tcgen05` need family codes, so their classes carry the `90a` and `100f` cubins instead.
+    A GPU class exists only when a code names it, `100`, `100a`, `100f`, `103a` or `103f` for datacenter Blackwell, so a monoversioned `100f` build compiles the Blackwell class alone, holding every modality, and refuses a code no class runs.
+    A multiversioned build also always compiles the Ampere class, the floor, at `compute_80` PTX, which every GPU newer than any class runs, and which alone holds the sequence, shapes, geospatial and basic kernels, datacenter Blackwell adding its packed f16 shapes.
+    The release set compiles each class at the lowest code its kernels need, as PTX alone where a plain code suffices, so every later GPU runs it, and never below CUDA 13's Turing floor: `compute_80` for the Ampere floor, whose kernels hold NumKong's Ampere `bf16x2` casts and `mma.sync`, `compute_89` for Ada's FP8, and `compute_120` for the RTX line.
+    Hopper's `wgmma` and datacenter Blackwell's `tcgen05` need family codes, so their classes hold the `90a` and `100f` cubins instead.
     A native or named code compiles as SASS alone, with no PTX.
     NVCC compiles only device code, into fatbins the binaries embed; nothing links `libcuda` or the CUDA runtime, as the library opens the driver at first use.
     A NumKong GPU tier turns on in the CUDA tests only when every code runs it, so the release set exercises the Ampere one; iterate on one GPU with its family code, like `100f`, to test that generation's kits.
@@ -134,7 +134,7 @@ The CMakeLists.txt file has a number of options you can pass:
 - How strict to be:
   - `USEARCH_WERROR` - treat compiler warnings as errors, as the `check` preset does
 
-The sibling libraries carry no switches.
+The sibling libraries hold no switches.
 NumKong, ForkUnion, StringZilla and SmashTable are what the headers are written against, so every build acquires all four - from the submodule when a recursive clone provides one, and from the pinned commit otherwise.
 The language bindings take their headers from the `numkong`, `forkunion`, and `stringzilla` trees in the checkout, so `pyproject.toml`, `package.json`, `build.rs`, and `Package.swift` each reach the same roots, and none of them builds from a non-recursive clone.
 
@@ -186,7 +186,7 @@ I'd recommend putting the following breakpoints when debugging the code in GDB:
 
 ### SPDK Builds
 
-The SPDK engine reads NVMe namespaces from user space, so it needs SPDK's static libraries, hugepages to DMA into, and a controller taken from the kernel's `nvme` driver.
+The SPDK queue reads NVMe namespaces from user space, so it needs SPDK's static libraries, hugepages to DMA into, and a controller taken from the kernel's `nvme` driver.
 Build SPDK once outside the checkout, and point `pkg-config` at its libraries and at the DPDK it bundles:
 
 ```sh
@@ -226,7 +226,7 @@ echo 0 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
 
 No cache, pool, selection, batch or buffer takes its size from a constant picked to fit, like `64` or `2 * connectivity`.
 Each size follows from what its consumer holds, such as a walk's whole pool, or a row's live neighbors, one row of newcomers and its own row, or it comes from the caller.
-Derive each bound once on the host and carry it to the kernels in the launch record, so that no kernel and no vendor tower recomputes it with a formula of its own.
+Derive each bound once on the host and pass it to the kernels in the launch record, so that no kernel and no vendor tower recomputes it with a formula of its own.
 Hardware properties, like core counts, SIMD widths and shared-memory sizes, are read from the device at run time and never written into the code.
 Nothing is dropped past a capacity: excess candidates fold in rounds, and a failed allocation is counted.
 Graph walks have no hop budgets, thresholds or upper bounds that end them early.
@@ -259,13 +259,68 @@ The C interface's `double` `usearch_distance_t` is where scores land, never what
 
 ### Hot Entries
 
-Every struct a thread keeps or carries along a hot path is flat and 8, 16 or 32 bytes, like `scored_node_t`, `nvme_flight` and `nvme_walk_payload`.
+Every struct a thread keeps or moves along a hot path is flat and 8, 16 or 32 bytes, like `scored_node_t`, `nvme_flight` and `nvme_walk_payload`.
 Lay its fields out directly rather than nesting structs, whose padding compounds, and pin its size with a `static_assert` beside the definition.
 A would-be 24-byte entry shrinks first, through 32-bit node IDs or the kernel's own result type, and otherwise grows to 32 by a field that earns its place.
 
+### Executors
+
+An executor is its threads and their queues, one arena per thread, and its residency, and it serves one call at a time.
+A `NULL` executor runs the call on the calling thread.
+It creates no pool, thread, ring, SPDK queue pair or stream and probes no topology; its scratch and blocking queues live for that call only.
+Name an executor for calls that allocate nothing once warm.
+Such a call runs on `ram_executor_t::on_calling_thread()`, whose threads are an empty `fu::pool_t` and whose one arena serves that call alone; NVMe reads go through blocking queues over the files the index already holds, and VRAM work goes on each device's null legacy stream.
+A VRAM executor owns one non-blocking stream per device, created with it, and caller-passed streams answer `unsupported_k`.
+Tools and benchmarks open one executor and pass it to every call, and nothing outside `include/usearch/utilities/ram_device.hpp` dispatches on a raw `fu_pool_t`.
+Every executor creates its own threads and pins them to the first cores the creating thread may run on, so a caller sharing a machine between executors narrows its affinity mask before creating each.
+An NVMe executor serves RAM-resident handles through its threads too, so one executor drives a RAM index beside the views it reads.
+
+No engine compares executor addresses to pick a path; the C layer may refuse an arena or plan used on another executor than its own in a one-line `if (... ->executor != ...)` guard, and `.githooks/pre-commit` refuses any other added `executor ==` or `executor !=` under `src/` and `include/`.
+An index owns its media, never an executor: it keys its media list by a `media_list_key_t`, 64 bits from `media_identity_from_entropy()` drawn when it opens the list and the swap epoch its readers bracket, which a view leaves at zero.
+An io_uring queue registers the list in its ring's file table only when the key differs from the one it holds, so a warm call registers nothing, and `nvme_begin_call` refuses a list with no identity as uninitialized.
+The table keeps the descriptors of the last list registered, so the kernel keeps those files open after their index closes them, until the executor registers another list or is freed.
+An NVMe executor opens its rings as deep as its paths' block queues admit and polled when every path polls; a deeper call reopens them once, and polled rings refuse media that do not poll.
+
+Every RAM and NVMe executor caps each thread's arena at its `scratch_limit`, zero taking `scratch_limit_default_k`, and a call needing more answers out of memory.
+A cursor keeps its state on the memory domain of the executor it was opened on.
+
+### Threads and Placement
+
+No mutable global or static lives in `include/` or `src/`, and `.githooks/pre-commit` refuses a non-`const` namespace-scope `inline` variable.
+Who frees a resource, and which call uses it exclusively, are types such as `expected<>` owners and `claim_t`, never `bool` flags or raw pointers.
+An executor creates its threads and their queues: one queue per thread, plus one at index `threads` for I/O run on the calling thread.
+No verb creates a thread or a queue, and nothing runs that no one called.
+Warm calls allocate nothing, since sizes come from hardware facts or the caller's budget, fixed when the executor is created.
+A call with a `NULL` executor builds no pool, ring or SPDK queue pair; its blocking queues are made for it in `src/` and freed when it returns.
+Spin only on completions the call itself submitted, and wait in the kernel for events a remote party triggers.
+The library never names cores: threads and staging go on the memory domain the caller names, else the one the media sit on, inside the creating thread's affinity mask.
+Every executor covers its own core set, so callers share a machine by giving each executor its own cores.
+Residency is a type of the data handle: an executor of another residency answers `device_k`, a `NULL` executor on a residency whose queues `src/` cannot build per call, such as SPDK, answers `invalid_argument_k`, and one call runs per executor while a second answers `contended`.
+One word names one concept in every U* library, and no word hands a thing over: say who owns it and until when it is valid.
+
+### Hardening
+
+`.githooks/pre-commit` holds the rules here that a check on added lines can hold.
+
+- A `NULL` executor runs the call on the calling thread. It creates no pool, thread, ring, SPDK queue pair or stream and probes no topology; its scratch and blocking queues live for that call only. Name an executor for calls that allocate nothing once warm.
+- No static, global, shared or thread-local pool, executor, queue set, stream or handle exists, stateless ones included: whoever needs one creates it and frees it.
+- A `*_free` waits for the calls naming its handle and releases memory; it reads and writes no drive, and durability comes only from the flush verb.
+- An executor owns its streams, created with it; a call without one uses the null legacy stream or is refused, and no second origin sits beside the owner.
+- An engine creates, synchronizes and frees its own CUDA, HIP and Metal streams and allocates its own device and pinned memory; NumKong and StringZilla only provide kernels, which may still take an `nk_stream_t` or `sz_stream_t` handle.
+- Every arena is freed before its executor; a binding enforces the order by lifetime where its language can and documents it otherwise, never by reference counts.
+- A C struct change lands with every binding that lays the struct out by hand, checked field by field in review.
+- Tests never restate a struct's layout that the compiler already pins, so no binding asserts a mirror's size or offsets.
+- A handler the engine may call from several threads at once is safe to call concurrently in every binding: predicates and terrain callbacks.
+- Every executor is equal; a handle owns its media, cache and epochs, never an executor, so no engine compares executor addresses to pick a path; the C layer may refuse an arena or plan used on another executor than its own, in a one-line `if (... ->executor != ...)` guard.
+- Names say who owns a thing and until when a view is valid; no identifier in any language hands a thing over.
+- A fix lands on every residency and vendor that has the bug, or its message names the ones left and why.
+- A commit message names only what its diff shows.
+- A wave never re-wraps or rewords comments it does not otherwise touch.
+- A commit touching `.cu`, `.cuh`, `.hip` or `.metal` names the box that built and ran it, or says none did.
+
 ### Predicates
 
-A predicate carries its cost, `usearch_predicate_cost_t` in `c/usearch/types.h`, and the engines ask it accordingly.
+A predicate holds its cost, `usearch_predicate_cost_t` in `c/usearch/types.h`, and the engines ask it accordingly.
 A cheap one is asked as candidates arrive, a full quad or a round's shorter tail at a static extent, with nothing buffered.
 An expensive one gathers each thread's candidates beside the engine's payloads and answers them in one call per traversal round or scan run.
 Those per-thread buffers are the only buffers a predicate ever holds, and an engine opens a per-thread family and reserves its buffers in the executor's arenas right after the call's rewind.
@@ -274,7 +329,7 @@ Those per-thread buffers are the only buffers a predicate ever holds, and an eng
 
 A batched kernel takes its queries as one flat transparent view over a static extent, like a `std::array` of views sized by the batch's extent, never as a span of pointers it chases one query at a time.
 A query type that owns packed storage exposes a view of it, and the kernel reads that view.
-`.githooks/pre-commit` refuses a `std::span` of pointers to const under `include/`, except a span of C strings, which names things rather than batching queries.
+`.githooks/pre-commit` refuses a `std::span` of pointers to const under `include/`, except a span of C strings, which names things, and a span of runs such as `std::span<run_t const* const>`, which lists the sorted runs a store merges; neither batches queries.
 
 ### Planned Operations
 
@@ -330,10 +385,20 @@ Each header lists a verb's refusals under `@par Statuses` in this order and in t
 
 ### Statuses
 
-Statuses 0 to 19 carry the same numbers and meanings in every Unum library: success 0, deferred 1, out_of_memory 2, shape_mismatch 3, unsupported_layout 4, unknown_kind 5, read_only 6, io 7, device 8, malformed 9, internal 10, overflow 11, uninitialized 12, config_mismatch 13, contended 14, cancelled 15, unsupported 16, invalid_argument 17, not_found 18, already_exists 19.
+Statuses 0 to 19 keep the same numbers and meanings in every Unum library: success 0, deferred 1, out_of_memory 2, shape_mismatch 3, unsupported_layout 4, unknown_kind 5, read_only 6, io 7, device 8, malformed 9, internal 10, overflow 11, uninitialized 12, config_mismatch 13, contended 14, cancelled 15, unsupported 16, invalid_argument 17, not_found 18, already_exists 19.
 A library leaves out the ones it cannot answer but never renumbers the rest, and numbers its own statuses from 20.
 Enums pass as enum types; only the metrics and dtypes the CLI parses have a `_from_name`.
 CPU and GPU class values are ABI: each class keeps the number USearch gives the same hardware, written explicitly, with unused numbers reserved rather than reused.
+
+### Notes
+
+A failure is `status_t {code, note}`, two words: recovery branches on the code, and the note, a literal or other static text, names the broken invariant, step or resource for logs and regression analysis.
+Codes use the C interface's spellings and numbers, and the SDK in `cpp/` keeps an identical copy of `status_t`, so a status reads the same on both sides of the C layer.
+A note is 2 to 8 words in sentence case with no closing period, never restates the code, and never carries a value that differs per call, such as a path, an error number, a size or an identifier.
+A failure forwards whole, as `if (x.failed()) return x;`, a site that returns its own code writes its own note, and no site hides a callee's more specific failure behind a code of its own.
+A call made once per candidate, neighbor, match or key may answer `expected<value_type_, status_code_t>`, the bare code, and the note is attached once where the loop's failure leaves it.
+An atomic status word holds the code alone, and only the thread whose compare-exchange wins writes the note.
+The C outcome's message is the note, else the rule of the call that was broken, else the status's own `usearch_status_name`.
 
 ### Compile-Time Choices
 
@@ -366,9 +431,9 @@ An `else if constexpr` chain is still one level.
 
 ```cpp
 template <typename query_type_>
-concept hinted_query = requires(query_type_& query) { query.find_hinted(0u); };
+concept a_hinted_query = requires(query_type_& query) { query.find_hinted(0u); };
 
-if constexpr (hinted_query<query_type_>) seeds = query.find_hinted(shard); // allowed: a named concept
+if constexpr (a_hinted_query<query_type_>) seeds = query.find_hinted(shard); // allowed: a named concept
 else if constexpr (serial_class_k) seeds = {};                            // allowed: one chain, one level
 ```
 
@@ -446,6 +511,8 @@ A tower never takes a lock to make a shared design fit; it redesigns the protoco
 - `cpp/usearch/` includes only `c/usearch/`, the C ABI in C++ clothes.
 - `tools/` includes `c/usearch/`, `cpp/` and `utilities/`.
   Tools use the C ABI and never include an engine header.
+- In every U* library, a file never includes both a library's SDK umbrella `<X/X.hpp>` and its native umbrella `<X.hpp>`, and nothing under `include/` includes a header that resolves under `cpp/`.
+  C headers are the ABI every SDK sits on, so they are free everywhere.
 
 ### CPU Classes
 
@@ -524,7 +591,8 @@ An index whose devices pick different classes is refused with `config_mismatch`.
 New code never names or sizes a type through `decltype`, `decltype(auto)` included.
 Spell the type, or export it as a member alias where it is defined and read it from there, as `typename codec_t::view_t` names what a codec's `view` returns.
 A `decltype` makes every reader evaluate an expression to learn a type its author already knew.
-Templates carry no `_t` or `_k` suffix, whether class, alias or variable templates or concepts, while concrete types end in `_t` and constants in `_k`.
+Templates take no `_t` or `_k` suffix, whether class, alias or variable templates or concepts, while concrete types end in `_t` and constants in `_k`.
+A concept is a singular noun phrase naming what satisfies it, with `an_` before a vowel sound and `a_` otherwise, like `an_io_queue` or `a_vram_quads_kit`.
 
 ### Vocabulary
 
@@ -570,6 +638,9 @@ Templates carry no `_t` or `_k` suffix, whether class, alias or variable templat
 | the candidates a walk keeps                                                                         | candidates                                                                                                      | pool                                                                  |
 | a bit run of a plan, cursor or walk | one `growing_bitset_t` member named for what it holds | bitset, buffer |
 | how a batch's entries are shared among shards                                                       | split_batch_into_shards, offsets                                                                                | seat, deal, landed                                                    |
+| who owns what a call reads | owner; the caller allocates and frees it | lent, lend, lends, lending, lender, borrow, borrowed, borrows, borrowing, loan, loans, loaned, lease, leases, leased |
+
+`.githooks/pre-commit` refuses the last row's words in identifiers of every language, split at `_` and at camelCase, with comments and string literals blanked; Rust's standard `borrow`, `Borrowed` and `borrow_raw` names stay.
 
 ### Macro Naming
 
@@ -657,6 +728,29 @@ file build_artifacts/libusearch_shared.so # Verify the output
 
 The resulting `libusearch_shared.so` can be used in Android projects by placing it in `src/main/jniLibs/armeabi-v7a/` for 32-bit ARM or `arm64-v8a/` for 64-bit ARM.
 
+## Lean State
+
+A type holds only what it cannot recompute, and names each part for what it holds.
+These rules are shared by every sibling library, and the pre-commit hook enforces each rule that names a check.
+
+- Members are named for what they hold, never for their type.
+  Write `request->call` or `call->kept`, never `call->call` or `file.file`.
+  Checked by `check_self_repeat_access`.
+- Derived state is a method, not a field.
+  A count, mask or capacity that follows from other members is computed when asked, so it can never disagree with them.
+- One fact, one constant.
+  Every `_k` constant states its derivation in its docblock, or says "measured" and where, and no other constant restates it.
+- An owner that never moves holds its parts by value.
+  A pointer is for a part that outlives its owner, moves apart from it, or is shared beyond it.
+- Empty allocators take no bytes.
+  An allocator member is declared `[[no_unique_address]]`, so a container over a stateless allocator is no larger than its own state.
+  Checked by `check_empty_member_bytes`.
+- No wrapper without its own state or invariant.
+  A type that only forwards to one member is a name for that member, so use an alias or a function instead.
+- Concepts are `a_`/`an_` noun phrases.
+  A concept names what satisfies it, as `an_allocator` or `a_task_callback`: `an_` before a vowel sound, singular, with no `is_` or `has_` prefix and no `_concept` or `_t` suffix.
+  Checked by `check_concept_names`.
+
 ## Test Suites
 
 ### Principles
@@ -681,18 +775,19 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
-`usearch_test` holds the host suites, `usearch_test_vram` the GPU suites of every vendor the build carries, and `usearch_test_c` the C interface's.
+`usearch_test` holds the host suites, `usearch_test_vram` the GPU suites of every vendor the build holds, and `usearch_test_c` the C interface's.
 Each opens by naming the build, the machine and the settings:
 
 ```text
 USearch 3.0.0
 - Compiled for: serial,neon,neonsdot,neonbfdot,neonfhm,neonfp8
 - This machine: serial,neon,neonsdot,neonbfdot,neonfhm
-- Seed: 42, scale: 1, filter: none
+- Seed: 42, scale: 1
+- Filter: none
 ```
 
 Both lists come from the C interface, the same strings the bindings report.
-"Compiled for" is `usearch_capabilities_compiled()`, the NumKong capability levels this build carries kernels for, and "This machine" is `usearch_capabilities_available()`, those of them this processor can also run.
+"Compiled for" is `usearch_capabilities_compiled()`, the NumKong capability levels this build holds kernels for, and "This machine" is `usearch_capabilities_available()`, those of them this processor can also run.
 Every case then prints one verdict line, and a failed check prints where it failed, with what differed beneath it, while the case goes on, so one run lists every mismatch it reaches.
 A failed case prints a `rerun:` line naming the seed, a filter that selects it alone, and the binary, and the run ends with a summary:
 
@@ -707,7 +802,7 @@ A failed case prints a `rerun:` line naming the seed, a filter that selects it a
 ```
 
 A run exits with 1 when a case failed, a check failed outside any case, or nothing ran, with 3 when `USEARCH_NO_SKIPS` is set and a case skipped, and with 0 otherwise.
-The C suite prints the same lines, except that its `ok` carries no time.
+The C suite prints the same lines, except that its `ok` holds no time and its `rerun:` line names only the seed, as it runs every case.
 `USEARCH_TRAP_ON_FAILURE=1` raises `SIGTRAP` at the first failed check instead, which stops a debugger there, or dumps a core without one:
 
 ```sh
@@ -729,7 +824,7 @@ pytest prints the same header, opening with `USearch <version> from <path>` and 
 | Variable                  | Flag                | Default                        | Meaning                                                                                               |
 | :------------------------ | :------------------ | :----------------------------- | :---------------------------------------------------------------------------------------------------- |
 | `USEARCH_SEED`            | `--seed`            | `42`                           | Seed every stream derives from, any unsigned 64-bit value, or `random` to draw one                    |
-| `USEARCH_FILTER`          | `--filter`          | unset                          | Cases to run: a regex searched in C++ labels and pytest node IDs, else a substring                    |
+| `USEARCH_FILTER`          | `--filter`          | unset                          | C++ only: cases and benchmark rows to run, a regex searched in their labels                           |
 | `USEARCH_SCALE`           | `--scale`           | `1`                            | Multiplier for every baseline iteration count in C++, like `0.1` or `10`; pytest prints it            |
 | `USEARCH_TRAP_ON_FAILURE` | `--trap-on-failure` | unset                          | C++ only: raises `SIGTRAP` at the first failed check, to stop there under a debugger                  |
 | `USEARCH_NO_SKIPS`        | `--no-skips`        | unset                          | C++ only: exits 3 when any case skipped, for a rig that must run everything                           |
@@ -738,7 +833,7 @@ pytest prints the same header, opening with `USearch <version> from <path>` and 
 | `USEARCH_DIMS`            |                     | `1,3,15,16,17,63,64,65,97,256` | Python only: the dimension counts the dense tests sweep, one count or a comma list                    |
 
 A flag overrides its variable in the C++ suites and the benchmarks, as `--seed 7` or `--seed=7`; the C, Python, Rust and Mojo suites read the variables alone.
-The C suite matches `USEARCH_FILTER` as a substring, having no portable regex, and the Rust suite reads only `USEARCH_SEED`, filtering through `cargo test <name>` instead.
+The C suite runs every case, pytest selects through its own `-k`, and the Rust suite reads only `USEARCH_SEED`, filtering through `cargo test <name>` instead.
 The Mojo suite reads `USEARCH_SEED` as an integer, without `random`.
 A value that does not parse stops the run with one line naming it, like `USEARCH_SEED="abc" does not parse, expected an unsigned integer or random`.
 
@@ -749,7 +844,7 @@ A case's inputs therefore never depend on which cases ran before it, so the seed
 USEARCH_SEED=random build_debug/usearch_test                         # A fresh seed, which the header prints
 USEARCH_FILTER='^test_ram_' USEARCH_SCALE=0.1 build_debug/usearch_test   # A fast inner loop over the RAM cases
 USEARCH_SEED=1528003704 python -m pytest test/ --count 3             # Replays that seed, then two more repeats
-USEARCH_FILTER=quantization python -m pytest test/                   # Only the node IDs that mention it
+python -m pytest test/ -k quantization                               # Only the tests whose names mention it
 ```
 
 ### Writing a Test
@@ -770,7 +865,7 @@ A case that cannot run returns `case_result_t::skipped(reason)`.
 Inputs come from `split_mix_generator_t {case_stream_key(index)}`, never from a literal seed, so a filtered run draws what an unfiltered one did.
 Loops size through `scaled_iterations(baseline)`, waits go through `spin_until(predicate)`, bounded by `wait_limit_k`, and files go in a `scratch_directory_t`, removed with it.
 
-A C case starts with `start_test_case("c.<case>")`, which answers whether the filter selects it, and ends with `finish_test_case(NULL)`, or with its reason when it skipped.
+A C case starts with `start_test_case("c.<case>")` and ends with `finish_test_case(NULL)`, or with its reason when it skipped.
 It checks with `expect_(condition)`, or with `expect_at(held, __FILE__, __LINE__, "message")` where a message helps.
 
 A Python test draws from the `seed` or `rng` fixture, never from a literal seed, passing `seed=seed` to `build_index` and `random_vectors`, and `stream_key(seed, "<family>", index)` where it needs several streams.
@@ -786,7 +881,7 @@ The helpers several modules' tests share live in `rust/testing.rs`: `skipped(rea
 A Mojo test is registered in `main` by hand, since Mojo has no test discovery, and one that is not silently never runs.
 A test that cannot run calls `_skipped(reason)` and returns, `library_missing_k` being the reason when the shared library is not on the loader path, its generators start from `_stream_key(_run_seed(), "<family>", index)`, and its files go in a `mkdtemp()` directory.
 
-One behaviour carries one name in every language: the Rust test's, which C, C++, Python and Mojo spell `test_<name>`, as in `saves_and_loads_a_file` and `test_saves_and_loads_a_file`.
+One behaviour holds one name in every language: the Rust test's, which C, C++, Python and Mojo spell `test_<name>`, as in `saves_and_loads_a_file` and `test_saves_and_loads_a_file`.
 
 ### Benchmarks
 
@@ -798,7 +893,7 @@ Their rows take the label grammar of the tests, and they print the same header, 
 
 `usearch_test_vram` runs on the GPUs `USEARCH_DEVICES` names, comma-separated USearch device ordinals like `0` or `0,2`, positions in the listing `usearch_gpu_devices` reports: NVIDIA devices first, then AMD, then Apple.
 Unset, it takes the first device of every vendor present, and an ordinal past the listing prints the listing and exits 1.
-It links one object library per vendor the build carries, and each device opens with its vendor's line: `- CUDA: <device> nvidia-<class> #<ordinal>, <N> SMs, <M> MiB`, `- ROCm: device #<ordinal> amd-cdna<N>` or `- Metal: device #<ordinal> apple-metal<N>`.
+It links one object library per vendor the build holds, and each device opens with its vendor's line: `- CUDA: <device> nvidia-<class> #<ordinal>, <N> SMs, <M> MiB`, `- ROCm: device #<ordinal> amd-cdna<N>` or `- Metal: device #<ordinal> apple-metal<N>`.
 Without any GPU, every GPU case reports `skipped: no GPU device`.
 A vendor switch, `USEARCH_ARCH_CUDA_`, `USEARCH_ARCH_ROCM_` or `USEARCH_ARCH_METAL_`, is a fact about the unit, so each takes its own `#if`, never an `#elif` after another vendor's, and anything in a shared header whose meaning depends on the vendor takes internal linkage or the vendor's name, since the shards link into one binary.
 
@@ -827,7 +922,7 @@ Nothing in a binding takes a lock, sends a notification or adds synchronization 
 The object that submitted a deferred call is the only one that polls its outcome, so no other thread ever waits on it, and whatever a second caller asks, the library answers.
 A blocking `wait` calls `usearch_outcome_wait`.
 An asynchronous bridge never parks a thread: it reads `usearch_outcome_status` and, while the call is deferred, yields to its runtime.
-A runtime with a timer pauses between reads with a backoff growing from about 1 µs to 1 ms, like Python's `asyncio.sleep`, Swift's `Task.sleep`, JavaScript's `setTimeout` and C#'s `Task.Delay`.
+A runtime that can reschedule a task reads again on its next turn with no sleep, like Python's `loop.call_soon`, a C++ scheduler's `post(poll, state)` and Mojo's runtime, while one that resumes only on a timer pauses with a backoff growing from about 1 µs to 1 ms, like Swift's `Task.sleep`, JavaScript's `setTimeout` and C#'s `Task.Delay`.
 A Rust future yields only: `poll` reads the status and, while it is deferred, calls `wake_by_ref` and returns `Poll::Pending`, with no sleep and no timer thread.
 
 A callback never raises into the library.
@@ -839,20 +934,27 @@ A view the library hands back lives until the next call on its arena.
 The library describes where the memory sits, and the caller checks it; the binding neither copies the view to be safe nor checks its residency on the caller's behalf.
 
 Every array a verb reads shares the call's one count, so mismatched shapes cannot be expressed.
-Where a binding's own types carry two lengths, like a slice of keys beside a matrix of values, it checks once that they agree before the call crosses into the library, and nowhere else.
+Where a binding's own types hold two lengths, like a slice of keys beside a matrix of values, it checks once that they agree before the call crosses into the library, and nowhere else.
 
 Each verb has one body, which fills the C struct and calls the library with no layers in between.
 What it returns is read from the struct's output slot, a trampoline receives the handler itself as its state with no hub around it, and whether a call blocks or defers follows from the type of the receiver it is called on, never from a flag.
-Verbs are never shared through a base class; a trait whose default methods hold the one body per verb is fine, like Rust's and Mojo's, since each receiver supplies only its handle.
+Verbs are never shared through a base class; a trait whose default methods hold the one body per verb is fine, like Rust's and Mojo's, since each receiver supplies only its handle, and C++ writes each handle and its receivers as one class template over what the receiver holds, so the handle carries the verbs as Rust's `&Handle` does.
 
 A typed binding takes the scalar as a type parameter of each call, like `search::<f32>`, rather than letting a handle's type fix one.
-A deferred Rust call owns what it lends the library until the call is final, since the borrow checker cannot see the library holding it.
+A deferred Rust call owns what it passes the library until the call is final, since the borrow checker cannot see the library holding it.
 A C++ wrapper over the C interface is a full typed binding: it has a deferred receiver, `noexcept` callback types and per-call scalar templates.
 
 A dynamic binding publishes every field of every report the library fills.
 A type the binding hands to C by cast is a transparent wrapper over the C struct, like Rust's `#[repr(transparent)]` newtype, so the cast is sound by construction and nothing asserts its size or alignment.
 Tests never restate a struct's layout that the compiler already pins: no `offset_of!`, `size_of`, `MemoryLayout` or `Marshal.SizeOf` asserts against the C structs; `offsetof` tables that declare members are declarations, not tests.
 Tests of how names print and parse, and of an engine run again through the binding, stay.
+A binding test asserts a status, or the exception or error type mapped from it, and never the wording of a message or note, in any language: no pytest `match=`, no comparison of `error.message`, `err.Error()` or a note's text, and no substring search in them, since engines refine their notes over time.
+
+A verb called on the handle itself runs on the calling thread, `on(executor)` blocks on an executor, and `deferred(executor)` submits there, with the same arguments in every language.
+A deferred call allocates nothing in C++, Rust or Mojo: C++ and Mojo construct it immovable where the caller holds it and submit at once, while a Rust `Deferred` submits on its first poll or `wait`, once pinned in place.
+A callback crosses as the C struct it lowers to, built by one generic constructor per handler shape with a trampoline made per handler type, never a trait object, a box or an enum.
+A per-key predicate lowers as cheap, and a batch predicate as expensive unless the caller says it is cheap.
+An arena never outlives the executor that made it: Rust's `Arena<'executor>` and Mojo's arena origin enforce the order, and the other bindings document it.
 
 `.githooks/pre-commit` refuses locks in binding sources, throwing callback types, caught unwinds and kept exceptions.
 
@@ -882,7 +984,7 @@ uv pip install -e . --group test              # the suite and everything it impo
 python -X faulthandler -m pytest -x           # how the CI runs it
 ```
 
-The variables the suite reads, `USEARCH_SEED`, `USEARCH_FILTER` and `USEARCH_DIMS` among them, and the fixtures a test draws from are under [Test Suites](#test-suites).
+The variables the suite reads, `USEARCH_SEED`, `USEARCH_SCALE` and `USEARCH_DIMS` among them, and the fixtures a test draws from are under [Test Suites](#test-suites).
 
 Linting:
 
@@ -940,7 +1042,7 @@ npm test                    # Run the test suite
 To compile for AWS Lambda you'd need to recompile the binding.
 
 To compile to WebAssembly make sure you have `emscripten` installed and pick one of the checked-in toolchains.
-There is no WebAssembly target of its own — the C library is what crosses, and a module carries one SIMD tier, width and threads choice, so each toolchain file fixes all three:
+There is no WebAssembly target of its own — the C library is what crosses, and a module holds one SIMD tier, width and threads choice, so each toolchain file fixes all three:
 
 - `cmake/toolchain-wasm32-emscripten.cmake` builds the `wasm32_v128_k` class — 32-bit, single-threaded, the fixed-width `simd128` tier every engine loads.
 - `cmake/toolchain-wasm64-emscripten.cmake` builds the `wasm64_extended_k` class — relaxed SIMD, shared memory for real thread pools, and 64-bit addressing.
@@ -1051,7 +1153,7 @@ swift test
 ```
 
 The suite is Swift Testing: tests are `@Test` functions grouped into `@Suite` types, and assertions read as `#expect(...)`.
-It covers what the binding itself decides — key byte order, options marshalling through the residency union, matrix lowering, handle lifetime and the span borrows — since that vector search returns near neighbors is the engine's contract and is tested where the engine lives.
+It covers what the binding itself decides — key byte order, options marshalling through the residency union, matrix lowering, handle lifetime and the span views — since that vector search returns near neighbors is the engine's contract and is tested where the engine lives.
 
 Formatting is enforced with Apple's `swift-format`, whose style lives in the `.swift-format` file at the repository root:
 
@@ -1060,37 +1162,33 @@ swift format --in-place --recursive swift Package.swift
 swift format lint --strict --recursive swift Package.swift
 ```
 
-Neither the build nor the suite needs an Apple device — both run on Linux, where [`swift.org/install`](https://www.swift.org/install) carries the toolchains.
+Neither the build nor the suite needs an Apple device — both run on Linux, where [`swift.org/install`](https://www.swift.org/install) holds the toolchains.
 A toolchain built for an older Ubuntu than the host may want that release's `libxml2` and `libicu` alongside it, since it links their older sonames.
 
 ## Go
 
-USearch provides Go bindings, that depend on the C library that must be installed beforehand.
-So one should first compile the C library, link it with Go, and only then run tests.
+The Go module sits at the repository root, so cgo reads the headers straight from `c/` and links the static archive the C build produces.
+Compile the C library first, point cgo at it, and run everything from the root.
 
 ```sh
 cmake -B build_release -D USEARCH_BUILD_SHARED=1 -D USEARCH_DENSE_DTYPES=11
-cmake --build build_release --config Release -j
+cmake --build build_release --config Release --target usearch_static -j
 
-cp build_release/libusearch_static.a golang/  # the archive `golang/types.go` links, NumKong and ForkUnion included
-cp -r c/usearch golang/                              # to make the headers available to Go
-
-cd golang && go test -race -v ./... ; cd ..
+export CGO_LDFLAGS="-L$PWD/build_release" # the archive `golang/types.go` links, NumKong and ForkUnion included
+go test -race -v ./golang/...
 ```
 
 The race detector matters here: the tests drive one shared handle from many goroutines, and it is the only thing that catches a missing `runtime.KeepAlive` around a matrix crossing into C.
+Name `./golang/...` rather than `./...`, which would also walk `node_modules`.
 
 Compilation and the static checks need only the headers, not the library, so they run before it links:
 
 ```sh
-cp -r c/usearch golang/
-
-cd golang
-go build ./...      # compiles the cgo preamble and shim.c against the real headers
-go vet ./...        # catches the cgo pointer-rule violations the headers cannot
-gofmt -l .          # must print nothing
-staticcheck ./...   # if installed
-golangci-lint run   # if installed
+go build ./golang/...      # compiles the cgo preamble and shim.c against the real headers
+go vet ./golang/...        # catches the cgo pointer-rule violations the headers cannot
+gofmt -l golang            # must print nothing
+staticcheck ./golang/...   # if installed
+golangci-lint run ./golang/... # if installed
 ```
 
 ## Java, Kotlin & Scala
@@ -1206,7 +1304,7 @@ The Rust crate hands CMake the same toolchain file on its own, so `cargo build -
 
 ## Documentation
 
-unum.cloud renders the reference from a symbol bundle that every release carries as `usearch_docs_<version>.tar.gz`.
+unum.cloud renders the reference from a symbol bundle that every release holds as `usearch_docs_<version>.tar.gz`.
 A function's `@par Statuses:` block lists only its contract statuses, the conditions the caller controls or can observe, since the status enum documents once which categories any allocating, device-binding, file-touching or cancellable verb may also return.
 The bundle holds each binding's own tool output: Doxygen XML for C, C++, Java and C#, griffe for Python, rustdoc JSON, a Swift symbol graph and `mojo doc`, plus the sources of the rest:
 
@@ -1224,7 +1322,7 @@ Swift typechecks against NumKong's module from the `numkong` submodule, or from 
 - The title reads `<Verb>: <Summary>`, where the verb is one of `Add`, `Break`, `Chore`, `Docs`, `Fix`, `Improve` or `Make`.
 - The summary opens with a capital letter, unless it opens with a code identifier, which keeps its own case.
 - The title runs to at most 80 characters, and a body line to at most 100 columns, unless it holds a URL or is indented code.
-- The message carries no AI-assistant attribution, since authorship is the human who committed.
+- The message holds no AI-assistant attribution, since authorship is the human who committed.
 
 Git's merge, `fixup!` and `squash!` titles are exempt from the title rules.
 A `Release: vX.Y.Z` title is exempt too, but its commit must stamp every version site, and no other commit may change `VERSION`.

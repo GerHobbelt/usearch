@@ -11,8 +11,8 @@
  *  metric a runtime argument of its epilogue. The test:
  *
  *  1. Walks every stored scalar in shrinking dynamic range and every @c (kernel,scalar,capability)
- *     tuple inside @c test_ram_metric. The @c dense::quads_supported concept gates each call, so
- *     combinations not yet adapted compile to no-ops and new kits light up their cells.
+ *     tuple inside @c test_ram_metric. The concept @c dense::a_quads_supported_kernel gates each
+ *     call, so combinations not yet adapted compile to no-ops and new kits light up their cells.
  *  2. For each supported tuple and three dimensions, computes a baseline distance with NumKong's
  *     monolithic API - @c nk::dot returns the raw inner product, wrapped to <tt>1 - dot</tt> for the dot
  *     kernel; @c nk::sqeuclidean is compared to USearch's squared euclidean), then calls
@@ -58,7 +58,8 @@ constexpr std::array<std::size_t, 3> dimensions_to_test = {7, 64, 257};
  *  kit - @c no_tiles_kit_t at minimum - so the gate is its @c has_tiles_k verdict, never
  *  the alias's existence. */
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
-concept tiles_supported = quads_supported<kernel_, scalar_, caps_> && tiles_ladder<scalar_, caps_>::has_tiles_k;
+concept a_tiles_supported_kernel = a_quads_supported_kernel<kernel_, scalar_, caps_> &&
+                                   tiles_ladder<scalar_, caps_>::has_tiles_k;
 
 /** Populates the input @p vec with small scalars - universally representable in any stored datatype
  *  from BF16 to E2M1 nibble-sized floats, but at a different cyclic rotation. */
@@ -118,7 +119,7 @@ static void check_quads(std::size_t /*dim*/) noexcept {}
 /** Runs one (kernel, scalar, caps, dim) check - returns the number of mismatches across both the
  *  1-to-1 and 1-to-4 paths. Body instantiates only for adapted tuples. */
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
-    requires quads_supported<kernel_, scalar_, caps_>
+    requires a_quads_supported_kernel<kernel_, scalar_, caps_>
 static void check_quads(std::size_t dim) noexcept {
     // With a single capability bit requested, exactly one cascade row can match, so the
     // winner is either that tier or the serial fallback. Anything else means a row names
@@ -128,11 +129,11 @@ static void check_quads(std::size_t dim) noexcept {
                   "Capability cascade selected a tier that was never requested");
     using quads_kit_t = typename quads_ladder<scalar_, caps_>::kit_t;
 
-    auto query = nk::vector<scalar_>::zeros(dim).value;
-    auto first_candidate = nk::vector<scalar_>::zeros(dim).value;
-    auto second_candidate = nk::vector<scalar_>::zeros(dim).value;
-    auto third_candidate = nk::vector<scalar_>::zeros(dim).value;
-    auto fourth_candidate = nk::vector<scalar_>::zeros(dim).value;
+    nk::vector<scalar_> query = make_vector<scalar_>(dim);
+    nk::vector<scalar_> first_candidate = make_vector<scalar_>(dim);
+    nk::vector<scalar_> second_candidate = make_vector<scalar_>(dim);
+    nk::vector<scalar_> third_candidate = make_vector<scalar_>(dim);
+    nk::vector<scalar_> fourth_candidate = make_vector<scalar_>(dim);
     fill_cyclic(query.span(), 0);
     fill_cyclic(first_candidate.span(), 1);
     fill_cyclic(second_candidate.span(), 2);
@@ -198,7 +199,7 @@ static void check_tiles() noexcept {}
  *  quads kit under the runtime metric, must match the 1-to-1 distance. Skips silently when the
  *  machine lacks the engine at runtime. */
 template <nk_kernel_kind_t kernel_, typename scalar_, nk_capability_t caps_>
-    requires tiles_supported<kernel_, scalar_, caps_>
+    requires a_tiles_supported_kernel<kernel_, scalar_, caps_>
 static void check_tiles() noexcept {
     nk_capability_t available = 0;
     if (nk_capabilities_enabled_cpu(&available) != nk_success_k || (available & caps_) != caps_) return;
@@ -209,21 +210,21 @@ static void check_tiles() noexcept {
     using raw_dot_t = typename scalar_::dot_result_t::raw_t;
     constexpr std::size_t queries_k = tiles_kit_t::tile_columns_k + 3, rows_k = 37, dimensions_k = 128;
 
-    auto storage = nk::matrix<scalar_>::zeros({queries_k + rows_k, dimensions_k}).value;
+    nk::matrix<scalar_> storage = make_matrix<scalar_>(queries_k + rows_k, dimensions_k);
     for (std::size_t row = 0; row != queries_k + rows_k; ++row) fill_cyclic(storage.row(row).as_vector(), row);
     nk::matrix_view<scalar_> const queries = storage(nk::range(std::size_t {0}, queries_k), nk::slice);
     nk::matrix_view<scalar_> const rows = storage(nk::range(queries_k, queries_k + rows_k), nk::slice);
     std::size_t const stride = static_cast<std::size_t>(queries.stride_bytes(0));
-    std::array<typename scalar_::dot_result_t, queries_k> query_sumsqs;
+    nk::vector<typename scalar_::dot_result_t> query_sumsqs = make_vector<typename scalar_::dot_result_t>(queries_k);
     for (std::size_t query = 0; query != queries_k; ++query)
         query_sumsqs[query] = norms<quads_kit_t>(queries.row(query).as_vector()).sumsq;
 
     nk_size_t packed_bytes = 0;
     expect_true(tiles_kit_t::pack_size(queries_k, dimensions_k, &packed_bytes) == nk_success_k);
-    auto packed = nk::vector<nk::u8_t>::zeros(packed_bytes).value;
+    nk::vector<nk::u8_t> packed = make_vector<nk::u8_t>(packed_bytes);
     expect_true(tiles_kit_t::pack(queries.raw_values_data(), queries_k, dimensions_k, stride, packed.data(), 0,
                                   queries_k, nullptr) == nk_success_k);
-    auto dots = nk::matrix<raw_dot_t>::zeros({rows_k, queries_k}).value;
+    nk::matrix<raw_dot_t> dots = make_matrix<raw_dot_t>(rows_k, queries_k);
     expect_true(tiles_kit_t::dots_packed(rows.raw_values_data(), packed.data(), dots.data(), rows_k, queries_k,
                                          dimensions_k, stride, queries_k * sizeof(raw_dot_t), nullptr, 0,
                                          nullptr) == nk_success_k);
@@ -237,7 +238,7 @@ static void check_tiles() noexcept {
             std::size_t const lanes = min_of<std::size_t>(4, queries_k - first);
             typename quads_kit_t::finalized_vec_t lane_dots {}, lane_sumsqs {};
             std::memcpy(&lane_dots, row_dots.subspan(first, lanes).data(), lanes * sizeof(raw_dot_t));
-            std::memcpy(&lane_sumsqs, std::span {query_sumsqs}.subspan(first, lanes).data(), lanes * sizeof(raw_dot_t));
+            std::memcpy(&lane_sumsqs, to_span(query_sumsqs).subspan(first, lanes).data(), lanes * sizeof(raw_dot_t));
             std::array<f32_t, 4> const tiled = convert_to_distances<quads_kit_t>(kernel_, lane_dots, row_norms.sumsq,
                                                                                  lane_sumsqs);
             for (std::size_t lane = 0; lane != lanes; ++lane) {

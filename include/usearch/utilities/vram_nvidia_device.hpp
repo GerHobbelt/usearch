@@ -15,8 +15,8 @@
  *  Plain C++ needing no CUDA SDK, hence the @c .hpp extension: the few driver types, constants and
  *  prototypes USearch calls are spelled here, copied from the driver's stable ABI, so any host
  *  compiler builds it. The warp policy the shared walk code is written against lives in
- *  @c vram_nvidia_device.cuh. The flat @c cuda_allocator exposes @c std::allocator's call surface
- *  with the stream bound at construction; the @c cuda_reservable_allocator is the flat storage
+ *  @c vram_nvidia_device.cuh. The flat @c a_cuda_allocator exposes @c std::allocator's call surface
+ *  with the stream bound at construction; the @c a_cuda_reservable_allocator is the flat storage
  *  backend, a reserve-once / commit-on-demand range whose base survives growth. Nothing models
  *  both.
  *
@@ -70,10 +70,6 @@ using cuda_stream_handle_t = struct cuda_stream_opaque_t*;
 using cuda_event_handle_t = struct cuda_event_opaque_t*;
 using cuda_module_handle_t = struct cuda_module_opaque_t*;
 using cuda_function_handle_t = struct cuda_function_opaque_t*;
-
-/** @c CU_STREAM_PER_THREAD, the calling thread's default stream on the current context, which no
- *  one creates or destroys. */
-inline cuda_stream_handle_t const cuda_stream_per_thread_k = reinterpret_cast<cuda_stream_handle_t>(2);
 
 /** The @c CUdevice_attribute values USearch queries. */
 enum cuda_device_attribute_t : int {
@@ -174,10 +170,11 @@ struct alignas(64) cuda_tensor_map_t {
 /** The @c CUtensorMapDataType USearch counts rows in, @c CU_TENSOR_MAP_DATA_TYPE_UINT64. */
 inline constexpr int cuda_tensor_map_u64_k = 4;
 
-/** The flags USearch passes: @c CU_EVENT_BLOCKING_SYNC, @c CU_EVENT_DISABLE_TIMING,
- *  @c CU_MEMHOSTALLOC_PORTABLE, which @c CU_MEMHOSTREGISTER_PORTABLE equals,
- *  @c CU_MEMHOSTREGISTER_READ_ONLY, @c CU_MEM_ATTACH_GLOBAL and
+/** The flags USearch passes: @c CU_STREAM_NON_BLOCKING, @c CU_EVENT_BLOCKING_SYNC,
+ *  @c CU_EVENT_DISABLE_TIMING, @c CU_MEMHOSTALLOC_PORTABLE, which @c CU_MEMHOSTREGISTER_PORTABLE
+ *  equals, @c CU_MEMHOSTREGISTER_READ_ONLY, @c CU_MEM_ATTACH_GLOBAL and
  *  @c CU_MEM_ALLOC_GRANULARITY_MINIMUM. */
+inline constexpr unsigned cuda_stream_non_blocking_k = 1;
 inline constexpr unsigned cuda_event_blocking_sync_k = 1;
 inline constexpr unsigned cuda_event_disable_timing_k = 2;
 inline constexpr unsigned cuda_host_portable_k = 1;
@@ -297,6 +294,8 @@ struct cuda_api_t {
     cuda_result_t (*fill)(cuda_device_address_t, unsigned char, std::size_t) = nullptr;
     cuda_result_t (*fill_async)(cuda_device_address_t, unsigned char, std::size_t, cuda_stream_handle_t) = nullptr;
     cuda_result_t (*fill_words_async)(cuda_device_address_t, unsigned, std::size_t, cuda_stream_handle_t) = nullptr;
+    cuda_result_t (*stream_create)(cuda_stream_handle_t*, unsigned) = nullptr;
+    cuda_result_t (*stream_destroy)(cuda_stream_handle_t) = nullptr;
     cuda_result_t (*stream_synchronize)(cuda_stream_handle_t) = nullptr;
     cuda_result_t (*stream_query)(cuda_stream_handle_t) = nullptr;
     cuda_result_t (*pointer_attribute)(void*, int, cuda_device_address_t) = nullptr;
@@ -374,6 +373,8 @@ struct cuda_api_t {
             library.resolve("cuMemcpy2DAsync_v2", api.copy_2d_async) && library.resolve("cuMemsetD8_v2", api.fill) &&
             library.resolve("cuMemsetD8Async", api.fill_async) &&
             library.resolve("cuMemsetD32Async", api.fill_words_async) &&
+            library.resolve("cuStreamCreate", api.stream_create) &&
+            library.resolve("cuStreamDestroy_v2", api.stream_destroy) &&
             library.resolve("cuStreamSynchronize", api.stream_synchronize) &&
             library.resolve("cuStreamQuery", api.stream_query) &&
             library.resolve("cuPointerGetAttribute", api.pointer_attribute) &&
@@ -485,46 +486,6 @@ inline cuda_result_t cuda_fill_async(cuda_api_t const& api, void* destination, u
     return api ? api.fill_async(cuda_address(destination), value, bytes, stream) : cuda_error_not_initialized_k;
 }
 
-/**
- *  @brief GPU generations, one compile target each, named like NumKong's GPU tiers and numbered on
- *      the @c __CUDA_ARCH__ scale, so tiers order against each other.
- *
- *  NVCC compiles three kinds of target, and none of them runs on a GPU older than it names. A plain
- *  one, like @c 80 or @c 89, runs on its own compute capability and every later one of the same
- *  major - an 8.0 cubin runs on 8.6 and 8.9 - and the PTX it embeds is JIT-compiled for any newer
- *  GPU, which makes it the only forward-compatible kind. An @c a target, like @c 90a, adds what
- *  only that exact part keeps, like @c wgmma, so its cubin runs on 9.0 alone and its PTX nowhere
- *  else. An @c f target, from CUDA 12.9 and compute capability 10 on, adds what a whole family
- *  shares: @c 100f runs on 10.0 and 10.3, @c 120f on 12.0 and 12.1, and neither on any other
- *  family. A GPU newer than the newest tier therefore runs the Ampere unit's PTX until a tier of
- *  its own finishes.
- */
-enum cuda_arch_t : int {
-
-    /** @c 80, the floor - A100, A10 & RTX 30: @c dp4a, packed-half & bf16x2 fma, @c cp.async. */
-    cuda_arch_ampere_k = 800,
-
-    /** @c 89 - L4, L40S & RTX 40: the fp8 conversions and FP8 @c mma.sync. */
-    cuda_arch_ada_k = 890,
-
-    /** @c 90a - H100 & H200: TMA, thread-block clusters, distributed shared memory, and
-     *  @c wgmma. */
-    cuda_arch_hopper_k = 900,
-
-    /** @c 100f - B200, B300 & GB300: mixed-precision @c fma.f32.f16 & @c fma.f32.bf16, 256-bit
-     *  loads, TMA @c gather4, the fp6 & fp4 conversions, and @c tcgen05. */
-    cuda_arch_blackwell_k = 1000,
-
-    /** @c 120f - RTX 50, RTX PRO 6000 & DGX Spark: Blackwell's multiply-adds & conversions, without
-     *  @c tcgen05. */
-    cuda_arch_blackwellrtx_k = 1200,
-};
-
-/** Compute capability @p major. @p minor on the @c cuda_arch_t scale, as the driver reports it. */
-constexpr cuda_arch_t cuda_arch_of(u32_t major, u32_t minor) noexcept {
-    return static_cast<cuda_arch_t>(major * 100 + minor * 10);
-}
-
 /** One GPU's hardware specification - the facts runtime dispatch consults; hardware only,
  *  never derived policy. */
 struct cuda_device_specs_t {
@@ -556,9 +517,6 @@ struct cuda_device_specs_t {
     /** Shared memory the driver keeps from every resident block beside what it asks for. */
     std::size_t reserved_shared_memory_per_block_bytes = 0;
 
-    /** This device's generation on the @c cuda_arch_t scale - the kit chains' runtime ceiling. */
-    cuda_arch_t arch() const noexcept { return cuda_arch_of(compute_major, compute_minor); }
-
     /** Bytes one block keeps to itself while it holds a whole multiprocessor: the widest grant
      *  within the multiprocessor's share, less the driver's reserve. A device tile is sized by it,
      *  as a CPU tile is by a core's cache. */
@@ -569,10 +527,10 @@ struct cuda_device_specs_t {
     }
 
     /**
-     *  Queries the driver for @p ordinal's specification; meaningful only on @c success_k.
+     *  @brief Queries the driver for @p ordinal's specification; meaningful only on @c success_k.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p ordinal is past the device listing.
+     *  - @c device_k The @p ordinal is past the device listing.
      */
     static expected<cuda_device_specs_t> query(cuda_api_t const& api, int ordinal) noexcept {
         int device = 0;
@@ -594,13 +552,13 @@ struct cuda_device_specs_t {
             api.get_device_attribute(&reserved_shared_memory_per_block,
                                      cuda_attribute_reserved_shared_memory_per_block_k, device) != cuda_success_k ||
             api.get_device_memory(&specs.vram_bytes, device) != cuda_success_k)
-            return {{ordinal}, status_t::device_error_k};
+            return {{ordinal}, status_code_t::device_k};
         specs.multiprocessor_count = static_cast<u32_t>(multiprocessors);
         specs.warp_lanes = static_cast<u32_t>(warp_lanes);
         specs.shared_memory_per_block_bytes = static_cast<std::size_t>(shared_memory_per_block);
         specs.shared_memory_per_multiprocessor_bytes = static_cast<std::size_t>(shared_memory_per_multiprocessor);
         specs.reserved_shared_memory_per_block_bytes = static_cast<std::size_t>(reserved_shared_memory_per_block);
-        return {specs, status_t::success_k};
+        return {specs, status_code_t::success_k};
     }
 };
 
@@ -621,7 +579,7 @@ enum class cuda_address_space_t : u32_t {
 /** The device analog of @c std::allocator, with the ordering stream and the target device
  *  bound at construction; @c address_space_k fixes host visibility. */
 template <typename allocator_>
-concept cuda_allocator = requires(allocator_ allocator, typename allocator_::value_type* pointer, std::size_t count) {
+concept a_cuda_allocator = requires(allocator_ allocator, typename allocator_::value_type* pointer, std::size_t count) {
     typename allocator_::value_type;
     { allocator_::address_space_k } -> std::convertible_to<cuda_address_space_t>;
     { allocator.allocate(count) } -> std::same_as<typename allocator_::value_type*>;
@@ -632,9 +590,9 @@ concept cuda_allocator = requires(allocator_ allocator, typename allocator_::val
 };
 
 /** The flat storage backend contract: a reserve-once / commit-on-demand address range whose base
- *  never moves. Not a refinement of @c cuda_allocator, since flat storage never frees mid-life. */
+ *  never moves. Not a refinement of @c a_cuda_allocator, as flat storage never frees mid-life. */
 template <typename allocator_>
-concept cuda_reservable_allocator = requires(allocator_ allocator, std::size_t bytes) {
+concept a_cuda_reservable_allocator = requires(allocator_ allocator, std::size_t bytes) {
     typename allocator_::value_type;
     { allocator_::address_space_k } -> std::convertible_to<cuda_address_space_t>;
     { allocator.reserve_range(bytes) } -> std::same_as<status_t>;
@@ -657,10 +615,6 @@ struct cuda_virtual_memory_allocator {
     struct rebind {
         using other = cuda_virtual_memory_allocator<other_>;
     };
-
-    /** Largest physical slab, rounded to the driver's granularity at reservation; smaller ones
-     *  double up to it, so a sparse shard maps one granularity, not one full slab per column. */
-    inline static constexpr std::size_t preferred_slab_bytes_k = 128u << 20;
 
     cuda_api_t const* api_ = nullptr;
     cuda_device_address_t base_ = 0;
@@ -702,16 +656,16 @@ struct cuda_virtual_memory_allocator {
      *  construction - no physical memory yet, so the ceiling costs nothing and should be
      *  generous. */
     status_t reserve_range(std::size_t virtual_address_bytes) noexcept {
-        if (!api_ || !*api_) return status_t::device_error_k;
+        if (!api_ || !*api_) return status_code_t::device_k;
         cuda_api_t const& api = *api_;
         cuda_allocation_properties_t properties = allocation_properties_(device_);
         if (api.memory_granularity(&granularity_, &properties, cuda_granularity_minimum_k) != cuda_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         slab_bytes_ = max_of(granularity_, preferred_slab_bytes_k / granularity_ * granularity_);
         virtual_address_bytes_ = fu::round_up_to_multiple(virtual_address_bytes, slab_bytes_);
         if (api.memory_address_reserve(&base_, virtual_address_bytes_, 0, 0, 0) != cuda_success_k)
-            return status_t::bad_alloc_k;
-        return status_t::success_k;
+            return status_code_t::out_of_memory_k;
+        return status_code_t::success_k;
     }
 
     /** Maps every slab for those of @p devices that can reach the owner too, so their kernels and
@@ -731,21 +685,21 @@ struct cuda_virtual_memory_allocator {
      *  - @c config_mismatch_k One of @p devices cannot reach the owner; nothing is granted.
      */
     status_t grant(std::bitset<gpu_devices_capacity_k> devices) noexcept {
-        if (!api_ || !*api_) return status_t::device_error_k;
+        if (!api_ || !*api_) return status_code_t::device_k;
         cuda_api_t const& api = *api_;
         devices[static_cast<std::size_t>(device_)] = false;
-        if (reachable_(devices) != devices) return status_t::config_mismatch_k;
+        if (reachable_(devices) != devices) return status_code_t::config_mismatch_k;
         std::bitset<gpu_devices_capacity_k> const granted = peers_ | devices;
-        if (granted == peers_) return status_t::success_k;
+        if (granted == peers_) return status_code_t::success_k;
         cuda_access_descriptor_t access[gpu_devices_capacity_k];
         std::size_t const readers = access_of_(granted, access);
         for (std::size_t offset = 0, slab = 0; offset != mapped_bytes_; offset += slab) {
             slab = min_of(slab_bytes_, max_of(granularity_, offset));
             if (api.memory_set_access(base_ + offset, slab, access, readers) != cuda_success_k)
-                return status_t::device_error_k;
+                return status_code_t::device_k;
         }
         peers_ = granted;
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /**
@@ -758,7 +712,7 @@ struct cuda_virtual_memory_allocator {
      *  - @c overflow_k The @p bytes pass the reserved range.
      */
     status_t commit(std::size_t bytes) noexcept {
-        if (bytes > virtual_address_bytes_) return status_t::overflow_k;
+        if (bytes > virtual_address_bytes_) return status_code_t::overflow_k;
         // A reservation exists only once `reserve_range` found the driver, so the table is complete
         // here.
         cuda_api_t const& api = *api_;
@@ -768,14 +722,15 @@ struct cuda_virtual_memory_allocator {
         while (mapped_bytes_ < bytes) {
             unsigned long long handle = 0;
             std::size_t const slab = min_of(slab_bytes_, max_of(granularity_, mapped_bytes_));
-            if (api.memory_create(&handle, slab, &properties, 0) != cuda_success_k) return status_t::bad_alloc_k;
+            if (api.memory_create(&handle, slab, &properties, 0) != cuda_success_k)
+                return status_code_t::out_of_memory_k;
             bool const mapped = api.memory_map(base_ + mapped_bytes_, slab, 0, handle, 0) == cuda_success_k &&
                                 api.memory_set_access(base_ + mapped_bytes_, slab, access, readers) == cuda_success_k;
             api.memory_release(handle);
-            if (!mapped) return status_t::device_error_k;
+            if (!mapped) return status_code_t::device_k;
             fu::standard_atomic_ref<std::size_t>(mapped_bytes_).store(mapped_bytes_ + slab, std::memory_order_release);
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     value_type* base() const noexcept { return reinterpret_cast<value_type*>(static_cast<std::uintptr_t>(base_)); }
@@ -867,15 +822,15 @@ struct cuda_managed_allocator {
     status_t reserve_range(std::size_t virtual_address_bytes) noexcept {
         virtual_address_bytes_ = virtual_address_bytes;
         cuda_device_address_t base = 0;
-        if (!api_ || !*api_) return status_t::bad_alloc_k;
+        if (!api_ || !*api_) return status_code_t::out_of_memory_k;
         cuda_api_t const& api = *api_;
         if (api.allocate_managed(&base, virtual_address_bytes, cuda_attach_global_k) != cuda_success_k)
-            return status_t::bad_alloc_k;
+            return status_code_t::out_of_memory_k;
         base_ = reinterpret_cast<value_type*>(static_cast<std::uintptr_t>(base));
         api.memory_advise(base, virtual_address_bytes, cuda_advise_preferred_location_k,
                           {cuda_memory_location_t::device_k, device_});
         api.memory_advise(base, virtual_address_bytes, cuda_advise_accessed_by_k, {cuda_memory_location_t::host_k, 0});
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /**
@@ -885,15 +840,15 @@ struct cuda_managed_allocator {
      *  - @c overflow_k The @p bytes pass the reserved range.
      */
     status_t commit(std::size_t bytes) noexcept {
-        if (bytes > virtual_address_bytes_) return status_t::overflow_k;
-        if (bytes <= committed_bytes_) return status_t::success_k;
+        if (bytes > virtual_address_bytes_) return status_code_t::overflow_k;
+        if (bytes <= committed_bytes_) return status_code_t::success_k;
         // Managed pages arrive unzeroed, unlike slabs; zeroing the fresh range also commits its
         // residency.
         if (api_->fill(cuda_address(reinterpret_cast<byte_t*>(base_) + committed_bytes_), 0,
                        bytes - committed_bytes_) != cuda_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         fu::standard_atomic_ref<std::size_t>(committed_bytes_).store(bytes, std::memory_order_release);
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     value_type* base() const noexcept { return base_; }
@@ -931,6 +886,11 @@ struct cuda_device_allocator {
     struct rebind {
         using other = cuda_device_allocator<other_>;
     };
+
+    /** A block returns to the pool on the stream that ordered it, so the allocator follows it. */
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::false_type;
 
     cuda_device_allocator() noexcept = default;
 
@@ -974,6 +934,12 @@ struct cuda_device_allocator {
     /** The fatbins loaded on the stream it rides, which a context launches through. */
     cuda_kernel_tables_t* kernel_tables() const noexcept { return kernel_tables_; }
 
+    /** Whether both free onto one stream of one device. */
+    template <typename other_>
+    bool operator==(cuda_device_allocator<other_> const& other) const noexcept {
+        return api_ == other.api_ && stream_ == other.stream_ && device_ == other.device_;
+    }
+
   private:
     template <typename>
     friend struct cuda_device_allocator;
@@ -1006,6 +972,11 @@ struct cuda_arena_allocator {
     struct rebind {
         using other = cuda_arena_allocator<other_>;
     };
+
+    /** Bound to its run by reference, so a container never trades it for another run's. */
+    using propagate_on_container_move_assignment = std::false_type;
+    using propagate_on_container_swap = std::false_type;
+    using is_always_equal = std::false_type;
 
     /** Carves from @p arena on the executor's @p stream, which names the device. */
     template <typename stream_type_>
@@ -1040,7 +1011,10 @@ struct cuda_arena_allocator {
 
     /** The run every rebound copy shares. */
     arena_t& arena() const noexcept { return arena_; }
-    bool operator==(cuda_arena_allocator const& other) const noexcept { return &arena_ == &other.arena_; }
+    template <typename other_>
+    bool operator==(cuda_arena_allocator<other_> const& other) const noexcept {
+        return &arena_ == &other.arena();
+    }
 
   private:
     arena_t& arena_;
@@ -1066,6 +1040,11 @@ struct cuda_pinned_allocator {
     struct rebind {
         using other = cuda_pinned_allocator<other_>;
     };
+
+    /** Pages unpin where they were pinned and return to their domain, so the allocator follows. */
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::false_type;
 
     cuda_pinned_allocator() noexcept = default;
 
@@ -1109,10 +1088,10 @@ struct cuda_pinned_allocator {
     /** Page-locks @p bytes the caller owns, like a read-only file mapping, so copies from them
      *  run as DMA; @c unpin releases them before they unmap. */
     static status_t pin(cuda_api_t const& api, bytes_view_t bytes) noexcept {
-        if (bytes.empty()) return status_t::success_k;
+        if (bytes.empty()) return status_code_t::success_k;
         unsigned const flags = cuda_host_portable_k | cuda_host_read_only_k;
         bool const pinned = api && api.register_host(bytes.data(), bytes.size(), flags) == cuda_success_k;
-        return pinned ? status_t::success_k : status_t::device_error_k;
+        return pinned ? status_code_t::success_k : status_code_t::device_k;
     }
     static void unpin(cuda_api_t const& api, bytes_view_t bytes) noexcept {
         if (!bytes.empty()) api.unregister_host(bytes.data());
@@ -1121,6 +1100,12 @@ struct cuda_pinned_allocator {
     cuda_stream_handle_t stream() const noexcept { return stream_; }
     int device() const noexcept { return device_; }
     cuda_api_t const& api() const noexcept { return *api_; }
+
+    /** Whether both unpin beside one device and release to one memory domain. */
+    template <typename other_>
+    bool operator==(cuda_pinned_allocator<other_> const& other) const noexcept {
+        return api_ == other.api_ && device_ == other.device_ && memory_domain_ == other.memory_domain_;
+    }
 
   private:
     template <typename>
@@ -1203,10 +1188,10 @@ struct linux_cufile_file_t {
         std::ptrdiff_t const read_bytes = api_->read(handle_, base, asked, static_cast<std::int64_t>(offset - lead),
                                                      static_cast<std::int64_t>(into));
         // A file ending inside its last block lands short of that block, past every byte asked.
-        if (read_bytes < 0 || static_cast<std::size_t>(read_bytes) < ending) return {{}, status_t::io_k};
+        if (read_bytes < 0 || static_cast<std::size_t>(read_bytes) < ending) return {{}, status_code_t::io_k};
         bytes_view_t const staged {base + into + lead, bytes};
         into += asked;
-        return {staged, status_t::success_k};
+        return {staged, status_code_t::success_k};
     }
 
   private:
@@ -1262,10 +1247,6 @@ struct cuda_pinned_slots_t {
      *  spare. */
     inline static constexpr std::size_t slot_bytes_k = 128;
 
-    /** Slots the first pin holds, more than the shards one device usually serves; past them the
-     *  run pins twice as many. */
-    inline static constexpr std::size_t slots_per_pin_k = 64;
-
     /** Pins its slots through @p api beside device @p device. */
     cuda_pinned_slots_t(cuda_api_t const& api, int device) noexcept : slots_ {cuda_pinned_allocator_t {api, device}} {}
 
@@ -1293,6 +1274,47 @@ struct cuda_pinned_slots_t {
     fu::spin_mutex_t guard_;
 };
 
+/** One device's ordering identity: a non-blocking stream an executor opens with itself and drains
+ *  and destroys when it dies, or the device's null legacy stream, which owns nothing. */
+struct cuda_stream_t {
+
+    /**
+     *  @brief Opens a non-blocking stream in the current context, owned from now on.
+     *
+     *  @par Statuses:
+     *  - @c device_k The driver refused the stream.
+     */
+    static expected<cuda_stream_t> open(cuda_api_t const& api) noexcept {
+        cuda_stream_t stream;
+        stream.api_ = &api;
+        if (!api || api.stream_create(&stream.handle_, cuda_stream_non_blocking_k) != cuda_success_k)
+            return {std::move(stream), {status_code_t::device_k, "Driver refused a stream"}};
+        return {std::move(stream), status_code_t::success_k};
+    }
+
+    /** The null legacy stream of the current context, which nobody creates or destroys, for a call
+     *  without an executor. */
+    static cuda_stream_t legacy(cuda_api_t const& api) noexcept {
+        cuda_stream_t stream;
+        stream.api_ = &api;
+        return stream;
+    }
+
+    cuda_stream_t() noexcept = default;
+    cuda_stream_t(cuda_stream_t&& other) noexcept : api_(other.api_), handle_(std::exchange(other.handle_, nullptr)) {}
+    cuda_stream_t(cuda_stream_t const&) = delete;
+    cuda_stream_t& operator=(cuda_stream_t const&) = delete;
+    ~cuda_stream_t() noexcept {
+        if (handle_) api_->stream_synchronize(handle_), api_->stream_destroy(handle_);
+    }
+
+    operator cuda_stream_handle_t() const noexcept { return handle_; }
+
+  private:
+    cuda_api_t const* api_ = nullptr;
+    cuda_stream_handle_t handle_ = nullptr;
+};
+
 /** Owned event, born in the current context, marking a point on a stream that the host polls or
  *  awaits; it blocks on sync, so a drain sleeps instead of spinning a core. Destruction never
  *  waits. */
@@ -1318,36 +1340,36 @@ struct cuda_event_t {
      *      then await in order.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t record(cuda_stream_handle_t stream) noexcept {
-        return handle_ && api_->event_record(handle_, stream) == cuda_success_k ? status_t::success_k
-                                                                                : status_t::device_error_k;
+        return handle_ && api_->event_record(handle_, stream) == cuda_success_k ? status_code_t::success_k
+                                                                                : status_code_t::device_k;
     }
 
     /**
-     *  Polls the recorded work without blocking; nothing recorded has nothing to run.
+     *  @brief Polls the recorded work without blocking; nothing recorded has nothing to run.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t finished() const noexcept {
-        if (!handle_) return status_t::device_error_k;
+        if (!handle_) return status_code_t::device_k;
         cuda_result_t const queried = api_->event_query(handle_);
-        return queried == cuda_success_k           ? status_t::success_k
-               : queried == cuda_error_not_ready_k ? status_t::deferred_k
-                                                   : status_t::device_error_k;
+        return queried == cuda_success_k           ? status_code_t::success_k
+               : queried == cuda_error_not_ready_k ? status_code_t::deferred_k
+                                                   : status_code_t::device_k;
     }
 
     /**
-     *  Sleeps until the recorded work finishes and answers whether the device finished it.
+     *  @brief Sleeps until the recorded work finishes and answers whether the device finished it.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t wait() noexcept {
-        return handle_ && api_->event_synchronize(handle_) == cuda_success_k ? status_t::success_k
-                                                                             : status_t::device_error_k;
+        return handle_ && api_->event_synchronize(handle_) == cuda_success_k ? status_code_t::success_k
+                                                                             : status_code_t::device_k;
     }
 
   private:
@@ -1386,14 +1408,14 @@ struct cuda_device_arena_t {
     status_t upload(void* destination, void const* source, std::size_t bytes) noexcept {
         return cuda_set_device(*api_, device_) == cuda_success_k &&
                        cuda_copy_async(*api_, destination, source, bytes, stream_) == cuda_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
+                   ? status_code_t::success_k
+                   : status_code_t::device_k;
     }
 
     /** Waits once for every upload queued so far - the end of the call holding the arena -
      *  sleeping on the stream's event. */
     status_t wait() noexcept {
-        if (cuda_set_device(*api_, device_) != cuda_success_k) return status_t::device_error_k;
+        if (cuda_set_device(*api_, device_) != cuda_success_k) return status_code_t::device_k;
         if (status_t const recorded = event_->record(stream_); failed(recorded)) return recorded;
         return event_->wait();
     }
@@ -1446,12 +1468,12 @@ struct cuda_module_t {
     }
 
     /**
-     *  Loads @p fatbin onto device @p device through @p api, binding it first, since a module
-     *  loads into the current context; the driver picks the cubin matching the device, or
-     *  JIT-compiles its PTX.
+     *  @brief Loads @p fatbin onto device @p device through @p api, binding it first, since a
+     *      module loads into the current context; the driver picks the cubin matching the device,
+     *      or JIT-compiles its PTX.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p fatbin is empty.
+     *  - @c device_k The @p fatbin is empty.
      */
     static expected<cuda_module_t> load(cuda_api_t const& api, int device, bytes_view_t fatbin) noexcept {
         cuda_module_t module;
@@ -1459,8 +1481,8 @@ struct cuda_module_t {
         module.device_ = device;
         if (fatbin.empty() || cuda_set_device(api, device) != cuda_success_k ||
             api.module_load_data(&module.handle_, fatbin.data()) != cuda_success_k)
-            return {{}, status_t::device_error_k};
-        return {std::move(module), status_t::success_k};
+            return {{}, status_code_t::device_k};
+        return {std::move(module), status_code_t::success_k};
     }
 
     /** The driver table the fatbin was loaded through, which launches of its kernels go through. */
@@ -1493,14 +1515,14 @@ struct cuda_kernel_table_t {
      *      not require to be there.
      *
      *  @par Statuses:
-     *  - @c device_error_k The fatbin is empty or lacks a required kernel, or the driver would
+     *  - @c device_k The fatbin is empty or lacks a required kernel, or the driver would
      *    not load it.
      */
     template <typename speller_type_>
     status_t load(cuda_api_t const& api, int on_device, bytes_view_t bytes, speller_type_ const& speller) noexcept {
         auto [loaded, status] = cuda_module_t::load(api, on_device, bytes);
         if (failed(status)) return status;
-        if (failed(functions.resize(speller.count()))) return status_t::bad_alloc_k;
+        if (failed(functions.resize(speller.count()))) return status_code_t::out_of_memory_k;
         fatbin = bytes;
         device = on_device;
         module = std::move(loaded);
@@ -1508,9 +1530,9 @@ struct cuda_kernel_table_t {
         for (std::size_t position = 0; position != functions.size(); ++position) {
             speller.spell(symbol, position);
             functions[position] = module.function(symbol.text);
-            if (!functions[position] && speller.required(position)) return status_t::device_error_k;
+            if (!functions[position] && speller.required(position)) return status_code_t::device_k;
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 };
 
@@ -1522,19 +1544,19 @@ struct cuda_kernel_tables_t {
      *  @brief The table of @p fatbin on @p device, loaded through @p speller at the first ask.
      *
      *  @par Statuses:
-     *  - @c bad_alloc_k The table could not be allocated.
-     *  - @c device_error_k The fatbin would not load, or lacks a required kernel.
+     *  - @c out_of_memory_k The table could not be allocated.
+     *  - @c device_k The fatbin would not load, or lacks a required kernel.
      */
     template <typename speller_type_>
     expected<cuda_kernel_table_t const*> table_of(cuda_api_t const& api, int device, bytes_view_t fatbin,
                                                   speller_type_ const& speller) noexcept {
         for (std::unique_ptr<cuda_kernel_table_t> const& table : tables_)
-            if (table->fatbin.data() == fatbin.data()) return {table.get(), status_t::success_k};
+            if (table->fatbin.data() == fatbin.data()) return {table.get(), status_code_t::success_k};
         std::unique_ptr<cuda_kernel_table_t> table {new (std::nothrow) cuda_kernel_table_t};
-        if (!table) return {nullptr, status_t::bad_alloc_k};
+        if (!table) return {nullptr, status_code_t::out_of_memory_k};
         if (status_t const loaded = table->load(api, device, fatbin, speller); failed(loaded)) return {nullptr, loaded};
-        if (failed(tables_.push_back(std::move(table)))) return {nullptr, status_t::bad_alloc_k};
-        return {tables_.back().get(), status_t::success_k};
+        if (failed(tables_.push_back(std::move(table)))) return {nullptr, status_code_t::out_of_memory_k};
+        return {tables_.back().get(), status_code_t::success_k};
     }
 
   private:
@@ -1578,14 +1600,16 @@ inline cuda_rows_map_t cuda_encode_rows_map(cuda_api_t const& api, void* first_r
 enum class cuda_overlap_t : bool { serialized_k, overlapping_k };
 
 /**
- *  Launches @p function over @p blocks of @p threads on @p stream - the only launch path - passing
- *  each argument by address, as the driver takes them, so each must already be the kernel's own
- *  type, raising the kernel's dynamic-shared ceiling first when @p shared_bytes outgrows the window
- *  the kernel grants. With @p overlapping the kernel may start while its predecessor on @p stream
- *  drains, which only a kernel waiting on that predecessor at entry may ask for.
+ *  @brief Launches @p function over @p blocks of @p threads on @p stream - the only launch path -
+ *      passing each argument by address, as the driver takes them.
+ *
+ *  Each argument must already be the kernel's own type. The kernel's dynamic-shared ceiling rises
+ *  first when @p shared_bytes outgrows the window the kernel grants. With @p overlapping the kernel
+ *  may start while its predecessor on @p stream drains, which only a kernel waiting on that
+ *  predecessor at entry may ask for.
  *
  *  @par Statuses:
- *  - @c device_error_k The @p function is null, or the launch refuses a bad configuration or too
+ *  - @c device_k The @p function is null, or the launch refuses a bad configuration or too
  *    much shared memory.
  */
 template <typename... argument_types_>
@@ -1593,25 +1617,25 @@ status_t cuda_launch(cuda_api_t const& api, cuda_function_handle_t function, u32
                      u32_t shared_bytes, cuda_stream_handle_t stream, cuda_overlap_t overlapping,
                      argument_types_... arguments) noexcept {
     static_assert((std::is_trivially_copyable_v<argument_types_> && ...), "Kernels take their arguments by bytes");
-    if (!function) return status_t::device_error_k;
+    if (!function) return status_code_t::device_k;
     int granted_bytes = 0;
     if (shared_bytes &&
         api.function_get_attribute(&granted_bytes, cuda_function_dynamic_shared_bytes_k, function) != cuda_success_k)
-        return status_t::device_error_k;
+        return status_code_t::device_k;
     if (shared_bytes > static_cast<u32_t>(granted_bytes) &&
         api.function_set_attribute(function, cuda_function_dynamic_shared_bytes_k, static_cast<int>(shared_bytes)) !=
             cuda_success_k)
-        return status_t::device_error_k;
+        return status_code_t::device_k;
     void* addresses[] = {static_cast<void*>(&arguments)...};
     cuda_launch_attribute_t overlap {cuda_launch_programmatic_serialization_k, {1}};
     cuda_launch_config_t config;
     config.grid_x = blocks, config.block_x = threads, config.shared_bytes = shared_bytes, config.stream = stream;
     config.attributes = &overlap, config.attributes_count = overlapping == cuda_overlap_t::overlapping_k ? 1u : 0u;
-    return api.launch_kernel(&config, function, addresses, nullptr) == cuda_success_k ? status_t::success_k
-                                                                                      : status_t::device_error_k;
+    return api.launch_kernel(&config, function, addresses, nullptr) == cuda_success_k ? status_code_t::success_k
+                                                                                      : status_code_t::device_k;
 }
 
-static_assert(cuda_reservable_allocator<cuda_virtual_memory_allocator<byte_t>>);
+static_assert(a_cuda_reservable_allocator<cuda_virtual_memory_allocator<byte_t>>);
 
 /** Claim counters a traversal context keeps: three for each of the insert waves one fill zeroes
  *  ahead, so overlapping launches chain wave after wave with no fill between them. Waves double
@@ -1626,7 +1650,7 @@ inline constexpr u32_t cuda_claim_counters_k = 3 * (std::numeric_limits<u32_t>::
  *  call's own scratch, from a run its owner rewinds. Two contexts on one index share only the
  *  storage and the published counter, never scratch. Callers observe it through @c results,
  *  @ref spent, @ref missed and @ref matched, its scratch being the indexes' verbs' alone. */
-template <cuda_allocator allocator_type_ = cuda_device_allocator_t>
+template <a_cuda_allocator allocator_type_ = cuda_device_allocator_t>
 struct cuda_traversal_context {
     using allocator_t = allocator_type_;
     using kernel_table_t = cuda_kernel_table_t;
@@ -1688,13 +1712,13 @@ struct cuda_traversal_context {
      *
      *  @par Statuses:
      *  - @c uninitialized_k The context rides no executor stream.
-     *  - @c bad_alloc_k The table could not be allocated.
-     *  - @c device_error_k The fatbin would not load, or lacks a required kernel.
+     *  - @c out_of_memory_k The table could not be allocated.
+     *  - @c device_k The fatbin would not load, or lacks a required kernel.
      */
     template <typename speller_type_>
     expected<kernel_table_t const*> table_of(bytes_view_t fatbin, speller_type_ const& speller) const noexcept {
         cuda_kernel_tables_t* const tables = allocator_.kernel_tables();
-        if (!tables) return {nullptr, status_t::uninitialized_k};
+        if (!tables) return {nullptr, status_code_t::uninitialized_k};
         return tables->table_of(api(), device(), fatbin, speller);
     }
 
@@ -1709,7 +1733,7 @@ struct cuda_traversal_context {
      *  instead of spinning a core. Selects the context's device first, since an event records only
      *  in its own device's context. */
     status_t wait() noexcept {
-        if (cuda_set_device(api(), device()) != cuda_success_k) return status_t::device_error_k;
+        if (cuda_set_device(api(), device()) != cuda_success_k) return status_code_t::device_k;
         if (status_t const recorded = record(); failed(recorded)) return recorded;
         return event_.wait();
     }
@@ -1720,14 +1744,14 @@ struct cuda_traversal_context {
      *      read; the context's device must be current.
      *
      *  @par Statuses:
-     *  - @c device_error_k The context has no counters.
+     *  - @c device_k The context has no counters.
      */
     status_t record() noexcept {
         if (!host_counters_ ||
             cuda_copy_async(api(), &host_counters_->telemetry, telemetry_.get(), sizeof(vram_telemetry_block_t),
                             stream()) != cuda_success_k ||
             cuda_copy_async(api(), &host_counters_->missed, missed_.get(), sizeof(u32_t), stream()) != cuda_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         return event_.record(stream());
     }
 
@@ -1736,15 +1760,15 @@ struct cuda_traversal_context {
      *      host thread awaits whichever of several streams finishes first.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t finished() const noexcept { return event_.finished(); }
 
     /** Queues on this context's stream a wait for everything @p other recorded last, so work here
      *  follows work there without the host waiting; the two may sit on different devices. */
     status_t follow(cuda_traversal_context const& other) noexcept {
-        return api().stream_wait_event(stream(), other.event_, 0) == cuda_success_k ? status_t::success_k
-                                                                                    : status_t::device_error_k;
+        return api().stream_wait_event(stream(), other.event_, 0) == cuda_success_k ? status_code_t::success_k
+                                                                                    : status_code_t::device_k;
     }
 
     /** The telemetry of the last submission, zeroed when it was queued; read once it finished. */
@@ -1761,13 +1785,13 @@ struct cuda_traversal_context {
      *      twin @ref matched reads, behind everything queued here so far.
      *
      *  @par Statuses:
-     *  - @c device_error_k The context has no counters, or the copy refused.
+     *  - @c device_k The context has no counters, or the copy refused.
      */
     status_t copy_matched(std::size_t const* total) noexcept {
         return host_counters_ && cuda_copy_async(api(), &host_counters_->matched, total, sizeof(std::size_t),
                                                  stream()) == cuda_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
+                   ? status_code_t::success_k
+                   : status_code_t::device_k;
     }
 
     /** The word @ref copy_matched last copied, such as the matches a batch found; read once it
@@ -1850,13 +1874,13 @@ struct cuda_traversal_context {
         if (arena_bytes_ != before || epoch_floor_ + count > 0xFFFFFFFEull) {
             if (cuda_fill_async(api(), arena_.get(), 0, arena_bytes_, stream()) != cuda_success_k) {
                 arena_bytes_ = 0;
-                return {0, status_t::device_error_k};
+                return {0, status_code_t::device_k};
             }
             epoch_floor_ = 0;
         }
         u32_t const first = static_cast<u32_t>(epoch_floor_);
         epoch_floor_ += count;
-        return {first, status_t::success_k};
+        return {first, status_code_t::success_k};
     }
 
     /** Grow-only staging for one batch's device transport: an insert's padded vectors, or a
@@ -1875,10 +1899,19 @@ struct cuda_traversal_context {
     }
 };
 
-static_assert(cuda_reservable_allocator<cuda_managed_allocator<byte_t>>);
-static_assert(cuda_allocator<cuda_device_allocator_t>);
-static_assert(cuda_allocator<cuda_arena_allocator_t>);
-static_assert(cuda_allocator<cuda_pinned_allocator_t>);
+static_assert(a_cuda_reservable_allocator<cuda_managed_allocator<byte_t>>);
+static_assert(a_cuda_allocator<cuda_device_allocator_t>);
+static_assert(a_cuda_allocator<cuda_arena_allocator_t>);
+static_assert(a_cuda_allocator<cuda_pinned_allocator_t>);
+static_assert(std::allocator_traits<cuda_device_allocator_t>::propagate_on_container_move_assignment::value &&
+              std::allocator_traits<cuda_device_allocator_t>::propagate_on_container_swap::value &&
+              !std::allocator_traits<cuda_device_allocator_t>::is_always_equal::value);
+static_assert(std::allocator_traits<cuda_pinned_allocator_t>::propagate_on_container_move_assignment::value &&
+              std::allocator_traits<cuda_pinned_allocator_t>::propagate_on_container_swap::value &&
+              !std::allocator_traits<cuda_pinned_allocator_t>::is_always_equal::value);
+static_assert(!std::allocator_traits<cuda_arena_allocator_t>::propagate_on_container_move_assignment::value &&
+              !std::allocator_traits<cuda_arena_allocator_t>::propagate_on_container_swap::value &&
+              !std::is_move_assignable_v<cuda_arena_allocator_t>);
 
 /** The streams a bulk verb advances on and the scratch they walk with - one of each per device,
  *  which every shard there shares in order. Work is queued, never waited on, so one host thread
@@ -1888,9 +1921,6 @@ struct cuda_executor_t {
     /** Where a call names this executor, the C layer writes outputs to this arena. */
     using device_arena_t = cuda_device_arena_t;
     inline static constexpr gpu_vendor_t vendor_k = gpu_vendor_t::nvidia_k;
-
-    /** A stream the caller names for @ref spawn to order work on. */
-    using stream_handle_t = cuda_stream_handle_t;
 
     /** One device's run of scratch, carved and rewound between calls; it only grows, by
      *  @ref reserve, since relocation would be a host loop over device bytes. */
@@ -1921,10 +1951,9 @@ struct cuda_executor_t {
          *  their address as the stream moves. */
         std::unique_ptr<cuda_kernel_tables_t> kernel_tables;
 
-        /** The ordering identity every transfer and launch on this device rides: the device's
-         *  per-thread default stream, or a stream of the caller's, which the caller destroys
-         *  after freeing the executor. */
-        cuda_stream_handle_t handle = nullptr;
+        /** The ordering identity every transfer and launch on this device rides: the stream the
+         *  executor opened, or the device's null legacy stream for a call without an executor. */
+        cuda_stream_t handle;
 
         /** The point @ref wait and the C layer's arena record and sleep on, so a wait frees its
          *  core. */
@@ -1937,19 +1966,19 @@ struct cuda_executor_t {
          *  across calls with their buffers, events and pinned slots. */
         growing_buffer<traversal_context_t> contexts {global_allocator};
 
-        /** Orders on @p handle, a stream of @p device, through @p api, and binds the arena to it;
-         *  the event is born there too, so @p device must be current. */
-        stream_t(cuda_api_t const& api, int device, cuda_stream_handle_t handle) noexcept
+        /** Takes @p handle, a stream of @p device, through @p api, and binds the arena to it; the
+         *  event is born there too, so @p device must be current. */
+        stream_t(cuda_api_t const& api, int device, cuda_stream_t&& handle) noexcept
             : api(&api), device(device), pinned_slots(new (std::nothrow) cuda_pinned_slots_t {api, device}),
-              kernel_tables(new (std::nothrow) cuda_kernel_tables_t), handle(handle), event(api),
+              kernel_tables(new (std::nothrow) cuda_kernel_tables_t), handle(std::move(handle)), event(api),
               arena(cuda_device_allocator_t {*this}) {}
 
         /**
          *  @brief The table of @p fatbin on this device, loaded by @p speller at the first ask.
          *
          *  @par Statuses:
-         *  - @c bad_alloc_k The table could not be allocated.
-         *  - @c device_error_k The fatbin would not load, or lacks a required kernel.
+         *  - @c out_of_memory_k The table could not be allocated.
+         *  - @c device_k The fatbin would not load, or lacks a required kernel.
          */
         template <typename speller_type_>
         expected<cuda_kernel_table_t const*> table_of(bytes_view_t fatbin,
@@ -1965,17 +1994,17 @@ struct cuda_executor_t {
     cuda_executor_t& operator=(cuda_executor_t const&) = delete;
 
     /** Drains every stream, then frees each one's contexts and run with its device current, so the
-     *  runs, contexts and pinned slots die after the work on them; the streams themselves stay. */
+     *  runs, contexts and pinned slots die after the work on them, and its streams close last. */
     ~cuda_executor_t() noexcept {
         [[maybe_unused]] status_t const drained = wait();
         for (stream_t& opened : streams_)
-            if (cuda_set_device(*api_, opened.device) == cuda_success_k) opened.contexts.reset(), opened.arena.reset();
+            if (cuda_set_device(*opened.api, opened.device) == cuda_success_k)
+                opened.contexts.reset(), opened.arena.reset();
     }
 
     /** Exchanges the stream tables; @c held_ stays, since a move with a call in flight is
      *  misuse. */
     void swap(cuda_executor_t& other) noexcept {
-        std::swap(api_, other.api_);
         std::swap(streams_, other.streams_);
         std::swap(scratch_limit_, other.scratch_limit_);
         std::swap(cache_bytes_per_core_, other.cache_bytes_per_core_);
@@ -1988,20 +2017,19 @@ struct cuda_executor_t {
      *  - @c contended_k Another call holds the executor.
      */
     expected<claim_t> claim() noexcept {
-        if (!held_.lock_if_free()) return {{}, status_t::contended_k};
-        return {claim_t {held_, std::adopt_lock}, status_t::success_k};
+        if (!held_.lock_if_free()) return {{}, {status_code_t::contended_k, "Another call holds the executor"}};
+        return {claim_t {held_, std::adopt_lock}, status_code_t::success_k};
     }
 
     /**
-     *  @brief Builds the executor over @p streams, destroying none of the streams they order on.
+     *  @brief Takes over @p streams, each one's handle owned here from now on.
      *
      *  @par Statuses:
      *  - @c config_mismatch_k The @p streams are empty.
      */
     static expected<cuda_executor_t> acquire(growing_buffer<stream_t>&& streams) noexcept {
-        if (streams.empty()) return {{}, status_t::config_mismatch_k};
+        if (streams.empty()) return {{}, status_code_t::config_mismatch_k};
         cuda_executor_t executor;
-        executor.api_ = streams[0].api;
         // Queried once here; every round reads it from the executor afterwards.
         for (stream_t const& opened : streams) {
             auto const [specs, status] = cuda_device_specs_t::query(*opened.api, opened.device);
@@ -2012,7 +2040,7 @@ struct cuda_executor_t {
                                                  : bytes;
         }
         executor.streams_ = std::move(streams);
-        return {std::move(executor), status_t::success_k};
+        return {std::move(executor), status_code_t::success_k};
     }
 
     /** Bytes of shared memory a block keeps to itself on the smallest of this executor's devices,
@@ -2020,32 +2048,50 @@ struct cuda_executor_t {
     std::size_t cache_bytes_per_core() const noexcept { return cache_bytes_per_core_; }
 
     /**
-     *  @brief Orders work on @p streams through @p api, one per entry of @p devices, or on each
-     *      device's per-thread default stream when @p streams is empty.
-     *
-     *  Binds each device first, since its event is born on the current device, and creates and
-     *  destroys no stream; the runs never grow past @p scratch_limit bytes, zero for none.
+     *  @brief Opens one non-blocking stream per entry of @p devices through @p api, binding each
+     *      first, since a stream is born on the current device; their runs never grow past
+     *      @p scratch_limit bytes, zero for none.
      *
      *  @par Statuses:
-     *  - @c config_mismatch_k The @p devices are empty, or @p streams holds another count.
+     *  - @c config_mismatch_k The @p devices are empty.
+     *  - @c device_k A device or the driver refused its stream.
      */
     static expected<cuda_executor_t> spawn(cuda_api_t const& api, std::span<int const> devices,
-                                           std::size_t scratch_limit = 0,
-                                           std::span<cuda_stream_handle_t const> streams = {}) noexcept {
-        if (!streams.empty() && streams.size() != devices.size()) return {{}, status_t::config_mismatch_k};
+                                           std::size_t scratch_limit = 0) noexcept {
         growing_buffer<stream_t> bound {global_allocator};
-        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_t::bad_alloc_k};
-        for (std::size_t position = 0; position != devices.size(); ++position) {
-            int const device = devices[position];
-            if (cuda_set_device(api, device) != cuda_success_k) return {{}, status_t::device_error_k};
-            stream_t stream {api, device, streams.empty() ? cuda_stream_per_thread_k : streams[position]};
-            if (!stream.pinned_slots || !stream.kernel_tables) return {{}, status_t::bad_alloc_k};
-            if (!stream.event) return {{}, status_t::device_error_k};
-            bound.push_back_reserved(std::move(stream));
+        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_code_t::out_of_memory_k};
+        for (int const device : devices) {
+            if (cuda_set_device(api, device) != cuda_success_k)
+                return {{}, {status_code_t::device_k, "Device selection failed"}};
+            auto [opened, opened_status] = cuda_stream_t::open(api);
+            if (failed(opened_status)) return {{}, opened_status};
+            if (status_t const appended = bind_stream_(api, device, std::move(opened), bound); failed(appended))
+                return {{}, appended};
         }
         auto [executor, status] = acquire(std::move(bound));
         executor.scratch_limit_ = scratch_limit;
         return {std::move(executor), status};
+    }
+
+    /**
+     *  @brief Orders a call without an executor on the null legacy stream of every entry of
+     *      @p devices, opening no stream, so the call is final once its work drains.
+     *
+     *  @par Statuses:
+     *  - @c config_mismatch_k The @p devices are empty.
+     *  - @c device_k A device could not be bound.
+     */
+    static expected<cuda_executor_t> on_default_streams(cuda_api_t const& api, std::span<int const> devices) noexcept {
+        growing_buffer<stream_t> bound {global_allocator};
+        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_code_t::out_of_memory_k};
+        for (int const device : devices) {
+            if (cuda_set_device(api, device) != cuda_success_k)
+                return {{}, {status_code_t::device_k, "Device selection failed"}};
+            if (status_t const appended = bind_stream_(api, device, cuda_stream_t::legacy(api), bound);
+                failed(appended))
+                return {{}, appended};
+        }
+        return acquire(std::move(bound));
     }
 
     /**
@@ -2056,29 +2102,30 @@ struct cuda_executor_t {
      *
      *  @par Statuses:
      *  - @c uninitialized_k The executor has no streams.
-     *  - @c bad_alloc_k The @p bytes_per_stream pass the scratch ceiling, or a run or a context
+     *  - @c out_of_memory_k The @p bytes_per_stream pass the scratch ceiling, or a run or a context
      *    could not grow.
      */
     status_t reserve(std::size_t bytes_per_stream, std::size_t contexts_per_stream = 0) noexcept {
-        if (streams_.empty()) return status_t::uninitialized_k;
-        if (scratch_limit_ && bytes_per_stream > scratch_limit_) return status_t::bad_alloc_k;
+        if (streams_.empty()) return status_code_t::uninitialized_k;
+        if (scratch_limit_ && bytes_per_stream > scratch_limit_) return status_code_t::out_of_memory_k;
         for (stream_t& opened : streams_) {
-            // A per-thread default stream is the current device's, so its run grows with it bound.
-            if (cuda_set_device(*api_, opened.device) != cuda_success_k) return status_t::device_error_k;
+            // The null legacy stream is the current device's, so that device is set first.
+            if (cuda_set_device(*opened.api, opened.device) != cuda_success_k)
+                return {status_code_t::device_k, "Device selection failed"};
             opened.arena.clear();
             // A rewound run holds one chunk, its widest, which a wider call replaces whole.
             if (opened.arena.capacity() < bytes_per_stream) {
                 opened.arena.reset();
-                if (failed(opened.arena.reserve_exactly(bytes_per_stream))) return status_t::bad_alloc_k;
+                if (failed(opened.arena.reserve_exactly(bytes_per_stream))) return status_code_t::out_of_memory_k;
             }
             if (opened.contexts.size() >= contexts_per_stream) continue;
-            if (failed(opened.contexts.reserve_exactly(contexts_per_stream))) return status_t::bad_alloc_k;
+            if (failed(opened.contexts.reserve_exactly(contexts_per_stream))) return status_code_t::out_of_memory_k;
             while (opened.contexts.size() != contexts_per_stream) {
                 opened.contexts.push_back_reserved(traversal_context_t {cuda_arena_allocator_t {opened.arena, opened}});
-                if (!opened.contexts.back()) return status_t::bad_alloc_k;
+                if (!opened.contexts.back()) return status_code_t::out_of_memory_k;
             }
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** The contexts @ref reserve keeps on stream @p index, the ones its shards use in the order
@@ -2091,11 +2138,12 @@ struct cuda_executor_t {
      *  marking each stream with its device bound, then sleeping on each mark in turn. */
     status_t wait() noexcept {
         for (stream_t& opened : streams_)
-            if (cuda_set_device(*api_, opened.device) != cuda_success_k || failed(opened.event.record(opened.handle)))
-                return status_t::device_error_k;
+            if (cuda_set_device(*opened.api, opened.device) != cuda_success_k ||
+                failed(opened.event.record(opened.handle)))
+                return status_code_t::device_k;
         for (stream_t& opened : streams_)
             if (status_t const drained = opened.event.wait(); failed(drained)) return drained;
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** The stream at @p index, in the order the devices were named. */
@@ -2115,10 +2163,18 @@ struct cuda_executor_t {
     std::size_t size() const noexcept { return streams_.size(); }
 
     /** The driver table every stream here goes through. */
-    cuda_api_t const& api() const noexcept { return *api_; }
+    cuda_api_t const& api() const noexcept { return *streams_[0].api; }
 
   private:
-    cuda_api_t const* api_ = nullptr;
+    /** Appends @p handle to @p bound as the stream of @p device, which is current. */
+    static status_t bind_stream_(cuda_api_t const& api, int device, cuda_stream_t&& handle,
+                                 growing_buffer<stream_t>& bound) noexcept {
+        stream_t stream {api, device, std::move(handle)};
+        if (!stream.pinned_slots || !stream.kernel_tables) return status_code_t::out_of_memory_k;
+        if (!stream.event) return {status_code_t::device_k, "Driver refused a stream event"};
+        bound.push_back_reserved(std::move(stream));
+        return status_code_t::success_k;
+    }
 
     /** One stream per named entry, in the caller's order. */
     growing_buffer<stream_t> streams_ {global_allocator};
@@ -2151,10 +2207,10 @@ struct cuda_vendor_t {
     using traversal_context = cuda_traversal_context<allocator_type_>;
 
     /**
-     *  Makes the primary context of device @p ordinal current on the calling thread.
+     *  @brief Makes the primary context of device @p ordinal current on the calling thread.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p ordinal is past the device listing.
+     *  - @c device_k The @p ordinal is past the device listing.
      */
     static status_t select(api_t const& api, int ordinal) noexcept { return verdict_(cuda_set_device(api, ordinal)); }
 
@@ -2188,7 +2244,7 @@ struct cuda_vendor_t {
 
   private:
     static status_t verdict_(cuda_result_t result) noexcept {
-        return result == cuda_success_k ? status_t::success_k : status_t::device_error_k;
+        return result == cuda_success_k ? status_code_t::success_k : status_code_t::device_k;
     }
 };
 

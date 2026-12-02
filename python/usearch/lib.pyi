@@ -20,6 +20,7 @@ from _typeshed import structseq
 
 __all__: list[str] = [
     "Arena",
+    "Batch",
     "CPUClass",
     "CancelledError",
     "CapacityOverflowError",
@@ -61,6 +62,7 @@ __all__: list[str] = [
     "On",
     "OutOfMemoryError",
     "Phase",
+    "PredicateCost",
     "ReadOnlyError",
     "RefineReport",
     "RefineVerdict",
@@ -96,7 +98,7 @@ def version() -> str:
     ...
 
 def capabilities_compiled() -> str:
-    """The kernel families this build carries."""
+    """The kernel families this build holds."""
     ...
 
 def capabilities_available() -> str:
@@ -146,6 +148,7 @@ type _Tensor = Buffer | _ArrowArrayExporter | _ArrowStreamExporter
 type _KeyLike = Key | int | str | uuid.UUID | Buffer
 type _PathLike = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 type _Progress = Callable[[int, int], bool | None]
+type _Predicate = Callable[[Key], bool] | Batch
 
 class Status(IntEnum):
     """What a call finished with: `Error.status` and `Deferred.status`."""
@@ -287,13 +290,22 @@ class Phase(IntEnum):
     DONE = 11
     """The plan ended its round, and nothing more is pending."""
 
+class PredicateCost(IntEnum):
+    """How costly one predicate call is, which decides how many keys each call carries, valued as
+    `usearch_predicate_cost_t`."""
+
+    CHEAP = 0
+    """Asked as candidates arrive, a few keys a call, with nothing buffered."""
+    EXPENSIVE = 1
+    """Asked once per traversal round or scan run about every candidate it gathered."""
+
 class CPUClass(IntEnum):
     """The CPU families dispatch picks from; a placement may cap dispatch at one."""
 
     SERIAL = 1
     """The portable floor: no SIMD assumptions."""
     MONOVERSIONED = 2
-    """The one class of a monoversioned build, carrying every capability its floor implies."""
+    """The one class of a monoversioned build, holding every capability its floor implies."""
     INTEL_HASWELL = 3
     """Haswell-class x86: AVX2 and FMA, the 256-bit floor."""
     INTEL_SIERRA = 4
@@ -448,6 +460,32 @@ class Key:
     def __reduce__(self) -> tuple[type[Key], tuple[builtins.bytes]]: ...
 
 @final
+class Batch:
+    """A `predicate=` answering many keys per call, for handlers that pay per call.
+
+    `handler(keys, admissions)` reads a `(count, 16)` memoryview of key bytes and writes 1 into a
+    `(count,)` memoryview of admissions for every key it admits; both are valid only for the call.
+
+    Example:
+      >>> def even(keys, admissions):
+      ...     for row in range(len(admissions)):
+      ...         admissions[row] = keys[row, 15] % 2 == 0
+      >>> index.search(queries, 10, arena, predicate=usearch.Batch(even))
+    """
+
+    def __init__(
+        self,
+        handler: Callable[[memoryview, memoryview], object],
+        /,
+        *,
+        cost: PredicateCost = PredicateCost.EXPENSIVE,
+    ) -> None: ...
+    @property
+    def handler(self) -> Callable[[memoryview, memoryview], object]: ...
+    @property
+    def cost(self) -> PredicateCost: ...
+
+@final
 class Executor:
     """The workers a verb runs on, shared across indexes and named by `on` and `deferred`."""
 
@@ -466,7 +504,7 @@ class Executor:
 
     @classmethod
     def for_vram(cls, *, devices: Sequence[int] | None = None, gpu_class_ceiling: GPUClass | None = None) -> Executor:
-        """Opens one stream per device for a VRAM-resident index."""
+        """Opens one non-blocking stream per device for a VRAM-resident index, created and destroyed with it."""
         ...
 
     @classmethod
@@ -591,7 +629,7 @@ class DenseProducts(_ArrowOutput):
         ...
 
     def query(self, query: int, /) -> tuple[_ArenaBuffer, _ArenaBuffer]:
-        """The (keys, scores) of left row or query `query`, viewing the arena. Python-only."""
+        """The (keys, scores) of left row or query `query`, using the arena. Python-only."""
         ...
 
     def __len__(self) -> int: ...
@@ -665,7 +703,8 @@ class Deferred[AnswerT]:
         ...
 
     def __await__(self) -> Generator[Any, None, AnswerT]:
-        """Polls `status` between sleeps that double from 1 µs to 1 ms, suspending the task meanwhile."""
+        """Polls `status`, re-polling once per turn of the running loop through `loop.call_soon`
+        while it is deferred, so the task suspends and no thread blocks."""
         ...
 
     def __repr__(self) -> str: ...
@@ -918,7 +957,7 @@ class On[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -937,6 +976,7 @@ class On[IndexT]:
           predicate (callable, optional): Admits a Key when it returns truthy. Non-matching
             entries still route the traversal, so recall survives low selectivity. The
             callback re-enters Python, so it runs under the GIL and serializes the walk.
+            A `Batch` answers many keys per call instead.
           progress (callable, optional): Called with (completed, total) queries; returning
             False stops the batch and raises `CancelledError`, None continues.
           progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.
@@ -968,7 +1008,7 @@ class On[IndexT]:
         *,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -984,7 +1024,7 @@ class On[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1002,7 +1042,7 @@ class On[IndexT]:
         seconds: float = 0.0,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1072,7 +1112,7 @@ class On[IndexT]:
     ) -> DenseProducts:
         """Approximate sparse product of a matrix against the indexed vectors - the linear algebra
         sibling of `search`, reporting every pair the traversal scored rather than only the
-        nearest. Pairs arrive in traversal order rather than sorted, and carry no duplicates.
+        nearest. Pairs arrive in traversal order rather than sorted, and hold no duplicates.
         How many a walk scores is known only once it ends, so the pairs come back ragged.
 
         Args:
@@ -1126,7 +1166,7 @@ class On[IndexT]:
           queries (buffer): A (Q, dimensions) matrix; row `t * head_count + h` is head `h`
             of token `t`.
           values (buffer): An (N, dimensions) matrix of value rows, as wide as the keys and
-            stored in the index's quantization, borrowed until the call is final.
+            stored in the index's quantization, read until the call is final.
           row_of (callable): Called with each scored Key, answers its row of `values`. None, or
             a row outside them, refuses the call with `ShapeMismatchError`, as do values of
             another width or scalar type. It re-enters Python from the library's threads, so it
@@ -1171,7 +1211,7 @@ class On[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1199,6 +1239,7 @@ class On[IndexT]:
           dtype (Scalar, optional): Names the query scalar type when the buffer cannot.
           predicate (callable, optional): Admits a Key when it returns truthy, asked before any
             of its vectors are scored, so a rejected document never scores.
+            A `Batch` answers many keys per call instead.
           progress (callable, optional): Called with (completed, total) queries; returning
             False stops the batch and raises `CancelledError`, None continues.
           progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.
@@ -1456,10 +1497,9 @@ class On[IndexT]:
     def save_buffer(
         self: On[GeospatialIndex], arena: Arena, /, *, progress: _Progress | None = None, progress_steps: int = 0
     ) -> Monolith: ...
-    def cursor(self: On[DenseIndex], starts: Sequence[_KeyLike] | _Tensor | None = None) -> DenseCursor:
-        """Opens a walk over the stored entries that `DenseCursor.next` pulls in batches, from the
-        `starts` keys in their order when given, or across every entry as stored otherwise.
-        """
+    def next(self: On[DenseCursor], wanted: int, arena: Arena, /, *, links: bool = False) -> DenseBatch:
+        """The next batch of at most `wanted` entries the cursor walks to, in `arena`, blocking on
+        the receiver's executor."""
         ...
 
     def search_stream(
@@ -1498,7 +1538,7 @@ class On[IndexT]:
         relation: GeospatialRelation = ...,
         seconds: float = 0.0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1752,7 +1792,7 @@ class DeferredOn[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1771,6 +1811,7 @@ class DeferredOn[IndexT]:
           predicate (callable, optional): Admits a Key when it returns truthy. Non-matching
             entries still route the traversal, so recall survives low selectivity. The
             callback re-enters Python, so it runs under the GIL and serializes the walk.
+            A `Batch` answers many keys per call instead.
           progress (callable, optional): Called with (completed, total) queries; returning
             False stops the batch and raises `CancelledError`, None continues.
           progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.
@@ -1802,7 +1843,7 @@ class DeferredOn[IndexT]:
         *,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1818,7 +1859,7 @@ class DeferredOn[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1836,7 +1877,7 @@ class DeferredOn[IndexT]:
         seconds: float = 0.0,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -1910,7 +1951,7 @@ class DeferredOn[IndexT]:
     ) -> Deferred[DenseProducts]:
         """Approximate sparse product of a matrix against the indexed vectors - the linear algebra
         sibling of `search`, reporting every pair the traversal scored rather than only the
-        nearest. Pairs arrive in traversal order rather than sorted, and carry no duplicates.
+        nearest. Pairs arrive in traversal order rather than sorted, and hold no duplicates.
         How many a walk scores is known only once it ends, so the pairs come back ragged.
 
         Args:
@@ -1964,7 +2005,7 @@ class DeferredOn[IndexT]:
           queries (buffer): A (Q, dimensions) matrix; row `t * head_count + h` is head `h`
             of token `t`.
           values (buffer): An (N, dimensions) matrix of value rows, as wide as the keys and
-            stored in the index's quantization, borrowed until the call is final.
+            stored in the index's quantization, read until the call is final.
           row_of (callable): Called with each scored Key, answers its row of `values`. None, or
             a row outside them, refuses the call with `ShapeMismatchError`, as do values of
             another width or scalar type. It re-enters Python from the library's threads, so it
@@ -2009,7 +2050,7 @@ class DeferredOn[IndexT]:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -2037,6 +2078,7 @@ class DeferredOn[IndexT]:
           dtype (Scalar, optional): Names the query scalar type when the buffer cannot.
           predicate (callable, optional): Admits a Key when it returns truthy, asked before any
             of its vectors are scored, so a rejected document never scores.
+            A `Batch` answers many keys per call instead.
           progress (callable, optional): Called with (completed, total) queries; returning
             False stops the batch and raises `CancelledError`, None continues.
           progress_steps (int, optional): Reports the call makes at most; 0 derives to ten.
@@ -2326,7 +2368,7 @@ class DeferredOn[IndexT]:
         relation: GeospatialRelation = ...,
         seconds: float = 0.0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -2644,8 +2686,12 @@ class DenseCursor:
     """A sequential scan over the entries an index holds, pulled in batches by `next`."""
 
     def __new__(cls, *args: object, **keywords: object) -> NoReturn: ...
+    def on(self, executor: Executor, /) -> On[DenseCursor]:
+        """The receiver whose `next` blocks on `executor`; the cursor keeps none."""
+        ...
+
     def next(self, wanted: int, arena: Arena, /, *, links: bool = False) -> DenseBatch:
-        """The next batch of at most `wanted` entries, in `arena`."""
+        """The next batch of at most `wanted` entries, in `arena`, on the calling thread."""
         ...
 
     def close(self) -> None:
@@ -2879,7 +2925,7 @@ class DenseIndex:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -2944,7 +2990,7 @@ class DenseIndex:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -3336,7 +3382,7 @@ class SequenceIndex:
         *,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -3650,7 +3696,7 @@ class ShapesIndex:
         expansion_factor: int = 0,
         traversal: Traversal = ...,
         dtype: Scalar | None = None,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -3951,7 +3997,7 @@ class GeospatialIndex:
         seconds: float = 0.0,
         expansion_factor: int = 0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,
@@ -3969,7 +4015,7 @@ class GeospatialIndex:
         relation: GeospatialRelation = ...,
         seconds: float = 0.0,
         traversal: Traversal = ...,
-        predicate: Callable[[Key], bool] | None = None,
+        predicate: _Predicate | None = None,
         progress: _Progress | None = None,
         progress_steps: int = 0,
         stats: DenseTraversalStats | None = None,

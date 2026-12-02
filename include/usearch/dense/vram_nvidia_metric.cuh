@@ -1662,7 +1662,7 @@ struct u1x8_ampere_quads_kit_t {
  *  entries, which a reduce-scatter folds once per pass of 16 candidates. Rows past a short batch
  *  re-read its first row, and rows split into whole 32-byte pieces.
  */
-template <vram_quads_kit kit_, u32_t lanes_per_row_>
+template <a_vram_quads_kit kit_, u32_t lanes_per_row_>
 __device__ __forceinline__ vram_scored_node<node_id_t> cuda_score_tiles( //
     vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
     typename kit_::norms_t query_state, vram_gathered<kit_, cuda_warp_t>& gathered, u32_t gathered_count,
@@ -1763,7 +1763,7 @@ __device__ __forceinline__ vram_scored_node<node_id_t> cuda_score_tiles( //
 
 /** A walk's batch under a kit without a tensor-core step: its scalar dots, @p fragments_per_load_
  *  adjacent fragments a load. */
-template <vram_quads_kit kit_, u32_t resident_blocks_, u32_t fragments_per_load_>
+template <a_vram_quads_kit kit_, u32_t resident_blocks_, u32_t fragments_per_load_>
 __device__ __forceinline__ vram_scored_node<node_id_t> cuda_score_batch( //
     vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
     typename kit_::norms_t query_state, vram_gathered<kit_, cuda_warp_t>& gathered, u32_t gathered_count,
@@ -1776,7 +1776,7 @@ __device__ __forceinline__ vram_scored_node<node_id_t> cuda_score_batch( //
  *  rows up and of 128-byte ones under them, and the scalar dots for rows of an odd fragment count,
  *  which split into no whole 32-byte pieces. Binary rows keep their scalar popcounts, which score
  *  one query's batch faster than the bit tile. */
-template <vram_quads_kit kit_, u32_t resident_blocks_, u32_t fragments_per_load_>
+template <a_vram_quads_kit kit_, u32_t resident_blocks_, u32_t fragments_per_load_>
     requires requires(typename kit_::fragment_t a, uint2 b, std::array<typename kit_::dot_t, 4> tile) {
         kit_::accumulate_tile(a, b, tile);
     }
@@ -1805,7 +1805,7 @@ inline constexpr u32_t cuda_tile_rows_k = 16;
  *  dimensions, and a fragment past the row reads as zeros. Every tile-capable kit's step spans 32
  *  bytes of depth, so one permutation serves them all.
  */
-template <vram_quads_kit kit_, typename storage_>
+template <a_vram_quads_kit kit_, typename storage_>
 __device__ __forceinline__ std::array<std::array<typename kit_::dot_t, 4>, 2> cuda_block_tiles( //
     storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache, u32_t top, u32_t bottom,
     u32_t const (&columns)[2], u32_t lane) noexcept {
@@ -1846,7 +1846,7 @@ __device__ __forceinline__ std::array<std::array<typename kit_::dot_t, 4>, 2> cu
  *  greedy would test, and the zero rule and the stop at a full row cut where it would: the verdicts
  *  are the serial greedy's for the distances the tiles give.
  */
-template <vram_quads_kit kit_, typename schedule_, typename storage_>
+template <a_vram_quads_kit kit_, typename schedule_, typename storage_>
     requires requires(typename kit_::fragment_t a, uint2 b, std::array<typename kit_::dot_t, 4> tile) {
         kit_::accumulate_tile(a, b, tile);
     }
@@ -1956,7 +1956,7 @@ __device__ __forceinline__ u32_t cuda_keep_diverse_tiles( //
 
 /** The greedy diversity prefix: on the kit's tensor-core tiles where it has a step, the serial
  *  greedy otherwise. No argument deduces the kit, so a branch picks the body, not an overload. */
-template <vram_quads_kit kit_, typename schedule_, typename storage_>
+template <a_vram_quads_kit kit_, typename schedule_, typename storage_>
 __device__ __forceinline__ u32_t cuda_keep_diverse( //
     storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache, schedule_& schedule,
     vram_sorted_buffer<cuda_warp_t, node_id_t> const& sorted_candidates, u32_t position_mask, u32_t candidates_count,
@@ -1995,7 +1995,7 @@ struct ampere_cp_async_schedule_t {
     __device__ __forceinline__ ampere_cp_async_schedule_t(shared_t&, u32_t) noexcept {}
 
     /** Scores a walk's batch as @ref cuda_score_batch does at this schedule's load width. */
-    template <vram_quads_kit kit_, u32_t resident_blocks_>
+    template <a_vram_quads_kit kit_, u32_t resident_blocks_>
     static __device__ __forceinline__ vram_scored_node<node_id_t> score_batch( //
         vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
         typename kit_::norms_t query_state, vram_gathered<kit_, warp_t>& gathered, u32_t gathered_count,
@@ -2005,7 +2005,7 @@ struct ampere_cp_async_schedule_t {
     }
 
     /** The greedy diversity prefix as @ref cuda_keep_diverse runs it, on this schedule. */
-    template <vram_quads_kit kit_, typename storage_>
+    template <a_vram_quads_kit kit_, typename storage_>
     __device__ __forceinline__ u32_t keep_diverse( //
         storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache,
         vram_sorted_buffer<warp_t, node_id_t> const& sorted, u32_t position_mask, u32_t candidates_count,
@@ -2184,7 +2184,7 @@ __device__ __forceinline__ void cuda_tma_gather_unit(cuda_gather_stages<window_b
  *
  *  @return This lane's scored entry, or the sentinel on lanes past @p gathered_count.
  */
-template <vram_quads_kit kit_, u32_t window_bytes_>
+template <a_vram_quads_kit kit_, u32_t window_bytes_>
 __device__ __forceinline__ vram_scored_node<node_id_t> cuda_tma_gather_quads( //
     cuda_gather_stages<window_bytes_>& gather, vram_flat_view<kit_> const& storage,
     typename kit_::fragment_t const* query_span, typename kit_::norms_t query_state,
@@ -2283,7 +2283,7 @@ struct hopper_tma_schedule_t {
     }
 
     /** Scores a walk's batch as @ref cuda_score_batch does at this schedule's load width. */
-    template <vram_quads_kit kit_, u32_t resident_blocks_>
+    template <a_vram_quads_kit kit_, u32_t resident_blocks_>
     static __device__ __forceinline__ vram_scored_node<node_id_t> score_batch( //
         vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
         typename kit_::norms_t query_state, vram_gathered<kit_, warp_t>& gathered, u32_t gathered_count,
@@ -2293,7 +2293,7 @@ struct hopper_tma_schedule_t {
     }
 
     /** The greedy diversity prefix as @ref cuda_keep_diverse runs it, on this schedule. */
-    template <vram_quads_kit kit_, typename storage_>
+    template <a_vram_quads_kit kit_, typename storage_>
     __device__ __forceinline__ u32_t keep_diverse( //
         storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache,
         vram_sorted_buffer<warp_t, node_id_t> const& sorted, u32_t position_mask, u32_t candidates_count,
@@ -2331,8 +2331,7 @@ struct hopper_tma_schedule_t {
  *  A walking kernel binds each warp's gathers to its parameter's tensor map at entry, through
  *  @ref bind; @ref score_batch then copies the batch through @ref cuda_tma_gather_quads, or loads
  *  it lane by lane where the kernel bound no map or the map misses any of the batch's rows. The
- *  stages of every walking warp live in static shared memory, sized by the kernel's resident blocks
- *  through @ref gather_window_bytes.
+ *  stages of every walking warp live in static shared memory, @ref gather_window_bytes_k wide.
  */
 struct blackwell_tma_schedule_t {
     inline static constexpr nk_capability_t capability_k = nk_cap_blackwell_k;
@@ -2341,24 +2340,15 @@ struct blackwell_tma_schedule_t {
     inline static constexpr u32_t stages_k = 2;
     inline static constexpr u32_t fragments_per_load_k = 2;
 
-    /** Shared memory of one multiprocessor, and what the driver keeps of it per resident block. */
-    inline static constexpr u32_t multiprocessor_shared_bytes_k = 228 * 1024;
-    inline static constexpr u32_t block_reserved_shared_bytes_k = 1024;
+    /** Bytes of one row a gather copies at most: one 16-byte column per lane. The two stages of
+     *  four rows every warp of a block keeps then fit the 48 KiB of static shared memory nvcc
+     *  admits per block, so no resident-block count narrows it. */
+    inline static constexpr u32_t gather_window_bytes_k = warp_t::width_k * 16;
 
-    /** Bytes of one row a gather copies at most under @p resident_blocks blocks per multiprocessor:
-     *  one 16-byte column per lane, halved while the two stages of four rows that every warp of a
-     *  block keeps outgrow the block's share of the multiprocessor. */
-    static constexpr u32_t gather_window_bytes(u32_t resident_blocks) noexcept {
-        u32_t window = warp_t::width_k * 16;
-        while (vram_warps_per_block_k * stages_k * 4 * window >
-               multiprocessor_shared_bytes_k / resident_blocks - block_reserved_shared_bytes_k)
-            window /= 2;
-        return window;
-    }
-
-    /** One warp's gathered rows under @p resident_blocks_ blocks per multiprocessor. */
-    template <u32_t resident_blocks_>
-    using gather_stages = cuda_gather_stages<gather_window_bytes(resident_blocks_)>;
+    /** One warp's gathered rows. */
+    using gather_stages_t = cuda_gather_stages<gather_window_bytes_k>;
+    static_assert(vram_warps_per_block_k * sizeof(gather_stages_t) <= 48 * 1024,
+                  "Every warp's gather stages fit the static shared memory nvcc admits per block");
 
     /** One barrier per stage, in the warp's static shared memory. */
     struct shared_t {
@@ -2379,12 +2369,10 @@ struct blackwell_tma_schedule_t {
         cuda_tma_initialize_barriers(barriers_, stages_k, lane);
     }
 
-    /** Binds the calling warp's gathers under @p resident_blocks_ blocks per multiprocessor to
-     *  @p rows_map, the kernel's own parameter, warming its tensor map, and arms their barriers;
-     *  a map whose windows outgrow the stages binds no rows. */
-    template <u32_t resident_blocks_>
+    /** Binds the calling warp's gathers to @p rows_map, the kernel's own parameter, warming its
+     *  tensor map, and arms their barriers; a map with windows past the stages binds no rows. */
     static __device__ __forceinline__ void bind(cuda_rows_map_t const& rows_map, u32_t lane) noexcept {
-        gather_stages<resident_blocks_>& gather = gather_stages_<resident_blocks_>();
+        gather_stages_t& gather = gather_stages_();
         if (lane == 0) {
             bool const fits = 4 * rows_map.window_bytes <= sizeof(gather.stages[0]);
             gather.tensor_map = &rows_map.tensor_map;
@@ -2400,12 +2388,12 @@ struct blackwell_tma_schedule_t {
 
     /** Scores a walk's batch from rows gathered four at a time, or as @ref cuda_score_batch does at
      *  this schedule's load width where the bound map misses any of them. */
-    template <vram_quads_kit kit_, u32_t resident_blocks_>
+    template <a_vram_quads_kit kit_, u32_t resident_blocks_>
     static __device__ __forceinline__ vram_scored_node<node_id_t> score_batch( //
         vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
         typename kit_::norms_t query_state, vram_gathered<kit_, warp_t>& gathered, u32_t gathered_count,
         u32_t lane) noexcept {
-        gather_stages<resident_blocks_>& gather = gather_stages_<resident_blocks_>();
+        gather_stages_t& gather = gather_stages_();
         bool const unmapped = lane < gathered_count && gathered.ids[lane] >= gather.rows_count;
         if (warp_t::ballot(unmapped))
             return cuda_score_batch<kit_, resident_blocks_, fragments_per_load_k>( //
@@ -2414,7 +2402,7 @@ struct blackwell_tma_schedule_t {
     }
 
     /** The greedy diversity prefix as @ref cuda_keep_diverse runs it, on this schedule. */
-    template <vram_quads_kit kit_, typename storage_>
+    template <a_vram_quads_kit kit_, typename storage_>
     __device__ __forceinline__ u32_t keep_diverse( //
         storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache,
         vram_sorted_buffer<warp_t, node_id_t> const& sorted, u32_t position_mask, u32_t candidates_count,
@@ -2446,9 +2434,8 @@ struct blackwell_tma_schedule_t {
   private:
 
     /** The calling warp's gathered rows, one per warp of the block, in its static shared memory. */
-    template <u32_t resident_blocks_>
-    static __device__ __forceinline__ gather_stages<resident_blocks_>& gather_stages_() noexcept {
-        __shared__ gather_stages<resident_blocks_> gathers[vram_warps_per_block_k];
+    static __device__ __forceinline__ gather_stages_t& gather_stages_() noexcept {
+        __shared__ gather_stages_t gathers[vram_warps_per_block_k];
         return gathers[threadIdx.x / warp_t::width_k];
     }
 };
@@ -2482,7 +2469,7 @@ struct blackwellrtx_tma_schedule_t {
     }
 
     /** Scores a walk's batch as @ref cuda_score_batch does at this schedule's load width. */
-    template <vram_quads_kit kit_, u32_t resident_blocks_>
+    template <a_vram_quads_kit kit_, u32_t resident_blocks_>
     static __device__ __forceinline__ vram_scored_node<node_id_t> score_batch( //
         vram_flat_view<kit_> const& storage, typename kit_::fragment_t const* query_span,
         typename kit_::norms_t query_state, vram_gathered<kit_, warp_t>& gathered, u32_t gathered_count,
@@ -2492,7 +2479,7 @@ struct blackwellrtx_tma_schedule_t {
     }
 
     /** The greedy diversity prefix as @ref cuda_keep_diverse runs it, on this schedule. */
-    template <vram_quads_kit kit_, typename storage_>
+    template <a_vram_quads_kit kit_, typename storage_>
     __device__ __forceinline__ u32_t keep_diverse( //
         storage_ const& storage, vram_vector_cache<typename kit_::fragment_t> cache,
         vram_sorted_buffer<warp_t, node_id_t> const& sorted, u32_t position_mask, u32_t candidates_count,

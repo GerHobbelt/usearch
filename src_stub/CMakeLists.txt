@@ -7,7 +7,12 @@
 #
 # The file names match what `c/` produces - `libusearch_shared` and `libusearch_static` - and sit in a directory of
 # their own, so a suite chooses an implementation with one `-L` and the two libraries can never shadow one another.
-set(usearch_stub_sources_ types.cpp dense.cpp sequence.cpp shapes.cpp geospatial.cpp)
+# The Arrow interface is the engine's own `src/arrow.cpp`, copied into the build tree so that its `lib.hpp` resolves to
+# this directory's, which answers its arena questions over host pages.
+configure_file(${PROJECT_SOURCE_DIR}/src/arrow.cpp ${CMAKE_CURRENT_BINARY_DIR}/arrow.cpp COPYONLY)
+set(usearch_stub_sources_ types.cpp dense.cpp sequence.cpp shapes.cpp geospatial.cpp
+                          ${CMAKE_CURRENT_BINARY_DIR}/arrow.cpp
+)
 # `usearch_version_name` answers VERSION whole, a candidate's suffix included; the C macros keep its numbers.
 set_source_files_properties(
     types.cpp PROPERTIES COMPILE_DEFINITIONS "USEARCH_VERSION_NAME=\"${usearch_version_name_}\""
@@ -24,7 +29,7 @@ foreach (target_ usearch_shared_stub usearch_static_stub)
     target_include_directories(
         ${target_} PRIVATE ${PROJECT_SOURCE_DIR}/c ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(${target_} PRIVATE Threads::Threads forkunion::header)
+    target_link_libraries(${target_} PRIVATE Threads::Threads forkunion::header fmt::fmt-header-only)
     target_compile_definitions(${target_} PRIVATE USEARCH_EXPORTING=1)
     set_target_properties(
         ${target_}

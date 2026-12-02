@@ -459,7 +459,7 @@ def test_deferred_receiver_lacks_what_cannot_defer(executor, seed: int):
     assert not hasattr(index.deferred(executor), "cursor")
     assert not hasattr(index.deferred(executor), "search_stream")
     assert not hasattr(index.on(executor), "init_ram")
-    assert hasattr(index.on(executor), "cursor")
+    assert not hasattr(index.on(executor), "cursor")
     assert type(index.on(executor)) is On
     assert type(index.deferred(executor)) is DeferredOn
     assert repr(index.on(executor)) == f"On({index!r}, {executor!r})"
@@ -740,7 +740,7 @@ def test_recall_against_the_oracle(executor, ndim: int, metric: DenseMetric, see
 def test_recall_survives_quantization(executor, quantization: Scalar, seed: int):
     """Every stored scalar type still finds what it should, at its own floor."""
     index, _ = build_index(512, 96, executor, quantization=quantization, seed=seed)
-    recall = self_recall(index.on(executor), Arena(executor)).mean_recall
+    recall = self_recall(index, Arena(executor), executor=executor).mean_recall
     assert recall >= recall_floor(quantization), f"{quantization} recall collapsed to {recall}"
 
 
@@ -918,10 +918,10 @@ def test_duplicate_keys_stack(executor, seed: int):
 
 
 def test_iteration_walks_every_key(executor, seed: int):
-    """A snapshot walk visits each published entry exactly once."""
+    """A snapshot walk visits each published entry exactly once, each pull naming its executor."""
     index, _ = build_index(300, 16, executor, seed=seed)
     cursor, arena, walked = index.cursor(), Arena(), []
-    while batch := cursor.next(64, arena):
+    while batch := cursor.on(executor).next(64, arena):
         walked.append(np.array(batch.keys))
     assert sorted(keys_to_integers(np.concatenate(walked)).tolist()) == list(range(300))
 

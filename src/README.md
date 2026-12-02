@@ -109,7 +109,7 @@ A call's arena holds the outputs alone, the results that outlive the call, so ne
 `usearch_executor_handle_t` holds the topology a RAM or NVMe executor was spawned over, the call holding it, and one residency's executor.
 The executor is a `std::variant` of `ram_executor_t`, `nvme_executor_t` and, per GPU vendor built, `cuda_executor_t`, `hip_executor_t` or `metal_executor_t`, whose alternative is the kind tag.
 A verb whose executor kind does not match the handle's residency answers `usearch_status_device_k`.
-A null executor builds one for that call alone: the calling thread on RAM, one thread of blocking reads on NVMe, and the default streams of the index's devices on VRAM.
+A null executor builds one for that call alone, with no pool, thread, ring or stream: the calling thread on RAM, blocking reads on that thread on NVMe, and each device's null legacy stream on VRAM.
 
 `usearch_arena_handle_t` owns a growing arena of host pages and, under CUDA, one of device memory on the first device of the VRAM executor it was created with.
 `claim_arena` holds it for one call and rewinds it, freeing the previous call's outputs, after refusing:
@@ -129,10 +129,10 @@ Every call naming an executor enters through `submitted<verb>`, and one call hol
 - It raises `named_calls` on every index, cursor, plan and arena it names, which every free and every reshard naming the handle waits to fall to zero.
 - A blocking call, or a deferred one on a pool that needs its caller, runs the verb's body on the calling thread.
 - A deferred call on a caller-exclusive pool copies its arguments into `holding_call.delegated_arguments` and dispatches them with `fu_pool_unsafe_for_threads`, whose slice on thread 0 runs the body and `end_call` while the others return at once; the body's fan-outs fork the other threads as a caller's would.
-- The next call, a drain and a free first await any dispatch in flight, which waits at most for the tail of thread 0's slice.
+- The next call, a drain and a free first take the claim, then await any dispatch in flight, which waits at most for the tail of thread 0's slice; only the claim holder joins or parks the pool, as exactly one thread joins each split dispatch.
 - The body meets its own arguments again in `submitted`, recognised by `holding_call.arguments`, and runs in place; `call_outcome_t` records into `holding_call.recorded`.
 - `end_call` lowers the counts, gives back the claim, then publishes the message and the status.
-- Drains and frees only wait on the claim; VRAM verbs all run at submission, since each reads its device results back before it ends.
+- Drains and frees wait for the claim to fall free and take it in `take_idle_claim`, where a call would finish contended; a drain holds it through the park and the device drain. VRAM verbs all run at submission, since each reads its device results back before it ends.
 
 ## NVMe
 
@@ -150,7 +150,7 @@ Their ladders are shorter than dense's, over the classes where StringZilla's Lev
 Sequence, shapes and geospatial compile the same classes, each into a RAM and an NVMe unit, and a modality whose kits do not advance at a class falls back through its kit chain to the next lower generation.
 
 - `insert` builds the batch's values on every thread from the index's allocator, sizes every thread's context and metric, and only then plans the batch, so nothing fails after the dispense.
-- `search` writes each query's nearest from the walk's candidates, narrowed by the predicate a quad of keys at a time.
+- `search` writes each query's nearest from the walk's candidates, narrowed by the predicate a quad of keys at a time when it is cheap, or once per settled round when it is expensive.
 - Overlap distances are reported as the share of missed windows, from zero to one, rather than the kernels' fixed point.
 - Checkpoints are one SafeGraphs monolith for a lone live shard, or one part per live shard beside a `.json` manifest, whose metric token is `levenshtein`, `levenshtein-utf8`, `needleman-wunsch`, `overlap`, `chamfer`, `hausdorff`, `gromov-wasserstein` or `wasserstein-procrustes`, with `connectivity`, `window_widths` and `points` in the provenance.
 

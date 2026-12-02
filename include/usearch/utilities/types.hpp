@@ -88,6 +88,9 @@ namespace nk = ashvardanian::numkong;
 namespace fu = ashvardanian::forkunion;
 namespace sz = ashvardanian::stringzilla;
 namespace st = ashvardanian::smashtable;
+} // namespace unum::usearch
+
+namespace unum::usearch::utilities {
 
 /** The base Linux adds to syscall numbers on MIPS and Alpha, so mirrored numbers add it too. */
 #if defined(_MIPS_SIM) && _MIPS_SIM == _ABIO32
@@ -101,9 +104,6 @@ inline constexpr long linux_syscall_offset_k = 110;
 #else
 inline constexpr long linux_syscall_offset_k = 0;
 #endif
-} // namespace unum::usearch
-
-namespace unum::usearch::utilities {
 
 using f64_t = double;
 using f32_t = float;
@@ -274,7 +274,7 @@ struct dummy_fold_t {
 };
 
 /**
- *  @brief Why a call failed, in the vocabulary the engine and every binding share.
+ *  @brief The code a call fails with, in the vocabulary the engine and every binding share.
  *
  *  Every enumerator takes its value from @c usearch_status_t in @c types.h, so the C++ mirror
  *  and the ABI cannot drift - there is nothing to keep in step and nothing to assert, and the
@@ -288,14 +288,14 @@ struct dummy_fold_t {
  *  touches a file may also return a Resources status; any verb taking a progress callback may
  *  return @c cancelled_k. A verb's own block lists only what its contract adds.
  */
-enum class [[nodiscard]] status_t : int {
+enum class [[nodiscard]] status_code_t : int {
 
     /** The call completed and any paired value is meaningful. */
     success_k = usearch_status_success_k,
 
     /** Resources: the underlying allocator failed to provide memory; retrying a smaller batch
      *  may succeed. */
-    bad_alloc_k = usearch_status_out_of_memory_k,
+    out_of_memory_k = usearch_status_out_of_memory_k,
 
     /** Input: shapes, entry counts, or output capacity disagree. */
     shape_mismatch_k = usearch_status_shape_mismatch_k,
@@ -314,7 +314,7 @@ enum class [[nodiscard]] status_t : int {
 
     /** Resources: an accelerator runtime call failed - the device state should be treated as
      *  poisoned and the structure rebuilt. */
-    device_error_k = usearch_status_device_k,
+    device_k = usearch_status_device_k,
 
     /** Input: the serialized payload is truncated or does not describe this structure. */
     malformed_k = usearch_status_malformed_k,
@@ -351,11 +351,51 @@ enum class [[nodiscard]] status_t : int {
     invalid_argument_k = usearch_status_invalid_argument_k,
 };
 
+/** Why a call failed: a code recovery branches on, and an optional static note naming the broken
+ *  invariant, step or resource, for logs and regression analysis. */
+struct [[nodiscard]] status_t {
+    status_code_t code = status_code_t::success_k;
+    char const* note = nullptr;
+
+    constexpr status_t() noexcept = default;
+    constexpr status_t(status_code_t reason, char const* detail = nullptr) noexcept : code(reason), note(detail) {}
+    constexpr bool succeeded() const noexcept { return code == status_code_t::success_k; }
+    constexpr bool failed() const noexcept { return code != status_code_t::success_k; }
+    friend constexpr bool operator==(status_t const& status, status_code_t code) noexcept {
+        return status.code == code;
+    }
+};
+
+static_assert(sizeof(status_t) == 2 * sizeof(void*) && std::is_trivially_copyable_v<status_t>,
+              "a status is a code and a note pointer, returned in two registers");
+
 /** Whether @p status reports success. */
-constexpr bool succeeded(status_t status) noexcept { return status == status_t::success_k; }
+constexpr bool succeeded(status_t status) noexcept { return status.succeeded(); }
 
 /** Whether @p status reports failure. */
-constexpr bool failed(status_t status) noexcept { return status != status_t::success_k; }
+constexpr bool failed(status_t status) noexcept { return status.failed(); }
+
+/** Keeps the first failure any thread reports into @p first, through the CPU class's reference. */
+template <template <typename> class atomic_ref_template_>
+void keep_first_failure(status_t& first, status_t status) noexcept {
+    if (status.succeeded()) return;
+    status_code_t unset = status_code_t::success_k;
+    if (atomic_ref_template_<status_code_t>(first.code)
+            .compare_exchange_strong(unset, status.code, std::memory_order_acq_rel, std::memory_order_relaxed))
+        atomic_ref_template_<char const*>(first.note).store(status.note, std::memory_order_release);
+}
+
+/** Why @p listed cannot name the indexes of a reshard: @c invalid_argument_k at a null entry or one
+ *  named twice. */
+template <typename pointer_type_>
+status_t listed_refusal(std::span<pointer_type_* const> listed) noexcept {
+    for (std::size_t position = 0; position != listed.size(); ++position) {
+        if (!listed[position]) return status_code_t::invalid_argument_k;
+        for (std::size_t earlier = 0; earlier != position; ++earlier)
+            if (listed[earlier] == listed[position]) return status_code_t::invalid_argument_k;
+    }
+    return status_code_t::success_k;
+}
 
 /**
  *  Copies @p source over @p destination; the sizes must agree.
@@ -364,9 +404,9 @@ constexpr bool failed(status_t status) noexcept { return status != status_t::suc
  *  - @c config_mismatch_k The sizes differ.
  */
 inline status_t copy_bytes(bytes_span_t destination, bytes_view_t source) noexcept {
-    if (destination.size() != source.size()) return status_t::config_mismatch_k;
+    if (destination.size() != source.size()) return status_code_t::config_mismatch_k;
     if (!source.empty()) std::memcpy(destination.data(), source.data(), source.size());
-    return status_t::success_k;
+    return status_code_t::success_k;
 }
 
 /** Rows @p first to @p first + @p count of a flat row-major @p matrix whose rows are @p row_bytes
@@ -418,50 +458,51 @@ enum class completion_t : int {
  *      an enumerator without a text here is a @c -Wswitch warning instead of silent prose.
  */
 constexpr char const* status_to_string(status_t status) noexcept {
-    switch (status) {
-    case status_t::success_k: return "success";
-    case status_t::bad_alloc_k: return "an allocation failed";
-    case status_t::shape_mismatch_k: return "shapes, entry counts, or output capacity disagree";
-    case status_t::unsupported_layout_k: return "a stride or packing no traversal can walk";
-    case status_t::unknown_kind_k: return "a scalar, metric, or residency tag this build does not know";
-    case status_t::read_only_k: return "a mutating verb on a structure opened in place";
-    case status_t::io_k: return "a file could not be opened, read, written, or parsed";
-    case status_t::device_error_k: return "an accelerator runtime call failed";
-    case status_t::malformed_k: return "the payload is truncated or describes something else";
-    case status_t::internal_k: return "the library reported neither success nor a failure";
-    case status_t::overflow_k: return "a hard design ceiling was reached";
-    case status_t::uninitialized_k: return "the structure needs a successful reservation first";
-    case status_t::config_mismatch_k: return "the request contradicts the frozen configuration";
-    case status_t::contended_k: return "a synchronization contract was violated concurrently";
-    case status_t::cancelled_k: return "a progress callback asked the operation to stop";
-    case status_t::unsupported_k: return "this residency does not implement the verb or its traversal";
-    case status_t::deferred_k: return "the call was submitted deferred and is not final yet";
-    case status_t::invalid_argument_k: return "an argument breaks the verb's contract";
+    switch (status.code) {
+    case status_code_t::success_k: return "success";
+    case status_code_t::out_of_memory_k: return "an allocation failed";
+    case status_code_t::shape_mismatch_k: return "shapes, entry counts, or output capacity disagree";
+    case status_code_t::unsupported_layout_k: return "a stride or packing no traversal can walk";
+    case status_code_t::unknown_kind_k: return "a scalar, metric, or residency tag this build does not know";
+    case status_code_t::read_only_k: return "a mutating verb on a structure opened in place";
+    case status_code_t::io_k: return "a file could not be opened, read, written, or parsed";
+    case status_code_t::device_k: return "an accelerator runtime call failed";
+    case status_code_t::malformed_k: return "the payload is truncated or describes something else";
+    case status_code_t::internal_k: return "the library reported neither success nor a failure";
+    case status_code_t::overflow_k: return "a hard design ceiling was reached";
+    case status_code_t::uninitialized_k: return "the structure needs a successful reservation first";
+    case status_code_t::config_mismatch_k: return "the request contradicts the frozen configuration";
+    case status_code_t::contended_k: return "a synchronization contract was violated concurrently";
+    case status_code_t::cancelled_k: return "a progress callback asked the operation to stop";
+    case status_code_t::unsupported_k: return "this residency does not implement the verb or its traversal";
+    case status_code_t::deferred_k: return "the call was submitted deferred and is not final yet";
+    case status_code_t::invalid_argument_k: return "an argument breaks the verb's contract";
     }
     return "an unrecognized status";
 }
 
-/** A result paired with the @c status_t explaining it; the value is only meaningful
- *  on @c success_k. */
-template <typename value_type_>
+/** A result paired with the @c status_t explaining it; the value is only meaningful on
+ *  @c success_k. A per-neighbor call that is not inlined pairs its value with a bare
+ *  @c status_code_t instead, keeping the result at the value's size plus one code. */
+template <typename value_type_, typename status_type_ = status_t>
 struct [[nodiscard]] expected {
     using value_t = value_type_;
 
     value_type_ value;
-    status_t status;
+    status_type_ status;
 
-    explicit operator bool() const noexcept { return succeeded(status); }
+    explicit operator bool() const noexcept { return status == status_code_t::success_k; }
 };
 
 /** The face of @ref expected for reference results: there is no null reference, so the
  *  referenced object is stored as an address and @c value() binds it only on @c success_k. */
-template <typename value_type_>
-struct [[nodiscard]] expected<value_type_&> {
+template <typename value_type_, typename status_type_>
+struct [[nodiscard]] expected<value_type_&, status_type_> {
     value_type_* address;
-    status_t status;
+    status_type_ status;
 
     value_type_& value() const noexcept { return *address; }
-    explicit operator bool() const noexcept { return succeeded(status); }
+    explicit operator bool() const noexcept { return status == status_code_t::success_k; }
 };
 
 /** A half-open interval of integer identifiers, iterable like the standard views -
@@ -595,8 +636,9 @@ enum connectivity_t : u32_t {
     connectivity_128_k = 128,
 };
 
-/** The walk breadth a walk takes when its config asks for none: twice the neighbors one node
- *  holds, in every design and residency. */
+/** The walk breadth a walk takes when its config asks for none, in every design and residency:
+ *  twice the neighbors one node holds, since an insertion's candidates must hold every neighbor
+ *  of the node and, as many again, the back-links its neighbors may point at it. */
 constexpr std::size_t default_expansion_factor(std::size_t connectivity) noexcept { return connectivity * 2; }
 
 /** Element types USearch speaks when exchanging payloads - NumKong's numeric dtypes
@@ -1179,6 +1221,29 @@ constexpr std::size_t round_ordinal(phase_t phase, phase_t swept_after) noexcept
     return static_cast<std::size_t>(phase) - health + 1;
 }
 
+/** Units of one phase, done and in all, as a progress callback hears them. */
+struct phase_units_t {
+    std::size_t completed = 0;
+    std::size_t total = 0;
+};
+
+/** Units of the phase the first rounding plan of @p plans is in, summed over the plans in that
+ *  phase, which @c ordinal tells apart, the opening health check from the closing one; none while
+ *  no plan rounds. Shards drift apart - a health check takes one barrier per depth of its own, a
+ *  gather repeats while a neighborhood overflows, a shard heals after its closing check - so a sum
+ *  over every plan would mix units of different phases. */
+template <typename plans_type_>
+phase_units_t lead_phase_units(plans_type_ const& plans) noexcept {
+    phase_units_t units;
+    std::size_t lead = 0;
+    for (auto const& plan : plans) {
+        if (!plan.rounding()) continue;
+        if (!lead) lead = plan.ordinal();
+        if (plan.ordinal() == lead) units.completed += plan.completed(), units.total += plan.total();
+    }
+    return units;
+}
+
 /** The nodes that @p node_id walks across first in round @p round of merging @p parts parts, whose
  *  ascending @p part_bases start below @p nodes: the neighboring group of <tt>2^round</tt> parts,
  *  or none when no group neighbors its own. */
@@ -1200,11 +1265,6 @@ constexpr std::size_t part_of(std::span<node_id_type_ const> part_bases, node_id
     while (part + 1 < part_bases.size() && part_bases[part + 1] <= node_id) ++part;
     return part;
 }
-
-/** The universal matrix-engine row count: Intel AMX tiles, Arm SME's ZA at SVL-512,
- *  and NVIDIA mma fragments all speak 16 rows natively - Hopper's warpgroups speak 4×16.
- *  Tiled paths across every index design derive their shapes from it, never tune it. */
-inline constexpr std::size_t tile_span_k = 16;
 
 /**
  *  @brief The first position in the @p values, ascending under @p comparator, not ordered before
@@ -1284,7 +1344,7 @@ constexpr std::string_view to_string_view(characters_type_ const& characters) no
 /** Any entry pairing a graph-local @c node_id with a @c distance - the shape that
  *  search results share across index designs. */
 template <typename entry_type_>
-concept scored_node = requires(entry_type_ entry) {
+concept a_scored_node = requires(entry_type_ entry) {
     entry.node_id;
     entry.distance;
 };
@@ -1292,32 +1352,33 @@ concept scored_node = requires(entry_type_ entry) {
 /** A two-stage save or load in flight: move-only and never assigned over, its tasks handed to
  *  threads one at a time, spent by @c finish. */
 template <typename plan_type_>
-concept index_plan = std::move_constructible<plan_type_> && !std::copy_constructible<plan_type_> &&
-                     !std::is_copy_assignable_v<plan_type_> && !std::is_move_assignable_v<plan_type_> &&
-                     requires(plan_type_ plan) {
-                         plan.tasks().size();
-                         { plan.finish() } noexcept -> std::same_as<status_t>;
-                     };
+concept an_index_plan = std::move_constructible<plan_type_> && !std::copy_constructible<plan_type_> &&
+                        !std::is_copy_assignable_v<plan_type_> && !std::is_move_assignable_v<plan_type_> &&
+                        requires(plan_type_ plan) {
+                            plan.tasks().size();
+                            { plan.finish() } noexcept -> std::same_as<status_t>;
+                        };
 
 /** Entries taken against a ceiling: move-only, released by its own death unless consumed. */
 template <typename claim_type_>
-concept index_claim = std::move_constructible<claim_type_> && !std::copy_constructible<claim_type_> &&
-                      requires(claim_type_ claim) {
-                          { claim.entries() } noexcept -> std::same_as<std::size_t>;
-                          { claim.consume() } noexcept;
-                      };
+concept an_index_claim = std::move_constructible<claim_type_> && !std::copy_constructible<claim_type_> &&
+                         requires(claim_type_ claim) {
+                             { claim.entries() } noexcept -> std::same_as<std::size_t>;
+                             { claim.consume() } noexcept;
+                         };
 
 /** @brief The protocol every dense index answers, at one shard and across many: the verbs a
  *      sharded layer drives its shards by, and the plans they hand out. */
 template <typename index_type_>
-concept index_family = index_plan<typename index_type_::save_plan_t> && index_plan<typename index_type_::load_plan_t> &&
-                       requires(index_type_& index, index_type_ const& constant) {
-                           { constant.size() } noexcept -> std::same_as<std::size_t>;
-                           { constant.capacity() } noexcept -> std::same_as<std::size_t>;
-                           {
-                               index.reserve(typename index_type_::reserve_capacity_t {})
-                           } noexcept -> std::same_as<expected<std::size_t>>;
-                       };
+concept an_index_family = an_index_plan<typename index_type_::save_plan_t> &&
+                          an_index_plan<typename index_type_::load_plan_t> &&
+                          requires(index_type_& index, index_type_ const& constant) {
+                              { constant.size() } noexcept -> std::same_as<std::size_t>;
+                              { constant.capacity() } noexcept -> std::same_as<std::size_t>;
+                              {
+                                  index.reserve(typename index_type_::reserve_capacity_t {})
+                              } noexcept -> std::same_as<expected<std::size_t>>;
+                          };
 
 /**
  *  @brief Merges the ascending @p results of one search into the caller's bounded ranking,
@@ -1335,7 +1396,7 @@ concept index_family = index_plan<typename index_type_::save_plan_t> && index_pl
  *  @param[in] old_count Hits already in the ranking before this merge.
  *  @return The merged hit count, never exceeding the capacity.
  */
-template <scored_node entry_type_, typename keys_of_ids_type_, typename key_type_, typename distance_type_>
+template <a_scored_node entry_type_, typename keys_of_ids_type_, typename key_type_, typename distance_type_>
 std::size_t merge_search_results(std::span<entry_type_ const> results, keys_of_ids_type_ const& keys_of_ids,
                                  std::span<key_type_> keys, std::span<distance_type_> distances,
                                  std::size_t old_count) noexcept {
@@ -1654,16 +1715,16 @@ inline void with_static_extent(std::size_t count, body_type_&& body) noexcept {
 /** A predicate asked as candidates arrive, at most a quad a call, every call at a static extent: a
  *  full quad, or a round's shorter tail. @p item_type_ is a key or a node ID. */
 template <typename predicate_type_, typename item_type_>
-concept immediate_predicate = requires(predicate_type_& predicate, std::span<item_type_ const, quad_lanes_k> items,
-                                       std::span<admission_t, quad_lanes_k> admissions) {
+concept an_immediate_predicate = requires(predicate_type_& predicate, std::span<item_type_ const, quad_lanes_k> items,
+                                          std::span<admission_t, quad_lanes_k> admissions) {
     predicate(items, admissions);
 };
 
 /** A predicate that pays per call, so it gathers candidates beside the engine's @p payload_type_
  *  and answers them together: a drain hands each admitted payload on and leaves it empty. */
 template <typename predicate_type_, typename item_type_, typename payload_type_>
-concept aggregating_predicate = requires(predicate_type_& predicate, std::span<item_type_ const, quad_lanes_k> items,
-                                         std::span<payload_type_ const, quad_lanes_k> payloads) {
+concept an_aggregating_predicate = requires(predicate_type_& predicate, std::span<item_type_ const, quad_lanes_k> items,
+                                            std::span<payload_type_ const, quad_lanes_k> payloads) {
     predicate.push(items, payloads);
     predicate.drain([](payload_type_ const&) noexcept {});
 };
@@ -1671,7 +1732,7 @@ concept aggregating_predicate = requires(predicate_type_& predicate, std::span<i
 /** A family handing each executor thread a predicate of its own, as an engine driving its own
  *  threads needs of an aggregating one. */
 template <typename predicate_type_>
-concept per_thread_predicates = requires(predicate_type_& predicate, std::size_t thread) {
+concept a_per_thread_predicate_family = requires(predicate_type_& predicate, std::size_t thread) {
     { predicate.of_thread(thread) } -> std::same_as<typename predicate_type_::thread_predicate_t&>;
 };
 
@@ -1690,7 +1751,7 @@ inline void ask_quad(predicate_type_& predicate, std::span<item_type_ const, ext
 /** An aggregating @p predicate only gathers the quad, answering it at @ref settle_predicate. */
 template <typename predicate_type_, typename item_type_, typename payload_type_, std::size_t extent_,
           typename on_admitted_type_>
-    requires aggregating_predicate<predicate_type_, item_type_, payload_type_>
+    requires an_aggregating_predicate<predicate_type_, item_type_, payload_type_>
 inline void ask_quad(predicate_type_& predicate, std::span<item_type_ const, extent_> items,
                      std::span<payload_type_ const, extent_> payloads, on_admitted_type_&&) noexcept {
     predicate.push(items, payloads);
@@ -1711,7 +1772,7 @@ inline void settle_predicate(predicate_type_& predicate, on_admitted_type_&& on_
 /** Reserves nothing for an immediate @p predicate, which gathers nothing. */
 template <typename predicate_type_>
 inline status_t reserve_predicate(predicate_type_&, std::size_t) noexcept {
-    return status_t::success_k;
+    return status_code_t::success_k;
 }
 
 /** Reserves an aggregating @p predicate for @p candidates between two settles, on whatever arena
@@ -1727,7 +1788,7 @@ inline status_t reserve_predicate(predicate_type_& predicate, std::size_t candid
 /** Opens nothing for a predicate every thread shares. */
 template <typename predicate_type_, typename executor_type_>
 inline status_t open_predicate(predicate_type_&, executor_type_&) noexcept {
-    return status_t::success_k;
+    return status_code_t::success_k;
 }
 
 /** Opens a per-thread family on @p executor 's scratch, right after the call's rewind. */
@@ -1747,7 +1808,7 @@ inline predicate_type_& thread_predicate(predicate_type_& predicate, std::size_t
 
 /** A family keeping one aggregating predicate per thread hands each thread its own, so an engine
  *  driving its own threads settles each thread's rounds apart. */
-template <per_thread_predicates predicate_type_>
+template <a_per_thread_predicate_family predicate_type_>
 inline typename predicate_type_::thread_predicate_t& thread_predicate(predicate_type_& predicate,
                                                                       std::size_t thread) noexcept {
     return predicate.of_thread(thread);
@@ -1777,7 +1838,7 @@ struct node_predicate {
 
     template <typename node_id_type_, std::size_t extent_,
               typename key_type_ = std::invoke_result_t<key_of_type_ const&, node_id_type_>>
-        requires immediate_predicate<predicate_type_, key_type_>
+        requires an_immediate_predicate<predicate_type_, key_type_>
     void operator()(std::span<node_id_type_ const, extent_> nodes,
                     std::span<admission_t, extent_> admissions) noexcept {
         std::array<key_type_, extent_> keys;
@@ -1787,7 +1848,7 @@ struct node_predicate {
 
     template <typename node_id_type_, typename payload_type_, std::size_t extent_,
               typename key_type_ = std::invoke_result_t<key_of_type_ const&, node_id_type_>>
-        requires aggregating_predicate<predicate_type_, key_type_, payload_type_>
+        requires an_aggregating_predicate<predicate_type_, key_type_, payload_type_>
     void push(std::span<node_id_type_ const, extent_> nodes,
               std::span<payload_type_ const, extent_> payloads) noexcept {
         std::array<key_type_, extent_> keys;
@@ -1818,7 +1879,7 @@ struct serial_executor_t {
     template <typename callback_type_>
     status_t for_tasks(std::size_t tasks, callback_type_&& callback) noexcept {
         for (std::size_t task = 0; task != tasks; ++task) callback(task, 0, 0);
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 };
 
@@ -1865,29 +1926,6 @@ struct gpu_device_t {
 
 /** Devices one vendor's listing holds at most, so the process-wide listing needs no heap. */
 inline constexpr std::size_t gpu_devices_capacity_k = 64;
-
-/** Feature bits an I/O engine answers through @c capabilities() once open, since a refused
- *  registration turns @c fixed_buffers_k off at run time, so callers, tests, and docs introspect
- *  variants uniformly instead of by type name. */
-enum class io_capability_t : u32_t {
-    none_k = 0,
-
-    /** Staging buffers are pre-registered with the kernel/ring - no per-read
-     *  page pinning; roughly an 11% throughput gain at NVMe rates. */
-    fixed_buffers_k = 1u << 0,
-
-    /** Completions are polled from device queues instead of interrupt-driven;
-     *  needs poll-capable queues & direct I/O; ~21% on top of the fixed path. */
-    polled_k = 1u << 1,
-
-    /** Requests address raw LBAs on a namespace, not file offsets - the
-     *  filesystem & block layer are bypassed; ~20-30% over the block path. */
-    lba_addressing_k = 1u << 2,
-};
-
-inline constexpr io_capability_t operator|(io_capability_t first, io_capability_t second) noexcept {
-    return static_cast<io_capability_t>(static_cast<u32_t>(first) | static_cast<u32_t>(second));
-}
 
 /** Whether this build holds @p kit_ 's body: every kit but a stub, which alone states
  *  @c compiled_k, as false. */
@@ -2114,6 +2152,15 @@ constexpr u64_t vram_admission_wave_end(u64_t wave_first, u64_t end_id, u32_t sh
  *  no expansion or count is capped by it. */
 inline constexpr u32_t vram_widest_candidate_slots_k = 16;
 
+/** Largest physical slab a VRAM column maps, rounded to the driver's granularity at reservation;
+ *  smaller ones double up to it, so a sparse shard maps a single granularity where a column would
+ *  otherwise take a whole slab. */
+inline constexpr std::size_t preferred_slab_bytes_k = 128u << 20;
+
+/** Telemetry slots a device's first pin holds, more than the shards one device usually serves;
+ *  past them the run pins twice as many. */
+inline constexpr std::size_t slots_per_pin_k = 64;
+
 /** Device-resident telemetry counters, one block per driving context, zeroed at each submission
  *  and read after its drain. */
 struct vram_telemetry_block_t {
@@ -2168,11 +2215,11 @@ struct claim_word_t {
      */
     expected<std::size_t> claim(std::size_t visible, std::size_t entries, std::size_t max_entries) noexcept {
         std::size_t first = visible;
-        if (entries > max_entries - first) return {{}, status_t::overflow_k};
+        if (entries > max_entries - first) return {{}, status_code_t::overflow_k};
         if (!standard_atomic_ref<std::size_t>(claimed_entries)
                  .compare_exchange_strong(first, first + entries, std::memory_order_acq_rel, std::memory_order_relaxed))
-            return {{}, status_t::contended_k};
-        return {first, status_t::success_k};
+            return {{}, {status_code_t::contended_k, "The claim word is closed or claimed"}};
+        return {first, status_code_t::success_k};
     }
 
     /** Gives back the claim over @p entries from @p first, which launched nothing; a word that
@@ -2192,8 +2239,8 @@ struct claim_word_t {
     status_t close(std::size_t visible) noexcept {
         return standard_atomic_ref<std::size_t>(claimed_entries)
                        .compare_exchange_strong(visible, closed_k, std::memory_order_acq_rel, std::memory_order_relaxed)
-                   ? status_t::success_k
-                   : status_t::contended_k;
+                   ? status_t {status_code_t::success_k}
+                   : status_t {status_code_t::contended_k, "A batch or load holds the claim word"};
     }
 
     /** Reopens a closed word at @p visible, past every entry a load published meanwhile; an open
@@ -2310,10 +2357,15 @@ struct shared_mutex {
 /** Shards viewed as one, defined in <tt>usearch/utilities/ram_shards.hpp</tt>; declared here, so a
  *  shard type including nothing past this header can still befriend the set that closes its
  *  claims. */
-template <typename index_type_, template <typename> class atomic_ref_template_, typename wait_type_>
+template <typename index_type_, template <typename> class atomic_ref_template_, typename wait_type_,
+          typename allocator_type_>
 struct shard_set;
 
 } // namespace unum::usearch::utilities
+
+namespace unum::usearch {
+namespace util = utilities;
+} // namespace unum::usearch
 
 /** Makes @c uuid128_t a first-class key of standard-hash-keyed containers: fold one mixed
  *  half into the other, then mix again - @ref unum::usearch::utilities::mix_bits twice. */

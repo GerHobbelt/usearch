@@ -20,6 +20,7 @@
 #include <cstdio>  // `std::snprintf` - a kernel symbol's digits
 #include <cstring> // `std::strlen` - a name's length prefix in a kernel symbol
 
+#include <bit>         // `std::bit_floor` - a checkpoint batch's rows
 #include <span>        // `std::span` - the listing written
 #include <type_traits> // `std::is_enum_v`, `std::is_same_v` - a kernel symbol's arguments
 #include <variant>     // `std::variant`, `std::monostate` - one alternative per vendor
@@ -92,47 +93,39 @@ inline std::size_t list_gpu_devices(gpu_drivers_t const& drivers, std::span<gpu_
  *  @brief Spawns the executor of the one vendor every device in @p devices belongs to, over that
  *      vendor's driver in @p drivers.
  *
- *  One stream per distinct device over their vendor ordinals, which every shard there shares, its
- *  run never growing past @p scratch_limit bytes per stream, zero for no ceiling. A device orders
- *  work on the entry of @p streams at its first position in @p devices, or on its per-thread
- *  default stream when @p streams is empty; the executor never destroys one.
+ *  One stream the executor opens per distinct device over their vendor ordinals, which every shard
+ *  there shares, its run never growing past @p scratch_limit bytes per stream, zero for no ceiling.
  *
  *  @par Statuses:
- *  - @c device_error_k No device is named, or the build drives no executor of their vendor.
- *  - @c config_mismatch_k The @p devices span vendors, or @p streams holds another count.
+ *  - @c device_k No device is named, the build drives no executor of their vendor, or a device
+ *    refused its stream.
+ *  - @c config_mismatch_k The @p devices span vendors.
  */
 inline expected<gpu_executor_t> spawn_gpu_executor(gpu_drivers_t& drivers, std::span<gpu_device_t const> devices,
-                                                   std::size_t scratch_limit = 0,
-                                                   std::span<void* const> streams = {}) noexcept {
-    if (devices.empty()) return {{}, status_t::device_error_k};
-    if (!streams.empty() && streams.size() != devices.size()) return {{}, status_t::config_mismatch_k};
-    for (gpu_device_t const& device : devices)
-        if (device.vendor != devices[0].vendor) return {{}, status_t::config_mismatch_k};
-    expected<gpu_executor_t> result {{}, status_t::device_error_k};
+                                                   std::size_t scratch_limit = 0) noexcept {
+    if (devices.empty()) return {{}, status_code_t::device_k};
+    growing_buffer<int> ordinals {global_allocator};
+    if (failed(ordinals.reserve_exactly(devices.size()))) return {{}, status_code_t::out_of_memory_k};
+    for (gpu_device_t const& device : devices) {
+        if (device.vendor != devices[0].vendor)
+            return {{}, {status_code_t::config_mismatch_k, "One executor drives one GPU vendor"}};
+        int const ordinal = static_cast<int>(device.vendor_ordinal);
+        bool opened = false;
+        for (int const earlier : ordinals) opened |= earlier == ordinal;
+        if (!opened) ordinals.push_back_reserved(ordinal);
+    }
+    gpu_executor_t executor;
+    status_t spawning = status_code_t::device_k;
     auto const spawn = [&]<typename executor_type_>(std::type_identity<executor_type_> vendor) noexcept {
         if (executor_type_::vendor_k != devices[0].vendor) return false;
-        using stream_handle_t = typename executor_type_::stream_handle_t;
-        growing_buffer<int> ordinals {global_allocator};
-        growing_buffer<stream_handle_t> handles {global_allocator};
-        if (failed(ordinals.reserve_exactly(devices.size())) || failed(handles.reserve_exactly(streams.size())))
-            return result.status = status_t::bad_alloc_k, true;
-        for (std::size_t position = 0; position != devices.size(); ++position) {
-            int const ordinal = static_cast<int>(devices[position].vendor_ordinal);
-            bool opened = false;
-            for (int const earlier : ordinals) opened |= earlier == ordinal;
-            if (opened) continue;
-            ordinals.push_back_reserved(ordinal);
-            if (!streams.empty()) handles.push_back_reserved(static_cast<stream_handle_t>(streams[position]));
-        }
-        auto [spawned, status] = executor_type_::spawn(driver_of(drivers, vendor), to_span(ordinals), scratch_limit,
-                                                       to_span(handles));
-        if (succeeded(status)) result.value.emplace<executor_type_>(std::move(spawned));
-        result.status = status;
+        auto [spawned, status] = executor_type_::spawn(driver_of(drivers, vendor), to_span(ordinals), scratch_limit);
+        if (succeeded(status)) executor.emplace<executor_type_>(std::move(spawned));
+        spawning = status;
         return true;
     };
     spawn(std::type_identity<cuda_executor_t> {}) || spawn(std::type_identity<hip_executor_t> {}) ||
         spawn(std::type_identity<metal_executor_t> {});
-    return result;
+    return {std::move(executor), spawning};
 }
 
 /** Device memory a C-layer call writes its outputs to, on the vendor and first stream of the
@@ -197,16 +190,16 @@ struct gpu_arena_t {
     }
 
     /**
-     *  Queues a copy of @p bytes of host memory at @p source to @p destination in the arena on its
-     *  executor's first stream; @p source must stay alive until @ref wait.
+     *  @brief Queues a copy of @p bytes of host memory at @p source to @p destination in the arena
+     *      on its executor's first stream; @p source must stay alive until @ref wait.
      *
      *  @par Statuses:
-     *  - @c device_error_k The arena has no device.
+     *  - @c device_k The arena has no device.
      */
     status_t upload(void* destination, void const* source, std::size_t bytes) noexcept {
         return std::visit(
-            [&]<typename arena_type_>(arena_type_& typed) noexcept {
-                if constexpr (std::is_same_v<arena_type_, std::monostate>) return status_t::device_error_k;
+            [&]<typename arena_type_>(arena_type_& typed) noexcept -> status_t {
+                if constexpr (std::is_same_v<arena_type_, std::monostate>) return status_code_t::device_k;
                 else return typed.upload(destination, source, bytes);
             },
             arena);
@@ -216,8 +209,8 @@ struct gpu_arena_t {
      *  device. */
     status_t wait() noexcept {
         return std::visit(
-            []<typename arena_type_>(arena_type_& typed) noexcept {
-                if constexpr (std::is_same_v<arena_type_, std::monostate>) return status_t::success_k;
+            []<typename arena_type_>(arena_type_& typed) noexcept -> status_t {
+                if constexpr (std::is_same_v<arena_type_, std::monostate>) return status_code_t::success_k;
                 else return typed.wait();
             },
             arena);
@@ -407,6 +400,26 @@ constexpr char const* kernel_enum_mangling(vram_kernel_t) noexcept { return "NS0
 
 /** Bytes of the longest symbol any kernel's spelling reaches, its terminator included. */
 inline constexpr std::size_t vram_kernel_symbol_capacity_k = 256;
+
+/** Nodes, as a power of two, one half of a save's or a load's bounce moves at most, so its two
+ *  halves pin a few hundred megabytes at the widest nodes. */
+inline constexpr u32_t crossing_nodes_log2_k = 19;
+
+/** Bytes one checkpoint batch pins at most: its four driver calls, tens of microseconds together,
+ *  stay under 1% of the 5 ms its transfer takes at 50 GB/s. */
+inline constexpr std::size_t checkpoint_batch_bytes_k = std::size_t {256} << 20;
+
+/** Rows, as a power of two, one staging window holds at most however narrow they are: a
+ *  checkpoint batch, a half of the key staging and a batch verb's window on one shard, so a half
+ *  of 8-byte keys pins 8 MiB. */
+inline constexpr u32_t window_rows_log2_k = 20;
+
+/** Rows one checkpoint batch of rows @p row_bytes wide moves: a power of two within
+ *  @c checkpoint_batch_bytes_k, at least one and at most a window. */
+constexpr std::size_t checkpoint_batch_rows(std::size_t row_bytes) noexcept {
+    std::size_t const fitting = std::bit_floor(checkpoint_batch_bytes_k / max_of<std::size_t>(row_bytes, 1));
+    return min_of(max_of<std::size_t>(fitting, 1), power_of_two<std::size_t>(window_rows_log2_k));
+}
 
 /** One kernel instantiation's symbol, as a module lookup takes it. */
 struct vram_kernel_symbol_t {

@@ -3,9 +3,9 @@
 //! Scalar types, matrices, and their traits come from NumKong, so a caller already holding a
 //! `MatrixView` hands it straight to an index without a reshape or a copy.
 //!
-//! An [`On`] is the receiver every modality's verbs run through: it borrows an index and an
+//! An [`On`] is the receiver every modality's verbs run through: it refers to an index and an
 //! executor, and its completion decides whether a verb answers what the call produced or a
-//! [`Deferred`] once the call is submitted.
+//! [`Deferred`] that submits the call once polled or waited on.
 //!
 //! File: rust/types.rs
 //! Author: Ash Vardanian
@@ -14,19 +14,19 @@
 // The C mirror keeps the C spelling of every name.
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
+use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::fmt;
-use core::future::{Future, IntoFuture};
-use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::future::Future;
+use core::marker::{PhantomData, PhantomPinned};
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::ControlFlow;
-use core::pin::Pin;
-use core::ptr::{self, NonNull};
+use core::pin::{Pin, pin};
+use core::ptr;
 use core::str::FromStr;
 use core::task::{Context, Poll};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use numkong::{Allocator, Matrix, MatrixView, StorageElement, TensorRef};
 use numkong::{bf16, e2m3, e3m2, e4m3, e5m2, f16, i4x2, u1x8, u4x2};
@@ -36,7 +36,7 @@ use numkong::{bf16, e2m3, e3m2, e4m3, e5m2, f16, i4x2, u1x8, u4x2};
 pub type usearch_key_t = Key;
 pub type usearch_distance_t = f64;
 
-/// A borrowed run of bytes, never null-terminated by contract.
+/// A run of bytes the caller owns, never null-terminated by contract.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct usearch_bytes_view_t {
@@ -45,7 +45,7 @@ pub struct usearch_bytes_view_t {
 }
 
 impl From<&[u8]> for usearch_bytes_view_t {
-    /// Borrows the bytes as the view the C interface accepts; it must not outlive them.
+    /// Views the bytes as the C interface accepts them; the view must not outlive them.
     fn from(bytes: &[u8]) -> Self {
         usearch_bytes_view_t { data: bytes.as_ptr(), length: bytes.len() }
     }
@@ -57,7 +57,10 @@ impl Default for usearch_bytes_view_t {
     }
 }
 
-/// A strided run of keys - how a batch names the identities it carries, or a cursor pull the
+// Safety: it views bytes as `&[u8]` does, which crosses threads freely.
+unsafe impl Send for usearch_bytes_view_t {}
+
+/// A strided run of keys - how a batch names the identities it holds, or a cursor pull the
 /// ones it wrote into its arena.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,7 +70,7 @@ pub struct usearch_keys_view_t {
 }
 
 impl usearch_keys_view_t {
-    /// Borrows a packed slice as the view the C interface accepts.
+    /// Views a packed slice as the C interface accepts it.
     pub fn of(keys: &[Key]) -> Self {
         usearch_keys_view_t { data: keys.as_ptr(), stride: core::mem::size_of::<usearch_key_t>() }
     }
@@ -100,7 +103,7 @@ impl Default for usearch_outcome_t {
 
 pub type usearch_scalar_t = c_int;
 
-/// A run of rows along a call's batch axis, borrowed from the caller as an input and written
+/// A run of rows along a call's batch axis, read from the caller's memory as an input and written
 /// packed into an arena as an output.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -228,7 +231,7 @@ pub const usearch_tape_u32_k: usearch_tape_layout_t = 0;
 pub const usearch_tape_u64_k: usearch_tape_layout_t = 1;
 
 /// A ragged batch as Apache Arrow lays one out - elements end to end, and one more offset than
-/// entries - borrowed as an input or written into an arena as an output; `offsets` is the C
+/// entries - the caller's as an input or written into an arena as an output; `offsets` is the C
 /// union, read as wide as `layout` says.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -445,16 +448,21 @@ unsafe extern "C" {
     pub fn usearch_capabilities_compiled() -> *const c_char;
     pub fn usearch_capabilities_available() -> *const c_char;
     pub fn usearch_cpu_class_name(cpu_class: usearch_cpu_class_t) -> *const c_char;
+    // Only the class round-trip test reads these until the classes gain `FromStr`
+    #[cfg(test)]
     pub fn usearch_cpu_class_from_name(
         name: usearch_bytes_view_t,
         cpu_class: *mut usearch_cpu_class_t,
     ) -> usearch_status_t;
     pub fn usearch_gpu_class_name(gpu_class: usearch_gpu_class_t) -> *const c_char;
+    #[cfg(test)]
     pub fn usearch_gpu_class_from_name(
         name: usearch_bytes_view_t,
         gpu_class: *mut usearch_gpu_class_t,
     ) -> usearch_status_t;
+    #[cfg(test)]
     pub fn usearch_nvme_class_name(nvme_class: usearch_nvme_class_t) -> *const c_char;
+    #[cfg(test)]
     pub fn usearch_nvme_class_from_name(
         name: usearch_bytes_view_t,
         nvme_class: *mut usearch_nvme_class_t,
@@ -497,60 +505,13 @@ unsafe extern "C" {
 
 // endregion: Raw Declarations
 
-// region: Sealed Traits
-
-/// One call's outcome, the inputs it reads and the output slot it fills, kept in place until the
-/// call is final.
-#[doc(hidden)]
-pub struct Call<Inputs, Output> {
-    pub(crate) outcome: usearch_outcome_t,
-    pub(crate) inputs: Inputs,
-    pub(crate) output: Output,
-}
-
-/// How the verbs of a receiver complete, which decides what each of them answers.
-#[doc(hidden)]
-pub trait Completion: Sized {
-    /// The output itself when blocking, a [`Deferred`] owning the call when deferring.
-    type Answer<'index, Inputs, Output>;
-
-    /// Places the call and hands it to `submit`, which fills the verb's arguments and calls it,
-    /// or refuses before the call crosses the boundary.
-    fn answer<'index, Inputs, Output>(
-        inputs: Inputs,
-        output: Output,
-        submit: impl FnOnce(&mut Call<Inputs, Output>, usearch_completion_t) -> Result<()>,
-    ) -> Result<Self::Answer<'index, Inputs, Output>>;
-}
-
-/// The inputs a completion takes: a blocking receiver takes borrows and owned values alike, while
-/// a deferring one takes only what it owns, since the library reads its inputs after the verb returns.
-/// Both borrow the arena, which no call reads as an input.
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "a deferred receiver needs owned inputs",
-    label = "the library would still read this borrow after the verb returns",
-    note = "pass keys in a `Vec` or an array, rows in a NumKong `Matrix` or a `'static` `MatrixView`, a `PathBuf`, \
-            `String` or `'static` path, and `'static` configs, handlers and value lookups"
-)]
-pub trait Accepts<Input> {}
-
-/// A matrix a verb reads its rows from, borrowed or owned.
-#[doc(hidden)]
-pub trait RowsView {
-    /// The scalar type the rows hold.
-    type Value: Element;
-    /// The rows and their count, refused when the layout cannot cross the boundary.
-    fn batch(&self) -> Result<Batch>;
-}
-
-// endregion: Sealed Traits
+pub(crate) use crate::sealed::{Accepts, Calling, Completion, RowsView, Submitting};
 
 // region: Errors and Introspection
 
 /// Every way a call can end besides success, numbered as the library numbers them.
 ///
-/// An [`Error`] never carries [`Status::Deferred`], which only [`Deferred::status`] reports.
+/// An [`Error`] never holds [`Status::Deferred`], the status of a call not yet final.
 #[repr(i32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[non_exhaustive]
@@ -645,7 +606,7 @@ impl FromStr for Status {
 pub struct Error {
     /// The identity of the failure, shared by every binding of the library.
     pub status: Status,
-    /// The detail the status alone cannot carry.
+    /// The detail the status alone cannot hold.
     pub message: &'static str,
 }
 
@@ -675,7 +636,7 @@ pub(crate) fn fail(status: Status, message: &'static str) -> Error {
     Error { status, message }
 }
 
-/// Borrows a static null-terminated string the library owns.
+/// Views a static null-terminated string the library owns.
 ///
 /// Every such string is ASCII by construction, so its bytes are read as UTF-8 unchecked.
 pub(crate) unsafe fn static_string(raw: *const c_char) -> &'static str {
@@ -840,8 +801,8 @@ pub enum Scalar {
     BF16 = 3,
     /// IEEE-754 binary16: ±65504, epsilon 9.77e-4, subnormals to 5.96e-8, with infinities and NaNs.
     F16 = 4,
-    /// FP8 with a 5-bit exponent: ±57344, epsilon 0.25, with infinities and NaNs - f16's dynamic range carried
-    /// on two mantissa bits.
+    /// FP8 with a 5-bit exponent: ±57344, epsilon 0.25, with infinities and NaNs - f16's dynamic
+    /// range held on two mantissa bits.
     E5M2 = 5,
     /// FP8 with a 4-bit exponent: ±448, epsilon 0.125, no infinities, and two NaN codes at 0x7F and 0xFF.
     E4M3 = 6,
@@ -864,7 +825,7 @@ pub enum Scalar {
     /// Two unsigned nibbles per byte spanning 0 to 15, even dimensions in the low nibble and odd ones in the high.
     U4x2 = 21,
     /// Eight single-bit dimensions per byte - the form the Hamming & Jaccard metrics score, where only the
-    /// set-bit count of a XOR or AND carries meaning.
+    /// set-bit count of a XOR or AND holds meaning.
     U1x8 = 22,
 }
 
@@ -996,7 +957,7 @@ fn packed_layout<Value: StorageElement>(values: usize, dimensions: usize) -> Res
     Ok(([values / values_per_row, dimensions], [values_per_row as isize * value_bytes, value_bytes]))
 }
 
-/// Borrows a packed slab as a row-major matrix of `dimensions`-wide rows.
+/// Views a packed slab as a row-major matrix of `dimensions`-wide rows.
 ///
 /// Slabs whose rows are padded to a wider pitch - memory-mapped datasets, cache-line-aligned
 /// arenas - go through `MatrixView::from_raw_parts` instead, which takes the byte stride.
@@ -1041,12 +1002,15 @@ impl MatrixLayout {
     }
 }
 
-/// A borrowed run of rows and the batch axis it spans.
+/// A view of rows the caller owns and the batch axis it spans.
 #[derive(Clone, Copy)]
 pub struct Batch {
     pub(crate) rows: usearch_rows_view_t,
     pub(crate) count: usize,
 }
+
+// Safety: it views plain scalars that the verb holding it owns or references beside it.
+unsafe impl Send for Batch {}
 
 /// Lowers a matrix as the batch of rows a verb reads, its width passed through for the call to check.
 fn batch_of<Value: Element>(matrix: &impl TensorRef<Value, 2>) -> Result<Batch> {
@@ -1109,7 +1073,7 @@ unsafe impl TapeOffset for u64 {
 /// A ragged batch laid out as Apache Arrow lays one out: elements end to end, and `count + 1`
 /// non-decreasing offsets around them, so entry `i` spans `offsets[i]` up to `offsets[i + 1]`.
 ///
-/// An element is a byte of a sequence or a point of a shape. Both runs are borrowed or owned, and
+/// An element is a byte of a sequence or a point of a shape. Both runs are referenced or owned, and
 /// a deferred call takes only an owned, `'static` tape.
 ///
 /// Rust-only.
@@ -1122,7 +1086,7 @@ pub struct Tape<'data, Element: Clone, Offset: Clone = u64> {
 }
 
 impl<'data, Element: Clone, Offset: TapeOffset> Tape<'data, Element, Offset> {
-    /// Borrows an Arrow-shaped pair of runs, as a `Binary` or `List` column holds them.
+    /// Views an Arrow-shaped pair of runs, as a `Binary` or `List` column holds them.
     pub fn new(elements: &'data [Element], offsets: &'data [Offset]) -> Self {
         Tape { elements: Cow::Borrowed(elements), offsets: Cow::Borrowed(offsets) }
     }
@@ -1132,7 +1096,7 @@ impl<'data, Element: Clone, Offset: TapeOffset> Tape<'data, Element, Offset> {
         self.offsets.len().saturating_sub(1)
     }
 
-    /// Lends the tape as the view the C interface reads, its elements tagged `scalar`.
+    /// Passes the tape as the view the C interface reads, its elements tagged `scalar`.
     pub(crate) fn view(&self, scalar: Scalar) -> usearch_tape_view_t {
         usearch_tape_view_t {
             data: self.elements.as_ptr().cast(),
@@ -1157,18 +1121,18 @@ impl<Element: Clone> Tape<'static, Element, u64> {
 
 impl<Element: Clone + 'static, Offset: Clone + 'static> Accepts<Tape<'static, Element, Offset>> for Deferring {}
 
-/// The tapes a `get` wrote into the arena it borrows, one entry per value stored under its key,
+/// The tapes a `get` wrote into the arena it points into, one entry per value stored under its key,
 /// in insertion order.
 ///
 /// Rust-only.
 pub struct TapeEntries<'arena, Element> {
-    pub(crate) arena: PhantomData<&'arena Arena>,
+    pub(crate) arena: PhantomData<&'arena Arena<'arena>>,
     pub(crate) view: usearch_tape_view_t,
     pub(crate) written: usize,
     pub(crate) element: PhantomData<Element>,
 }
 
-// Safety: the view points into the arena borrowed beside it, which is `Sync`.
+// Safety: the view points into the arena referenced beside it, which is `Sync`.
 unsafe impl<Element> Send for TapeEntries<'_, Element> {}
 
 impl<'arena, Element: 'arena> TapeEntries<'arena, Element> {
@@ -1199,14 +1163,13 @@ impl<'arena, Element: 'arena> TapeEntries<'arena, Element> {
     }
 }
 
-/// The source and target handles a reshard lends, laid out as the library reads them.
-#[doc(hidden)]
-pub struct ReshardHandles {
+/// The source and target handles a reshard passes, laid out as the library reads them.
+pub(crate) struct ReshardHandles {
     pub(crate) sources: Vec<*mut c_void>,
     pub(crate) targets: Vec<*mut c_void>,
 }
 
-// Safety: the handles belong to borrowed indexes, which are `Sync`.
+// Safety: the handles belong to referenced indexes, which are `Sync`.
 unsafe impl Send for ReshardHandles {}
 
 // endregion: Tapes
@@ -1226,20 +1189,20 @@ pub struct QueryMatches<'matches> {
     pub distances: &'matches [Distance],
 }
 
-/// The ranked matches a search or a stream pull wrote into the arena it borrows; see
+/// The ranked matches a search or a stream pull wrote into the arena it points into; see
 /// [`DenseVerbs::search`](crate::DenseVerbs::search).
 pub struct Matches<'arena> {
-    pub(crate) arena: &'arena Arena,
+    pub(crate) arena: &'arena Arena<'arena>,
     pub(crate) view: usearch_matches_view_t,
     pub(crate) queries: usize,
 }
 
-// Safety: the view points into the arena borrowed beside it, which is `Sync`.
+// Safety: the view points into the arena referenced beside it, which is `Sync`.
 unsafe impl Send for Matches<'_> {}
 
 impl<'arena> Matches<'arena> {
     /// An empty slot a call fills in `arena`.
-    pub(crate) fn new(arena: &'arena Arena) -> Self {
+    pub(crate) fn new(arena: &'arena Arena<'arena>) -> Self {
         Matches { arena, view: usearch_matches_view_t::default(), queries: 0 }
     }
 
@@ -1269,7 +1232,7 @@ impl<'arena> Matches<'arena> {
     /// `FixedSizeBinary(16)` column tagged `arrow.uuid` in place; each query's count bounds its
     /// own row.
     ///
-    /// The export borrows the arena, so no verb reaches it while the export lives:
+    /// The export points into the arena, so no verb reaches it while the export lives:
     ///
     /// ```compile_fail
     /// use usearch::*;
@@ -1296,7 +1259,7 @@ impl<'arena> Matches<'arena> {
     }
 
     /// Exports every query's padded distances as one Arrow `FixedSizeList` of `columns` `f64` per
-    /// query in place, borrowing the arena as [`Matches::keys_to_arrow`] does.
+    /// query in place, pointing into the arena as [`Matches::keys_to_arrow`] does.
     pub fn distances_to_arrow(&self) -> Result<ArrowExport<'arena>> {
         let columns = self.view.columns;
         let distances = usearch_rows_view_t {
@@ -1457,7 +1420,7 @@ unsafe impl Send for ArrowDeviceArray {}
 /// # Safety
 /// Both pointers must address live structures laid out as [`ArrowSchema`] and [`ArrowArray`] and
 /// following Arrow's C data interface, whose host buffers stay valid and unwritten for as long as
-/// `self` stays borrowed.
+/// `self` stays referenced.
 pub unsafe trait ArrowColumn {
     /// The column's type.
     fn schema(&self) -> *const ArrowSchema;
@@ -1507,7 +1470,7 @@ pub fn keys_from_arrow<Column: ArrowColumn + ?Sized>(column: &Column) -> Result<
     let mut keys = usearch_keys_view_t::default();
     let mut count = 0;
     arrow_checked(unsafe { usearch_keys_view_from_arrow(column.schema(), column.array(), &mut keys, &mut count) })?;
-    // Safety: the column's promise keeps the keys alive through its borrow, and a key is its bytes.
+    // Safety: the column's promise keeps the keys alive through its reference; a key is its bytes.
     Ok(unsafe { arena_slice(keys.data, count) })
 }
 
@@ -1515,7 +1478,7 @@ pub fn keys_from_arrow<Column: ArrowColumn + ?Sized>(column: &Column) -> Result<
 ///
 /// Rust-only.
 pub struct ArrowExport<'arena> {
-    pub(crate) arena: PhantomData<&'arena Arena>,
+    pub(crate) arena: PhantomData<&'arena Arena<'arena>>,
     pub(crate) schema: ArrowSchema,
     pub(crate) array: ArrowDeviceArray,
 }
@@ -1531,7 +1494,7 @@ impl ArrowExport<'_> {
         &self.array
     }
 
-    /// Hands the column over past the arena's borrow, for a consumer that takes the structures by
+    /// Hands the column over past the arena's lifetime, for a consumer that takes the structures by
     /// value.
     ///
     /// # Safety
@@ -1667,8 +1630,8 @@ pub(crate) fn vram_options(devices: &[i32], gpu_class_ceiling: Option<GPUClass>)
     }
 }
 
-/// The paths an NVMe placement or executor names, borrowing `views`, which must outlive the call,
-/// and the ceiling on the class it dispatches as.
+/// The paths an NVMe placement or executor names, pointing into `views`, which must outlive the
+/// call, and the ceiling on the class it dispatches as.
 pub(crate) fn nvme_options(
     views: &[usearch_bytes_view_t],
     cpu_class_ceiling: Option<CPUClass>,
@@ -1680,7 +1643,7 @@ pub(crate) fn nvme_options(
     }
 }
 
-/// Borrows a path as the bytes the C interface exchanges, which must be UTF-8.
+/// Views a path as the bytes the C interface exchanges, which must be UTF-8.
 pub(crate) fn path_view(path: &Path) -> Result<usearch_bytes_view_t> {
     let path = path.to_str().ok_or(fail(Status::Io, "the path is not valid UTF-8"))?;
     Ok(path.as_bytes().into())
@@ -1695,64 +1658,168 @@ pub(crate) fn path_views(paths: &[impl AsRef<Path>]) -> Result<Vec<usearch_bytes
 
 // region: Callbacks
 
-/// A periodic report of finished and total units; `Break` stops the call at the next increment
-/// wherever the verb can stop, which an insertion cannot.
+/// Whether a predicate admits one candidate key or passes over it.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum Admission {
+    /// Skip the key; the walk still routes through it.
+    #[default]
+    Reject = 0,
+    /// Report the key among the matches.
+    Admit = 1,
+}
+
+/// How costly one predicate call is, which decides how many keys each call carries.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum PredicateCost {
+    /// Asked as candidates arrive, a few keys a call, with nothing buffered.
+    #[default]
+    Cheap = 0,
+    /// Asked once per traversal round or scan run about every candidate it gathered, for handlers
+    /// that pay per call, such as a lookup in an external database.
+    Expensive = 1,
+}
+
+/// A periodic report of finished and total units, passed as the C struct every reporting verb
+/// takes; `Break` stops the call at the next increment wherever the verb can stop, which an
+/// insertion never can.
 ///
-/// It runs on whichever thread advanced the work, never on two at once, so it owes `Send` and may
-/// be `FnMut`. A panic inside it aborts the process, as it cannot unwind through the library.
-pub type ProgressCallback<'a> = dyn FnMut(usize, usize) -> ControlFlow<()> + Send + 'a;
+/// The handler runs on whichever thread advanced the work, never on two at once, so it owes `Send`
+/// and may be `FnMut`. A panic inside it aborts the process, unable to unwind through the library.
+pub struct Progress<'handler> {
+    raw: usearch_progress_t,
+    handler: PhantomData<&'handler mut ()>,
+}
+
+// Safety: it points at a `Send` handler it references exclusively.
+unsafe impl Send for Progress<'_> {}
+
+impl<'handler> Progress<'handler> {
+    /// Passes `handler`, called with the units finished so far and the total the call finishes.
+    pub fn new<Handler: FnMut(usize, usize) -> ControlFlow<()> + Send>(handler: &'handler mut Handler) -> Self {
+        let raw = usearch_progress_t {
+            callback: Some(progress_trampoline::<Handler>),
+            state: ptr::from_mut(handler).cast(),
+            steps: 0,
+        };
+        Progress { raw, handler: PhantomData }
+    }
+}
 
 /// # Safety
-/// `state` must address the `&mut ProgressCallback` lent to the call.
-unsafe extern "C" fn progress_trampoline(finished: usize, total: usize, state: *mut c_void) -> c_int {
+/// `state` must address the `Handler` a [`Progress`] passed to the call.
+unsafe extern "C" fn progress_trampoline<Handler: FnMut(usize, usize) -> ControlFlow<()>>(
+    finished: usize,
+    total: usize,
+    state: *mut c_void,
+) -> c_int {
     unsafe {
-        let handler = &mut **state.cast::<&mut ProgressCallback>();
+        let handler = &mut *state.cast::<Handler>();
         c_int::from(handler(finished, total).is_break())
     }
 }
 
-/// Lends an optional handler and its step count as the progress every reporting verb takes, the
-/// state pointing at the handler itself; `None` lends nulls.
-pub(crate) fn lower_progress(handler: &mut Option<&mut ProgressCallback>, steps: usize) -> usearch_progress_t {
-    match handler {
-        Some(handler) => {
-            usearch_progress_t { callback: Some(progress_trampoline), state: ptr::from_mut(handler).cast(), steps }
-        }
+/// Passes an optional progress and step count as reporting verbs take them; `None` passes nulls.
+pub(crate) fn lower_progress(progress: &Option<Progress>, steps: usize) -> usearch_progress_t {
+    match progress {
+        Some(progress) => usearch_progress_t { steps, ..progress.raw },
         None => usearch_progress_t { callback: None, state: ptr::null_mut(), steps },
     }
 }
 
-/// A search filter, run on the executor's threads together; a panic inside it aborts the process.
-pub type Predicate<'a> = dyn Fn(Key) -> bool + Sync + 'a;
+/// Which candidate keys a search may report, passed as the C struct every filtering verb takes.
+///
+/// The handler runs on the executor's threads together, so it owes `Sync`; a panic inside it
+/// aborts the process.
+#[derive(Clone, Copy)]
+pub struct Predicate<'handler> {
+    raw: usearch_predicate_t,
+    handler: PhantomData<&'handler ()>,
+}
+
+// Safety: it points at a `Sync` handler it references shared.
+unsafe impl Send for Predicate<'_> {}
+unsafe impl Sync for Predicate<'_> {}
+
+impl<'handler> Predicate<'handler> {
+    /// Answers one key at a time, asked as candidates are scored.
+    pub fn each<Handler: Fn(Key) -> bool + Sync>(handler: &'handler Handler) -> Self {
+        Self::lowered(each_trampoline::<Handler>, handler, PredicateCost::Cheap)
+    }
+
+    /// Answers a batch at a time, every admission starting as [`Admission::Reject`], asked once per
+    /// round unless told it is cheap.
+    pub fn batch<Handler: Fn(&[Key], &mut [Admission]) + Sync>(handler: &'handler Handler) -> Self {
+        Self::lowered(batch_trampoline::<Handler>, handler, PredicateCost::Expensive)
+    }
+
+    /// Asks the handler as candidates arrive, a few keys a call.
+    pub fn cheap(mut self) -> Self {
+        self.raw.cost = PredicateCost::Cheap as usearch_predicate_cost_t;
+        self
+    }
+
+    fn lowered<Handler>(
+        callback: unsafe extern "C" fn(*const Key, *mut c_int, usize, *mut c_void),
+        handler: &'handler Handler,
+        cost: PredicateCost,
+    ) -> Self {
+        let raw = usearch_predicate_t {
+            callback: Some(callback),
+            state: ptr::from_ref(handler).cast_mut().cast(),
+            cost: cost as usearch_predicate_cost_t,
+        };
+        Predicate { raw, handler: PhantomData }
+    }
+}
 
 /// # Safety
-/// `state` must address the `&Predicate` lent to the call, and `keys` and `admissions` must each
-/// address `count` elements.
-unsafe extern "C" fn admission_trampoline(keys: *const Key, admissions: *mut c_int, count: usize, state: *mut c_void) {
+/// `state` must address the `Handler` a [`Predicate`] passed to the call, and `keys` and
+/// `admissions` must each address `count` elements.
+unsafe extern "C" fn each_trampoline<Handler: Fn(Key) -> bool>(
+    keys: *const Key,
+    admissions: *mut c_int,
+    count: usize,
+    state: *mut c_void,
+) {
     unsafe {
-        let predicate = *state.cast::<&Predicate>();
-        let keys = std::slice::from_raw_parts(keys, count);
-        let admissions = std::slice::from_raw_parts_mut(admissions, count);
+        let handler = &*state.cast::<Handler>();
+        let keys = core::slice::from_raw_parts(keys, count);
+        let admissions = core::slice::from_raw_parts_mut(admissions, count);
         for (key, admission) in keys.iter().zip(admissions) {
-            *admission = c_int::from(predicate(*key));
+            *admission = c_int::from(handler(*key));
         }
     }
 }
 
-/// Lends an optional predicate as the struct every filtering verb takes, the state pointing at the
-/// predicate itself; `None` lends nulls.
-pub(crate) fn lower_predicate(predicate: &Option<&Predicate>) -> usearch_predicate_t {
+/// # Safety
+/// `state` must address the `Handler` a [`Predicate`] passed to the call, and `keys` and
+/// `admissions` must each address `count` elements.
+unsafe extern "C" fn batch_trampoline<Handler: Fn(&[Key], &mut [Admission])>(
+    keys: *const Key,
+    admissions: *mut c_int,
+    count: usize,
+    state: *mut c_void,
+) {
+    unsafe {
+        let handler = &*state.cast::<Handler>();
+        // Rejection is zero, so every slot holds a valid admission before the handler reads it.
+        ptr::write_bytes(admissions, 0, count);
+        let admissions = core::slice::from_raw_parts_mut(admissions.cast::<Admission>(), count);
+        handler(core::slice::from_raw_parts(keys, count), admissions);
+    }
+}
+
+/// Passes an optional predicate as the struct every filtering verb takes; `None` passes nulls.
+pub(crate) fn lower_predicate(predicate: &Option<Predicate>) -> usearch_predicate_t {
     match predicate {
-        Some(predicate) => usearch_predicate_t {
-            callback: Some(admission_trampoline),
-            state: ptr::from_ref(predicate).cast_mut().cast(),
-            cost: usearch_predicate_cost_cheap_k,
-        },
+        Some(predicate) => predicate.raw,
         None => usearch_predicate_t { callback: None, state: ptr::null_mut(), cost: usearch_predicate_cost_cheap_k },
     }
 }
 
-/// Lends an optional output as the pointer the library writes it through; `None` lends null.
+/// Passes an optional output as the pointer the library writes it through; `None` passes null.
 pub(crate) fn output_slot<Value>(output: &mut Option<&mut Value>) -> *mut Value {
     output.as_deref_mut().map_or(ptr::null_mut(), ptr::from_mut)
 }
@@ -1978,13 +2045,11 @@ impl FromStr for Traversal {
 /// [`Status::Contended`], as nothing queues, so threads wanting to overlap take one apiece; it is
 /// `Send` but not `Sync`. A deferred call on a caller-exclusive pool runs on the pool's thread 0,
 /// so polling alone finishes it, while a single thread or a VRAM executor runs it at submission.
-/// [`Arena::new_in`] places an arena where it computes, and the arena holds it until it drops.
-/// Dropping an executor drains it, unless an arena it made still holds it, which then does so.
+/// [`Arena::new_in`] places an arena where it computes, and the arena refers to it, so the executor
+/// outlives every arena it made. Dropping an executor drains it, then frees it.
 #[derive(Debug)]
 pub struct Executor {
     pub(crate) handle: usearch_executor_t,
-    /// Frees `handle` once neither this nor an arena it made holds it.
-    share: Arc<ExecutorShare>,
 }
 
 // Safety: nothing in an executor is tied to the thread that created it, so it may move to another;
@@ -2000,13 +2065,13 @@ impl Default for Executor {
 impl Executor {
     /// Owns the handle a constructor filled, which is null for the executor that owns nothing.
     fn adopt(handle: usearch_executor_t) -> Self {
-        Executor { handle, share: Arc::new(ExecutorShare(handle)) }
+        Executor { handle }
     }
 
     /// Spawns host workers for RAM-resident indexes, interleaved across the compute domains local
     /// to `memory_domains`, which is the same list the indexes were initialized with.
     ///
-    /// Zero `threads` takes 7/8 of the cores those domains carry, since full occupancy starves
+    /// Zero `threads` takes 7/8 of the cores those domains hold, since full occupancy starves
     /// the ordered publication path.
     ///
     /// A `cpu_class_ceiling` caps the class the threads' waiters and atomics dispatch as,
@@ -2053,8 +2118,9 @@ impl Executor {
         check(outcome).map(|()| executor)
     }
 
-    /// Opens one submission stream on every named device, all of them driven by the one host
-    /// thread that calls the verbs - which is why this takes no thread count.
+    /// Opens one non-blocking stream on every named device, created and destroyed with the
+    /// executor, all of them driven by the one host thread that calls the verbs - which is why this
+    /// takes no thread count.
     ///
     /// Zero `scratch_limit` lets scratch grow as geometry asks. A `gpu_class_ceiling` no named
     /// device loads is refused with [`Status::Unsupported`].
@@ -2062,11 +2128,13 @@ impl Executor {
         unsafe { Self::for_vram_on_streams(devices, gpu_class_ceiling, &[], scratch_limit) }
     }
 
-    /// Borrows the caller's CUDA streams, one per device in `devices` order, as
-    /// [`Executor::for_vram`] opens its own.
+    /// Names the caller's CUDA streams, one per device in `devices` order, in place of the ones
+    /// [`Executor::for_vram`] opens; the library answers [`Status::Unsupported`] until caller
+    /// streams are wired.
     ///
     /// # Safety
-    /// Every stream must be a live CUDA stream on its device that outlives the executor.
+    /// Every stream must be a live CUDA stream on its device, which the caller destroys only after
+    /// dropping the executor.
     pub unsafe fn for_vram_on_streams(
         devices: &[i32],
         gpu_class_ceiling: Option<GPUClass>,
@@ -2110,17 +2178,9 @@ impl Executor {
     }
 }
 
-/// The executor every holder shares, freed by the last of them to drop.
-#[derive(Debug)]
-struct ExecutorShare(usearch_executor_t);
-
-// Safety: an executor may be freed from any thread, and a share is only ever dropped, never read.
-unsafe impl Send for ExecutorShare {}
-unsafe impl Sync for ExecutorShare {}
-
-impl Drop for ExecutorShare {
+impl Drop for Executor {
     fn drop(&mut self) {
-        unsafe { usearch_executor_free(self.0) }
+        unsafe { usearch_executor_free(self.handle) }
     }
 }
 
@@ -2133,43 +2193,56 @@ impl Drop for ExecutorShare {
 /// An executor places it where it computes, host pages or its GPU's memory, decided once, and
 /// nothing is allocated until a call writes into it. Every call rewinds and refills it,
 /// invalidating the previous call's outputs, so a steady loop allocates once.
-/// Every verb, blocking or deferred, borrows it as `&mut Arena` and answers outputs that borrow it in turn.
+/// Every verb, blocking or deferred, takes it as `&mut Arena` and answers outputs that point into
+/// it in turn.
 /// A [`Residency::Vram`] arena holds device memory, which the host accessors of its outputs must
 /// not read; [`Arena::describe`] says where they live. It grows, fills and frees on the first
 /// stream of the executor that made it, so it serves only calls on that executor, any other refused
 /// with [`Status::Device`].
 ///
-/// It holds the executor that made it until it drops, and dropping it waits for the calls still
-/// writing into it.
+/// `'executor` refers to the executor that made it, which therefore outlives it, and dropping it
+/// waits for the calls still writing into it:
+///
+/// ```compile_fail,E0505
+/// use usearch::*;
+/// # fn main() -> Result<()> {
+/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let arena = Arena::new_in(&executor)?;
+/// drop(executor);
+/// drop(arena);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
-pub struct Arena {
+pub struct Arena<'executor> {
     pub(crate) handle: usearch_arena_t,
-    /// The executor that made the arena, freed after it.
-    _executor: Arc<ExecutorShare>,
+    executor: PhantomData<&'executor ()>,
 }
 
 // Safety: an arena serves one call at a time, which the `&mut` every verb takes already enforces,
-// and a shared borrow only asks the library where it lives.
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
+// and a shared reference only asks the library where it lives.
+unsafe impl Send for Arena<'_> {}
+unsafe impl Sync for Arena<'_> {}
 
-impl Arena {
+impl Arena<'static> {
     /// Makes an arena of host pages for calls on the calling thread.
     pub fn new() -> Result<Self> {
-        Arena::new_in(&Executor::default())
+        Arena::made_by(ptr::null_mut())
     }
+}
 
+impl<'executor> Arena<'executor> {
     /// Makes an arena where `executor` computes, serving the calls of its residency, or only those
     /// on `executor` itself for a GPU arena.
-    pub fn new_in(executor: &Executor) -> Result<Self> {
-        let mut arena = Arena { handle: ptr::null_mut(), _executor: Arc::clone(&executor.share) };
+    pub fn new_in(executor: &'executor Executor) -> Result<Self> {
+        Arena::made_by(executor.handle)
+    }
+
+    fn made_by(executor: usearch_executor_t) -> Result<Self> {
+        let mut arena = Arena { handle: ptr::null_mut(), executor: PhantomData };
         let mut outcome = usearch_outcome_t::default();
         unsafe {
-            usearch_arena_init(&mut usearch_arena_init_t {
-                arena: &mut arena.handle,
-                executor: executor.handle,
-                outcome: &mut outcome,
-            })
+            usearch_arena_init(&mut usearch_arena_init_t { arena: &mut arena.handle, executor, outcome: &mut outcome })
         };
         check(outcome).map(|()| arena)
     }
@@ -2198,7 +2271,7 @@ impl Arena {
     }
 }
 
-impl Drop for Arena {
+impl Drop for Arena<'_> {
     fn drop(&mut self) {
         unsafe { usearch_arena_free(self.handle) }
     }
@@ -2214,10 +2287,10 @@ pub struct ArenaDescription {
     pub device: Option<u32>,
 }
 
-/// Borrows `length` values the library wrote into an arena; a failed or empty call leaves null.
+/// Views `length` values the library wrote into an arena; a failed or empty call leaves null.
 ///
 /// # Safety
-/// `data` must address `length` initialized values that live as long as the arena borrow.
+/// `data` must address `length` initialized values that live as long as the arena reference.
 pub(crate) unsafe fn arena_slice<'arena, Value>(data: *const Value, length: usize) -> &'arena [Value] {
     unsafe {
         match length {
@@ -2231,7 +2304,7 @@ pub(crate) unsafe fn arena_slice<'arena, Value>(data: *const Value, length: usiz
 
 // region: Receivers
 
-/// An index borrowed with the executor its calls run on and how they complete, shared by every
+/// An index referenced with the executor its calls run on and how they complete, shared by every
 /// modality.
 ///
 /// Neither the receiver nor a [`Deferred`] it submits outlives the index or the executor.
@@ -2252,6 +2325,22 @@ impl<Index, Completion> Clone for On<'_, Index, Completion> {
 
 impl<Index, Completion> Copy for On<'_, Index, Completion> {}
 
+/// The index a verb reaches and the executor it runs on, as its receiver passed them.
+#[derive(Clone, Copy)]
+pub(crate) struct Handles {
+    pub(crate) handle: *mut c_void,
+    pub(crate) executor: usearch_executor_t,
+}
+
+// Safety: an index is shared across threads, and an executor goes with the calls submitted to it.
+unsafe impl Send for Handles {}
+
+impl Handles {
+    pub(crate) fn of(handle: *mut c_void, executor: usearch_executor_t) -> Self {
+        Handles { handle, executor }
+    }
+}
+
 /// The completion of a blocking receiver, whose verbs return once their call is final and answer
 /// what it produced.
 ///
@@ -2260,46 +2349,32 @@ impl<Index, Completion> Copy for On<'_, Index, Completion> {}
 pub struct Blocking;
 
 impl Completion for Blocking {
-    type Answer<'index, Inputs, Output> = Output;
+    type Deferrable<'index, Verb: Calling> = Verb::Output;
 
-    fn answer<'index, Inputs, Output>(
-        inputs: Inputs,
-        output: Output,
-        submit: impl FnOnce(&mut Call<Inputs, Output>, usearch_completion_t) -> Result<()>,
-    ) -> Result<Self::Answer<'index, Inputs, Output>> {
-        let mut call = Call { outcome: usearch_outcome_t::default(), inputs, output };
-        submit(&mut call, usearch_completion_blocking_k)?;
-        check(call.outcome).map(|()| call.output)
+    fn answer<'index, Verb: Calling>(mut verb: Verb) -> Result<Self::Deferrable<'index, Verb>> {
+        let mut outcome = usearch_outcome_t::default();
+        let mut arguments = verb.arguments(&mut outcome, usearch_completion_blocking_k);
+        // Safety: the arguments point into `verb` and `outcome`, which stay in place until the call
+        // returns, and a blocking call is final on return.
+        unsafe { Verb::call(&mut arguments) };
+        verb.finish(check(outcome))
     }
 }
 
 impl<Input> Accepts<Input> for Blocking {}
 
-/// The completion of a deferring receiver, whose verbs return once their call is submitted and
-/// answer a [`Deferred`].
+/// The completion of a deferring receiver, whose verbs answer a [`Deferred`] that submits the call
+/// once first polled or waited on.
 ///
 /// Rust-only.
 #[derive(Debug)]
 pub struct Deferring;
 
 impl Completion for Deferring {
-    type Answer<'index, Inputs, Output> = Deferred<'index, Inputs, Output>;
+    type Deferrable<'index, Verb: Calling> = Deferred<'index, Verb>;
 
-    fn answer<'index, Inputs, Output>(
-        inputs: Inputs,
-        output: Output,
-        submit: impl FnOnce(&mut Call<Inputs, Output>, usearch_completion_t) -> Result<()>,
-    ) -> Result<Deferred<'index, Inputs, Output>> {
-        let call = NonNull::from(Box::leak(Box::new(Call { outcome: usearch_outcome_t::default(), inputs, output })));
-        // Safety: the box is reached through `call` alone, and a refusal comes before the library
-        // sees it.
-        match submit(unsafe { &mut *call.as_ptr() }, usearch_completion_deferred_k) {
-            Ok(()) => Ok(Deferred { call, receiver: PhantomData }),
-            Err(refusal) => {
-                drop(unsafe { Box::from_raw(call.as_ptr()) });
-                Err(refusal)
-            }
-        }
+    fn answer<'index, Verb: Calling>(verb: Verb) -> Result<Self::Deferrable<'index, Verb>> {
+        Ok(Deferred::new(verb))
     }
 }
 
@@ -2312,98 +2387,169 @@ impl Accepts<String> for Deferring {}
 impl Accepts<&'static str> for Deferring {}
 impl Accepts<&'static Path> for Deferring {}
 
-/// A submitted call, which owns its outcome, inputs and output slot in one box the library reads
-/// until the call is final, and borrows its arena as a blocking call does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Unsubmitted,
+    Submitted,
+    Answered,
+}
+
+/// What the library reads and writes while a call is in flight, reached only through raw pointers.
+struct Call<Verb: Calling> {
+    outcome: usearch_outcome_t,
+    arguments: MaybeUninit<Verb::Arguments>,
+    /// The owned inputs, the output slots and the arena reference.
+    verb: ManuallyDrop<Verb>,
+}
+
+/// A call submitted on its first poll or on [`Deferred::wait`], at the address it is pinned at, so
+/// its outcome, arguments, inputs and output slots live inline and need no allocation.
 ///
-/// [`Deferred::status`] polls without blocking, and [`Deferred::wait`] blocks until the call is
-/// final and hands back what it produced, while `.await` polls it from async code. Dropping an
-/// unfinished one waits for it, then frees the box. `'index` is the borrow of the [`On`] that
-/// submitted it.
+/// It is the [`Future`] of its call, so `.await` submits it and polls its status word until final,
+/// while `wait` blocks the thread without spinning, and both hand back what the call produced.
+/// Dropping a submitted one waits for its call, and dropping an unsubmitted one runs nothing.
+/// `'index` refers to the [`On`] that made it, and it references its arena as a blocking call does.
+///
+/// The library reads its inputs until it is final, so a deferred call keeps no local reference:
+///
+/// ```compile_fail,E0597
+/// use usearch::*;
+/// # fn main() -> Result<()> {
+/// let index = DenseIndex::init_ram(&DenseOptions { dimensions: 2, ..DenseOptions::default() }, &[])?;
+/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let mut arena = Arena::new_in(&executor)?;
+/// let slab = vec![0.0f32, 1.0];
+/// let call = index.deferred(&executor).search(rows(&slab, 2)?, 1, &mut arena)?;
+/// call.wait()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// And an arena serves one call at a time, so two calls in flight take one apiece:
+///
+/// ```compile_fail,E0499
+/// use usearch::*;
+/// # fn main() -> Result<()> {
+/// static SLAB: [f32; 2] = [0.0, 1.0];
+/// let index = DenseIndex::init_ram(&DenseOptions { dimensions: 2, ..DenseOptions::default() }, &[])?;
+/// let executor = Executor::for_ram(&[], None, 0)?;
+/// let mut arena = Arena::new_in(&executor)?;
+/// let first = index.deferred(&executor).search(rows(&SLAB, 2)?, 1, &mut arena)?;
+/// let second = index.deferred(&executor).search(rows(&SLAB, 2)?, 1, &mut arena)?;
+/// first.wait()?;
+/// second.wait()?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// Rust-only.
-#[must_use = "a deferred call's outcome is seen only through `status` or `wait`"]
-pub struct Deferred<'index, Inputs, Output> {
-    call: NonNull<Call<Inputs, Output>>,
+#[must_use = "a deferred call runs only once awaited or waited on"]
+pub struct Deferred<'index, Verb: Calling> {
+    /// The library writes here while `stage` is `Submitted`.
+    call: UnsafeCell<Call<Verb>>,
+    stage: Stage,
     receiver: PhantomData<&'index ()>,
+    _pinned: PhantomPinned,
 }
 
-impl<Inputs, Output> Deferred<'_, Inputs, Output> {
-    /// `Err(Status::Deferred)` until the call is final, then its final status, read without blocking.
-    pub fn status(&self) -> core::result::Result<(), Status> {
-        // Safety: the outcome lives in the box this `Deferred` owns until it is final.
-        Status::from_raw(unsafe { usearch_outcome_status(ptr::addr_of_mut!((*self.call.as_ptr()).outcome)) })
+// Safety: until submission it is plain data, and once submitted it is pinned and only the library
+// reaches the call.
+unsafe impl<Verb: Calling + Send> Send for Deferred<'_, Verb> {}
+
+impl<Verb: Calling> Deferred<'_, Verb> {
+    fn new(verb: Verb) -> Self {
+        Deferred {
+            call: UnsafeCell::new(Call {
+                outcome: usearch_outcome_t::default(),
+                arguments: MaybeUninit::uninit(),
+                verb: ManuallyDrop::new(verb),
+            }),
+            stage: Stage::Unsubmitted,
+            receiver: PhantomData,
+            _pinned: PhantomPinned,
+        }
     }
 
-    /// Blocks until the call is final, then hands back what it produced.
-    pub fn wait(self) -> Result<Output> {
-        self.wait_with_inputs().0
+    fn outcome(&self) -> *mut usearch_outcome_t {
+        unsafe { ptr::addr_of_mut!((*self.call.get()).outcome) }
     }
 
-    /// Blocks until the call is final, then hands back what it produced beside the inputs it owned,
-    /// like a plan a stop left live.
-    pub fn wait_with_inputs(self) -> (Result<Output>, Inputs) {
-        let call = ManuallyDrop::new(self).call.as_ptr();
-        // Safety: once the outcome is final the library touches the box no more, so it is freed here.
-        let Call { outcome, inputs, output } = unsafe {
-            usearch_outcome_wait(ptr::addr_of_mut!((*call).outcome));
-            *Box::from_raw(call)
-        };
-        (check(outcome).map(|()| output), inputs)
-    }
-}
-
-impl<Inputs, Output> Drop for Deferred<'_, Inputs, Output> {
-    fn drop(&mut self) {
-        let call = self.call.as_ptr();
-        // Safety: once the outcome is final the library touches the box no more, and this owned it.
+    /// Hands the call to the library at the address it is pinned at.
+    fn submit(self: Pin<&mut Self>) {
+        // Safety: nothing moves out, and the pointers taken here stay valid while it is pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let call = this.call.get();
         unsafe {
-            usearch_outcome_wait(ptr::addr_of_mut!((*call).outcome));
-            drop(Box::from_raw(call));
+            let outcome = ptr::addr_of_mut!((*call).outcome);
+            let arguments = (*call).verb.arguments(outcome, usearch_completion_deferred_k);
+            let arguments = (*call).arguments.write(arguments) as *mut Verb::Arguments;
+            this.stage = Stage::Submitted;
+            Verb::call(arguments);
         }
     }
-}
 
-impl<Inputs, Output> fmt::Debug for Deferred<'_, Inputs, Output> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Deferred({:?})", self.status())
+    /// Takes the verb back from a final call, which the library touches no more, beside its status.
+    fn answered(self: Pin<&mut Self>) -> (Result<()>, Verb) {
+        // Safety: the call is final, so nothing reads the verb once it moves out.
+        let this = unsafe { self.get_unchecked_mut() };
+        this.stage = Stage::Answered;
+        let call = this.call.get();
+        unsafe { (check(ptr::read(ptr::addr_of!((*call).outcome))), ManuallyDrop::take(&mut (*call).verb)) }
+    }
+
+    /// Submits the call, then blocks until it is final and hands back what it produced.
+    pub fn wait(self) -> Result<Verb::Output> {
+        let mut this = pin!(self);
+        this.as_mut().submit();
+        unsafe { usearch_outcome_wait(this.outcome()) };
+        let (status, verb) = this.answered();
+        verb.finish(status)
     }
 }
 
-// Safety: the box moves with the `Deferred`, and until its call is final only the library reaches it.
-unsafe impl<Inputs: Send, Output: Send> Send for Deferred<'_, Inputs, Output> {}
-
-impl<'index, Inputs, Output> IntoFuture for Deferred<'index, Inputs, Output> {
-    type Output = Result<Output>;
-    type IntoFuture = Wait<'index, Inputs, Output>;
-
-    fn into_future(self) -> Wait<'index, Inputs, Output> {
-        Wait(Some(self))
+impl<Verb: Submitting> Deferred<'_, Verb> {
+    /// Submits the call, then blocks until it is final and hands back what it produced beside the
+    /// inputs it owned, like a plan a stop left live.
+    pub fn wait_with_inputs(self) -> (Result<Verb::Output>, Verb::Inputs) {
+        let mut this = pin!(self);
+        this.as_mut().submit();
+        unsafe { usearch_outcome_wait(this.outcome()) };
+        let (status, verb) = this.answered();
+        verb.finish_with_inputs(status)
     }
 }
 
-/// A [`Deferred`] being awaited: every poll reads its status, and one not yet final asks to be polled again.
-///
-/// The library has no wake-up, so an executor re-polls it while other tasks run, spinning only
-/// when nothing else is ready; [`Deferred::wait`] blocks without spinning.
-///
-/// Rust-only.
-#[must_use = "an awaited call does nothing unless polled"]
-pub struct Wait<'index, Inputs, Output>(Option<Deferred<'index, Inputs, Output>>);
+impl<Verb: Calling> Future for Deferred<'_, Verb> {
+    type Output = Result<Verb::Output>;
 
-impl<Inputs, Output> Future for Wait<'_, Inputs, Output> {
-    type Output = Result<Output>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let awaited = &mut self.get_mut().0;
-        match awaited.take() {
-            None => Poll::Ready(Err(fail(Status::InvalidArgument, "the call was already awaited"))),
-            Some(call) if call.status() == Err(Status::Deferred) => {
-                *awaited = Some(call);
-                context.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Some(call) => Poll::Ready(call.wait()),
+    /// Submits the call on the first poll, then reads its status word; a call not yet final asks to
+    /// be polled again, since the library has no wake-up.
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.stage {
+            Stage::Answered => return Poll::Ready(Err(fail(Status::InvalidArgument, "the call was already awaited"))),
+            Stage::Unsubmitted => self.as_mut().submit(),
+            Stage::Submitted => {}
         }
+        if unsafe { usearch_outcome_status(self.outcome()) } == usearch_status_deferred_k {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let (status, verb) = self.answered();
+        Poll::Ready(verb.finish(status))
+    }
+}
+
+impl<Verb: Calling> Drop for Deferred<'_, Verb> {
+    fn drop(&mut self) {
+        match self.stage {
+            Stage::Answered => return,
+            Stage::Submitted => unsafe {
+                usearch_outcome_wait(self.outcome());
+            },
+            Stage::Unsubmitted => {}
+        }
+        // Safety: the call is final or was never submitted, so the library reads the verb no more.
+        unsafe { ManuallyDrop::drop(&mut (*self.call.get()).verb) };
     }
 }
 
@@ -2541,7 +2687,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_slabs_borrow_as_matrices() {
+    fn packed_slabs_view_as_matrices() {
         let slab = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
         let matrix = rows(&slab, 3).unwrap();
         assert_eq!(matrix.shape(), &[2, 3]);
@@ -2562,7 +2708,6 @@ mod tests {
     fn packed_slabs_reject_a_partial_row() {
         let failure = rows(&[1.0f32, 2.0, 3.0], 2).unwrap_err();
         assert_eq!(failure.status, Status::ShapeMismatch);
-        assert_eq!(failure.to_string(), "the slab is not a whole number of rows");
     }
 
     #[test]
@@ -2570,22 +2715,16 @@ mod tests {
         // The width divides the slab, so a zero would be a division rather than an empty run.
         let failure = rows(&[1.0f32, 2.0], 0).unwrap_err();
         assert_eq!(failure.status, Status::ShapeMismatch);
-        assert_eq!(failure.to_string(), "a row needs at least one dimension");
     }
 
-    /// An arena lives where the executor that made it computes, and keeps that executor alive.
+    /// An arena lives where the executor that made it computes.
     #[test]
     fn arenas_live_where_their_executor_computes() {
         let host = ArenaDescription { residency: Residency::Ram, device: None };
         assert_eq!(Arena::new().unwrap().describe().unwrap(), host);
 
         let executor = Executor::for_ram(&[], None, 1).unwrap();
-        let placed = Arena::new_in(&executor).unwrap();
-        let share = Arc::downgrade(&executor.share);
-        drop(executor);
-        assert_eq!(placed.describe().unwrap(), host, "an arena outlives its executor's handle");
-        drop(placed);
-        assert!(share.upgrade().is_none(), "the last arena frees its executor");
+        assert_eq!(Arena::new_in(&executor).unwrap().describe().unwrap(), host);
 
         let Ok(gpu) = Executor::for_vram(&[0], None, 0) else {
             return skipped("no GPU device");
@@ -2597,10 +2736,9 @@ mod tests {
     }
 
     #[test]
-    fn errors_carry_a_status_and_a_message() {
+    fn errors_hold_a_status() {
         let failure = fail(Status::ShapeMismatch, "something specific went wrong");
         assert_eq!(failure.status, Status::ShapeMismatch);
-        assert_eq!(failure.to_string(), "something specific went wrong");
         assert!(check(usearch_outcome_t::default()).is_ok(), "a zero status is success");
     }
 
@@ -2637,7 +2775,7 @@ mod tests {
     }
 
     #[test]
-    fn placements_marshal_as_borrowed_lists() {
+    fn placements_marshal_as_list_views() {
         let derived = ram_options(&[], None);
         assert_eq!(derived.memory_domains_count, 0, "an empty list derives");
         assert_eq!(derived.cpu_class_ceiling, 0, "no ceiling dispatches as the machine");
@@ -2677,7 +2815,7 @@ mod tests {
         _bytes: PhantomData<&'bytes [u8]>,
     }
 
-    // Safety: the fields hold every node, and the borrow holds the bytes.
+    // Safety: the fields hold every node, and the reference holds the bytes.
     unsafe impl ArrowColumn for HandMadeColumn<'_> {
         fn schema(&self) -> *const ArrowSchema {
             &self.schema

@@ -4,7 +4,7 @@ Nothing dense-specific lives here - the metric kinds, the result shapes only a d
 and the index itself belong to @c dense.mojo, so a second modality adds a module rather than
 widening this one.
 
-`Error` is the only error type the binding raises: Mojo 1.1 allows at most one per function, so a
+`Error` is the only error type the binding raises: Mojo allows at most one per function, so a
 second would force every caller raising `Error` to catch and convert. A refusal is a failure, not an absence - a key the index does not hold answers zero, but a
 call the engine declines raises.
 
@@ -20,20 +20,22 @@ null the ABI asks for and costs nothing to pass, in a field, as an argument, or 
 Opaque handles and `void *` state name no element type, so they cross as `Address`, their numeric
 value. A struct holding an `Optional` is not `TrivialRegisterPassable`, so C reads those by address.
 
-Every descriptor that borrows caller storage carries that storage's origin as a struct parameter,
+Every descriptor that views caller storage holds that storage's origin as a struct parameter,
 because Mojo destroys a value at its last use rather than at the end of its scope, and an address
 laundered through `Address` is not a use. A descriptor built from a list and handed straight to a
 call was measured destroying that list before the call ran, leaving the engine reading a freed
 allocation; naming the origin in the descriptor's type moved the destruction after the call. The
-pointer fields carry that origin too, so the compiler tracks the pointer itself, and `arguments`
+pointer fields hold that origin too, so the compiler tracks the pointer itself, and `arguments`
 erases it inside the verb, while the descriptor is still alive, to reach the one instantiation the
-ABI signatures name. A `Deferred` carries the union of every origin its call
-borrows the same way, which keeps the index, the executor, and the inputs alive until it is gone.
+ABI signatures name. A `Deferred` holds the union of every origin its call
+views the same way, which keeps the index, the executor, the arena and the inputs alive until it
+is gone, and an `Arena` holds its executor's origin, so the executor outlives it.
 
 A struct whose address crosses to C is materialized into a `stack_allocation` slot rather than held
 in a local whose address is taken. An `alloca` is not a value Mojo owns, so nothing destroys it and
 nothing folds its store away, where a local's last tracked use is the address-taking itself. A
-deferred call's slots outlive the verb that submitted them, so they live on the heap instead.
+deferred call's slots outlive the verb that submitted them, so they live inside its `Deferred`,
+which is built in the caller's place and never moves.
 
 File: mojo/usearch/types.mojo
 Author: Ash Vardanian
@@ -42,7 +44,9 @@ Date: September 7, 2026
 
 from std.bit import byte_swap
 from std.ffi import c_int, c_size_t
-from std.memory import ArcPointer, OwnedPointer, stack_allocation
+from std.builtin._coroutine import AnyCoroutine, _suspend_async
+from std.memory import stack_allocation
+from std.runtime._asyncrt import _async_execute
 from std.sys.info import size_of
 
 from usearch.library import Library
@@ -50,7 +54,7 @@ from usearch.library import Library
 # region Pointers
 
 comptime CString = Pointer[Int8, ImmUntrackedOrigin]
-"""A borrowed null-terminated C string, such as an enumerator's spelling or an outcome's message."""
+"""A viewed null-terminated C string, such as an enumerator's spelling or an outcome's message."""
 
 comptime Address = Int
 """An opaque handle or a `void *` crossing as its numeric value, zero for null.
@@ -78,7 +82,7 @@ def _anchor[origin: Origin]() -> ref[origin] NoneType:
 struct Status(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
     """Why a call into the engine failed - the `usearch_status_t` vocabulary, verbatim.
 
-    An `Error` never carries `SUCCESS` or `DEFERRED`: only a `Deferred` reports the latter, and only
+    An `Error` never holds `SUCCESS` or `DEFERRED`: only a `Deferred` reports the latter, and only
     until its call is final. `Library.status_name` spells each one as the engine does.
     """
 
@@ -135,7 +139,7 @@ struct Status(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
             code: Whatever the C call reported, named by this build or not.
 
         Returns:
-            The matching status, or one carrying the unrecognized code verbatim.
+            The matching status, or one holding the unrecognized code verbatim.
         """
         return Self(Int32(code))
 
@@ -168,7 +172,7 @@ struct Error(Copyable, ImplicitlyCopyable, Writable):
     var detail: StaticString
     """The entry point it was about, for a reader rather than for a branch."""
     var message: Optional[CString]
-    """The engine's own static message, or `None` when it carried none.
+    """The engine's own static message, or `None` when it held none.
 
     Messages are static storage inside the shared object, so keeping the address costs nothing and
     outlives the call. `write_to` walks it; there is nothing to free.
@@ -267,7 +271,7 @@ struct Key(Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable):
         """The integer identity in bytes 8 through 15, and nothing when the leading ones are set.
 
         Returns:
-            The trailing word read big-endian, or `None` for a key whose leading bytes carry
+            The trailing word read big-endian, or `None` for a key whose leading bytes hold
             identity of their own and so has no 64-bit one.
         """
         if self.leading != 0:
@@ -551,7 +555,7 @@ struct ProgressArguments(Defaultable, ImplicitlyCopyable):
 
     @staticmethod
     def of[
-        State: AnyType, //, handler: def(Int, Int, mut State) thin -> Continuation
+        State: AnyType, //, handler: def(Int, Int, Pointer[State, MutAnyOrigin]) thin -> Continuation
     ](state: Pointer[State, MutAnyOrigin], steps: Int = 0) -> Self:
         """Installs a Mojo handler, never called concurrently, that may stop the call. Binding-only.
 
@@ -576,7 +580,7 @@ struct ProgressArguments(Defaultable, ImplicitlyCopyable):
 
 @fieldwise_init
 struct Continuation(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """Whether the call a progress handler watches carries on or unwinds - `usearch_continuation_t`."""
+    """Whether the call a progress handler watches continues or unwinds - `usearch_continuation_t`."""
 
     var code: c_int
     """The raw `usearch_continuation_t` value the ABI exchanges."""
@@ -591,15 +595,15 @@ comptime ProgressCallback = def(c_size_t, c_size_t, Address) thin abi("C") -> c_
 
 
 def _progress_trampoline[
-    State: AnyType, handler: def(Int, Int, mut State) thin -> Continuation
+    State: AnyType, handler: def(Int, Int, Pointer[State, MutAnyOrigin]) thin -> Continuation
 ](completed: c_size_t, total: c_size_t, state: Address) abi("C") -> c_int:
     """The C handler one Mojo handler compiles into, its state typed again."""
-    return handler(Int(completed), Int(total), Pointer[State, MutAnyOrigin](unsafe_from_address=state)[]).code
+    return handler(Int(completed), Int(total), Pointer[State, MutAnyOrigin](unsafe_from_address=state)).code
 
 
 @fieldwise_init
 struct PredicateCost(Equatable, ImplicitlyCopyable, TrivialRegisterPassable):
-    """How costly one predicate call is, which decides how many keys each call carries."""
+    """How costly one predicate call is, which decides how many keys each call holds."""
 
     var code: c_int
     """The raw value the ABI exchanges."""
@@ -615,11 +619,11 @@ struct PredicateArguments(ImplicitlyCopyable):
     state it is called with."""
 
     var callback: Address
-    """The handler, compiled in Mojo by `of` or in C; `NULL_ADDRESS` admits every key."""
+    """The handler, compiled in Mojo by `each` or `batch`, or in C; `NULL_ADDRESS` admits every key."""
     var state: Address
     """Forwarded into every `callback` call."""
     var cost: PredicateCost
-    """How many keys each `callback` call carries."""
+    """How many keys each `callback` call holds."""
 
     def __init__(out self):
         """No handler, which admits every key."""
@@ -628,12 +632,35 @@ struct PredicateArguments(ImplicitlyCopyable):
         self.cost = PredicateCost.CHEAP
 
     @staticmethod
-    def of[
+    def each[
+        State: AnyType, //, judge: def(Key, Pointer[State, MutAnyOrigin]) thin -> Bool
+    ](state: Pointer[State, MutAnyOrigin]) -> Self:
+        """Installs a cheap Mojo handler answering one key at a time, asked as candidates are scored and
+        called concurrently from the executor's threads. Binding-only.
+
+        Parameters:
+            State: The handler's state, inferred from the argument.
+            judge: Whether one candidate key may be reported, reading the state but never writing it.
+
+        Args:
+            state: What the handler reads; it must outlive the call.
+
+        Returns:
+            The predicate a filtered search takes.
+        """
+        var callback: PredicateCallback = _each_trampoline[State, judge]
+        return Self(Pointer(to=callback).unsafe_bitcast[Address]()[], Int(state), PredicateCost.CHEAP)
+
+    @staticmethod
+    def batch[
         State: AnyType,
         //,
-        judge: def(Span[Key, ImmUntrackedOrigin], Span[Admission, MutUntrackedOrigin], State) thin -> None,
-    ](state: Pointer[State, MutAnyOrigin], cost: PredicateCost = PredicateCost.CHEAP) -> Self:
-        """Installs a Mojo handler, called concurrently from the executor's threads. Binding-only.
+        judge: def(
+            Span[Key, ImmUntrackedOrigin], Span[Admission, MutUntrackedOrigin], Pointer[State, MutAnyOrigin]
+        ) thin -> None,
+    ](state: Pointer[State, MutAnyOrigin], cost: PredicateCost = PredicateCost.EXPENSIVE) -> Self:
+        """Installs a Mojo handler answering a batch at a time, asked once per round unless told it is
+        cheap, and called concurrently from the executor's threads. Binding-only.
 
         Parameters:
             State: The handler's state, inferred from the argument.
@@ -641,12 +668,12 @@ struct PredicateArguments(ImplicitlyCopyable):
 
         Args:
             state: What the handler reads; it must outlive the call.
-            cost: How many keys each call carries.
+            cost: How many keys each call holds.
 
         Returns:
             The predicate a filtered search takes.
         """
-        var callback: PredicateCallback = _predicate_trampoline[State, judge]
+        var callback: PredicateCallback = _batch_trampoline[State, judge]
         return Self(Pointer(to=callback).unsafe_bitcast[Address]()[], Int(state), cost)
 
 
@@ -656,19 +683,38 @@ comptime PredicateCallback = def(
 """`usearch_predicate_callback_t`: the candidate keys, one admission slot apiece, their count, and the state."""
 
 
-def _predicate_trampoline[
-    State: AnyType, judge: def(Span[Key, ImmUntrackedOrigin], Span[Admission, MutUntrackedOrigin], State) thin -> None
+def _each_trampoline[
+    State: AnyType, judge: def(Key, Pointer[State, MutAnyOrigin]) thin -> Bool
 ](
     keys: Pointer[Key, ImmUntrackedOrigin],
     admissions: Pointer[Admission, MutUntrackedOrigin],
     count: c_size_t,
     state: Address,
 ) abi("C"):
-    """The C handler one Mojo predicate compiles into, its keys and admissions spanned again."""
+    """The C handler one per-key Mojo predicate compiles into, asking it about every key in turn."""
+    var typed = Pointer[State, MutAnyOrigin](unsafe_from_address=state)
+    var written = admissions.unsafe_origin_cast[MutAnyOrigin]()
+    for position in range(Int(count)):
+        var admitted = judge(keys[unsafe_offset=position], typed)
+        written[unsafe_offset=position] = Admission.ADMIT if admitted else Admission.REJECT
+
+
+def _batch_trampoline[
+    State: AnyType,
+    judge: def(
+        Span[Key, ImmUntrackedOrigin], Span[Admission, MutUntrackedOrigin], Pointer[State, MutAnyOrigin]
+    ) thin -> None,
+](
+    keys: Pointer[Key, ImmUntrackedOrigin],
+    admissions: Pointer[Admission, MutUntrackedOrigin],
+    count: c_size_t,
+    state: Address,
+) abi("C"):
+    """The C handler one batch Mojo predicate compiles into, its keys and admissions spanned again."""
     judge(
         Span[Key, ImmUntrackedOrigin](unsafe_ptr=keys, length=Int(count)),
         Span[Admission, MutUntrackedOrigin](unsafe_ptr=admissions, length=Int(count)),
-        Pointer[State, MutAnyOrigin](unsafe_from_address=state)[],
+        Pointer[State, MutAnyOrigin](unsafe_from_address=state),
     )
 
 
@@ -679,22 +725,22 @@ def _predicate_trampoline[
 
 @fieldwise_init
 struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, TrivialRegisterPassable):
-    """A borrowed run of bytes and its length - `usearch_bytes_view_t`, never null-terminated.
+    """A viewed run of bytes and its length - `usearch_bytes_view_t`, never null-terminated.
 
     Crosses by value, which the two-word argument class handles on both x86-64 and AArch64.
 
     Parameters:
-        origin: The borrowed storage, named so it outlives every call this view crosses.
+        origin: The viewed storage, named so it outlives every call this view crosses.
     """
 
     var data: Pointer[Int8, Self.origin]
-    """The first byte, borrowed for the duration of the call."""
+    """The first byte, read only during the call."""
     var length: c_size_t
     """How many bytes the run covers, since nothing terminates it."""
 
     @staticmethod
     def of[text_origin: ImmOrigin, //](text: StringSlice[text_origin]) -> BytesView[text_origin]:
-        """Borrows a Mojo string's bytes, which the caller keeps alive across the call.
+        """Views a Mojo string's bytes, which the caller keeps alive across the call.
 
         Parameters:
             text_origin: The string's origin, inferred from the argument.
@@ -709,7 +755,7 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
 
     @staticmethod
     def of[bytes_origin: ImmOrigin, //](bytes: Span[UInt8, bytes_origin]) -> BytesView[bytes_origin]:
-        """Borrows a run of raw bytes, such as the monolith `save_buffer` returns.
+        """Views a run of raw bytes, such as the monolith `save_buffer` returns.
 
         Parameters:
             bytes_origin: The run's origin, inferred from the argument.
@@ -723,7 +769,7 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
         return BytesView[bytes_origin](bytes.unsafe_ptr().unsafe_bitcast[Int8](), c_size_t(len(bytes)))
 
     def arguments(self) -> BytesView[ImmUntrackedOrigin]:
-        """The same run with its borrow erased - the one instantiation the ABI signatures name.
+        """The same run with its view erased - the one instantiation the ABI signatures name.
 
         Returns:
             A view of the same bytes, whose type no longer keeps their storage alive.
@@ -738,23 +784,23 @@ struct BytesView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Tri
 
 @fieldwise_init
 struct KeysView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, TrivialRegisterPassable):
-    """A borrowed, strided run of keys - `usearch_keys_view_t`, one per row of the call's count.
+    """A viewed, strided run of keys - `usearch_keys_view_t`, one per row of the call's count.
 
-    Carries no count: the verb's own count is the one batch axis. A zero stride repeats the first
+    Holds no count: the verb's own count is the one batch axis. A zero stride repeats the first
     key for every row.
 
     Parameters:
-        origin: The borrowed storage, named so it outlives every call this view crosses.
+        origin: The viewed storage, named so it outlives every call this view crosses.
     """
 
     var data: Pointer[Key, Self.origin]
-    """The first key, borrowed for the duration of the call."""
+    """The first key, read only during the call."""
     var stride: c_size_t
     """Bytes between consecutive keys; zero repeats the first."""
 
     @staticmethod
     def of[keys_origin: ImmOrigin, //](keys: Span[Key, keys_origin]) -> KeysView[keys_origin]:
-        """Borrows a contiguous run of keys as the view the engine reads.
+        """Views a contiguous run of keys as the view the engine reads.
 
         Parameters:
             keys_origin: The run's origin, inferred from the argument.
@@ -768,7 +814,7 @@ struct KeysView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable, Triv
         return KeysView[keys_origin](keys.unsafe_ptr(), c_size_t(size_of[Key]()))
 
     def arguments(self) -> KeysView[ImmUntrackedOrigin]:
-        """The same run with its borrow erased - the one instantiation the ABI layouts name.
+        """The same run with its view erased - the one instantiation the ABI layouts name.
 
         Returns:
             A view of the same keys, whose type no longer keeps their storage alive.
@@ -791,7 +837,7 @@ struct KeyBytes(ImplicitlyCopyable, TrivialRegisterPassable):
         """Splits a key into the four words its sixteen bytes occupy.
 
         Args:
-            key: The identity to carry.
+            key: The identity to hold.
 
         Returns:
             The same bytes, in the same order.
@@ -822,7 +868,7 @@ struct RowsViewArguments(ImplicitlyCopyable, TrivialRegisterPassable):
 
 @fieldwise_init
 struct RowsView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
-    """A borrowed run of rows of one width - `usearch_rows_view_t`, the batch currency every verb reads.
+    """A viewed run of rows of one width - `usearch_rows_view_t`, the batch currency every verb reads.
 
     One vector is a one-row view. The row count becomes the verb's `count`, and the column count
     crosses with the rows, so the engine checks it against the geometry the index froze. The row
@@ -830,13 +876,13 @@ struct RowsView[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     row for every one of them, as BLAS reads it.
 
     Parameters:
-        origin: The borrowed rows, named so they outlive every call this view crosses.
+        origin: The viewed rows, named so they outlive every call this view crosses.
     """
 
     var data: Pointer[NoneType, Self.origin]
-    """Base pointer of the first row, borrowed for the duration of the call."""
+    """Base pointer of the first row, read only during the call."""
     var rows: c_size_t
-    """Rows the view carries, which the verb takes as its `count`."""
+    """Rows the view holds, which the verb takes as its `count`."""
     var columns: c_size_t
     """Logical scalars per row, as the caller counts them."""
     var stride: c_size_t
@@ -952,7 +998,7 @@ struct Matches[origin: MutOrigin](Movable, Sized):
     count is the number of matches written for its query, never more than `wanted`.
 
     Parameters:
-        origin: The arena the run lives in, which this result borrows.
+        origin: The arena the run lives in, which this result views.
     """
 
     var view: MatchesViewArguments
@@ -975,7 +1021,7 @@ struct Matches[origin: MutOrigin](Movable, Sized):
             query: The query's offset in the batch, below `len(self)`.
 
         Returns:
-            The keys, borrowed from the arena this result reads.
+            The keys, viewed from the arena this result reads.
         """
         var start = self.view.keys + query * Int(self.view.columns) * size_of[Key]()
         return _in_arena[Key, origin_of(self)](start, self._found(query))
@@ -987,7 +1033,7 @@ struct Matches[origin: MutOrigin](Movable, Sized):
             query: The query's offset in the batch, below `len(self)`.
 
         Returns:
-            The scores, borrowed from the arena this result reads.
+            The scores, viewed from the arena this result reads.
         """
         var start = self.view.scores + query * Int(self.view.columns) * size_of[Distance]()
         return _in_arena[Distance, origin_of(self)](start, self._found(query))
@@ -1058,7 +1104,7 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     huge pages, falling back to base pages where none are provisioned.
 
     Parameters:
-        origin: The borrowed node-id array, named so it outlives the constructor that reads it.
+        origin: The viewed node-id array, named so it outlives the constructor that reads it.
     """
 
     var memory_domains: Optional[Pointer[Int32, Self.origin]]
@@ -1083,7 +1129,7 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
 
     @staticmethod
     def on[domains_origin: ImmOrigin, //](memory_domains: Span[Int32, domains_origin]) -> RamOptions[domains_origin]:
-        """Names the NUMA nodes explicitly, borrowing the caller's array for the call.
+        """Names the NUMA nodes explicitly, viewing the caller's array for the call.
 
         Parameters:
             domains_origin: The run's origin, inferred from the argument.
@@ -1099,7 +1145,7 @@ struct RamOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         )
 
     def arguments(self) -> RamOptions[ImmUntrackedOrigin]:
-        """The same options with the borrow erased - the one instantiation the ABI signature names.
+        """The same options with the view erased - the one instantiation the ABI signature names.
 
         Returns:
             Options naming the same array, whose type no longer keeps it alive.
@@ -1121,7 +1167,7 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     than paging to the host, and the answer is to name more devices.
 
     Parameters:
-        origin: The borrowed ordinal array, named so it outlives the constructor that reads it.
+        origin: The viewed ordinal array, named so it outlives the constructor that reads it.
     """
 
     var devices: Optional[Pointer[Int32, Self.origin]]
@@ -1143,7 +1189,7 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
 
     @staticmethod
     def on[devices_origin: ImmOrigin, //](devices: Span[Int32, devices_origin]) -> VramOptions[devices_origin]:
-        """Names the device ordinals explicitly, borrowing the caller's array for the call.
+        """Names the device ordinals explicitly, viewing the caller's array for the call.
 
         Parameters:
             devices_origin: The run's origin, inferred from the argument.
@@ -1157,7 +1203,7 @@ struct VramOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         return VramOptions[devices_origin](devices.unsafe_ptr(), c_size_t(len(devices)), c_size_t(0), GPUClass.UNKNOWN)
 
     def arguments(self) -> VramOptions[ImmUntrackedOrigin]:
-        """The same options with the borrow erased - the one instantiation the ABI signature names.
+        """The same options with the view erased - the one instantiation the ABI signature names.
 
         Returns:
             Options naming the same array, whose type no longer keeps it alive.
@@ -1178,7 +1224,7 @@ struct NvmeOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     too. Naming nothing opens every shard where its manifest already points and moves no bytes.
 
     Parameters:
-        origin: The borrowed path array, named so it outlives the constructor that reads it.
+        origin: The viewed path array, named so it outlives the constructor that reads it.
     """
 
     var paths: Optional[Pointer[BytesView[ImmUntrackedOrigin], Self.origin]]
@@ -1199,7 +1245,7 @@ struct NvmeOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
     def on[
         paths_origin: ImmOrigin, //
     ](paths: Span[BytesView[ImmUntrackedOrigin], paths_origin]) -> NvmeOptions[paths_origin]:
-        """Names the devices or directories explicitly, borrowing the caller's array for the call.
+        """Names the devices or directories explicitly, viewing the caller's array for the call.
 
         Parameters:
             paths_origin: The run's origin, inferred from the argument.
@@ -1213,7 +1259,7 @@ struct NvmeOptions[origin: ImmOrigin = ImmUntrackedOrigin](ImplicitlyCopyable):
         return NvmeOptions[paths_origin](paths.unsafe_ptr(), c_size_t(len(paths)), CPUClass.UNKNOWN)
 
     def arguments(self) -> NvmeOptions[ImmUntrackedOrigin]:
-        """The same options with the borrow erased - the one instantiation the ABI signature names.
+        """The same options with the view erased - the one instantiation the ABI signature names.
 
         Returns:
             Options naming the same array, whose type no longer keeps it alive.
@@ -1273,32 +1319,8 @@ struct ExecutorDrainArguments(ImplicitlyCopyable):
     var mood: Mood
 
 
-struct _ExecutorHandle:
-    """The `usearch_executor_t` an `Executor` owns, shared with every VRAM arena it made and freed with
-    the last of them, since such an arena grows, fills and frees on the executor's first stream."""
-
-    var library: Library
-    var address: Address
-
-    def __init__(out self, library: Library, address: Address):
-        """Takes over a spawned handle, or the null one the caller-thread executor names."""
-        self.library = library
-        self.address = address
-
-    def __deinit__(deinit self):
-        """Drains every thread or stream, releases the scratch, and frees the executor.
-        Calls `usearch_executor_free`.
-
-        The loader reference is surrendered only after the call: reading the entry point is the
-        last use of `library`, so without the trailing move Mojo drops the last reference - and
-        `dlclose`s the engine - between the load and the branch to it.
-        """
-        self.library.symbols().executor_free(self.address)
-        _ = self.library^
-
-
 struct Executor:
-    """The threads or streams a verb runs on, freed once it and every VRAM arena it made go out of scope.
+    """The threads or streams a verb runs on, freed when it goes out of scope, after every arena it made.
 
     `Executor(library)` owns nothing: every verb handed it runs on the calling thread -
     single-threaded on RAM, on the handle's device and default stream on VRAM. The spawning
@@ -1313,8 +1335,6 @@ struct Executor:
     """The loaded engine, held so its symbol table outlives every call made through the handle."""
     var address: Address
     """The opaque `usearch_executor_t` every verb hands back to the engine; `NULL_ADDRESS` runs inline."""
-    var _handle: ArcPointer[_ExecutorHandle]
-    """The handle's owner, which a VRAM arena shares so the executor outlives it."""
 
     def __init__(out self, library: Library):
         """The caller-thread executor, which every verb accepts whatever the handle's residency.
@@ -1333,7 +1353,17 @@ struct Executor:
         """
         self.library = library
         self.address = address
-        self._handle = ArcPointer(_ExecutorHandle(library, address))
+
+    def __deinit__(deinit self):
+        """Drains every thread or stream, releases the scratch, and frees the executor.
+        Calls `usearch_executor_free`.
+
+        The loader reference is surrendered only after the call: reading the entry point is the
+        last use of `library`, so without the trailing move Mojo drops the last reference - and
+        `dlclose`s the engine - between the load and the branch to it.
+        """
+        self.library.symbols().executor_free(self.address)
+        _ = self.library^
 
     @staticmethod
     def for_ram[
@@ -1347,7 +1377,7 @@ struct Executor:
         domains agree, leaving no second place to name hardware.
 
         Parameters:
-            ram_origin: The options' borrowed node-id array, inferred from the argument.
+            ram_origin: The options' viewed node-id array, inferred from the argument.
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
@@ -1393,7 +1423,7 @@ struct Executor:
         so an external-memory walk never coordinates with a sibling to issue a read.
 
         Parameters:
-            nvme_origin: The options' borrowed path array, inferred from the argument.
+            nvme_origin: The options' viewed path array, inferred from the argument.
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
@@ -1437,21 +1467,21 @@ struct Executor:
         streams: Address = NULL_ADDRESS,
         scratch_limit: Int = 0,
     ) raises Error -> Self:
-        """Opens one submission stream on every named device, all driven by the calling thread.
+        """Orders work on one stream on every named device, all driven by the calling thread.
         Calls `usearch_executor_for_vram`.
 
         One stream per device is the whole design: a single host thread keeps every device fed, and
         adding host threads would buy nothing, which is why this constructor takes no thread count.
 
         Parameters:
-            vram_origin: The options' borrowed ordinal array, inferred from the argument.
+            vram_origin: The options' viewed ordinal array, inferred from the argument.
 
         Args:
             library: The loaded engine, kept so the shared object stays mapped.
             vram: The same options the indexes were initialized with; copied, not viewed.
-            streams: The caller's CUDA streams, one per device in `vram` order, which the caller destroys
-                after freeing the executor; `NULL_ADDRESS` takes each device's per-thread default stream.
-                The executor creates and destroys no stream.
+            streams: The caller's CUDA streams, one per device in `vram` order, which answer
+                `Status.UNSUPPORTED` until they are wired; `NULL_ADDRESS` uses the one non-blocking
+                stream per device the executor opens and destroys with itself.
             scratch_limit: Ceiling on scratch bytes per device; zero lets scratch grow as geometry asks.
 
         Returns:
@@ -1535,7 +1565,24 @@ struct ArenaDescribeArguments(ImplicitlyCopyable):
     var description: Pointer[ArenaDescription, MutUntrackedOrigin]
 
 
-struct Arena:
+def _arena_init(library: Library, executor: Address) raises Error -> Address:
+    """Makes an arena where `executor` computes, or host pages for a null one. Calls `usearch_arena_init`."""
+    var created = stack_allocation[1, Address]()
+    created[unsafe_offset=0] = NULL_ADDRESS
+    var outcome = stack_allocation[1, Outcome]()
+    outcome[unsafe_offset=0] = Outcome()
+    var arguments = stack_allocation[1, ArenaInitArguments]()
+    arguments[unsafe_offset=0] = ArenaInitArguments(
+        created.unsafe_origin_cast[MutUntrackedOrigin](),
+        executor,
+        outcome.unsafe_origin_cast[MutUntrackedOrigin](),
+    )
+    library.symbols().arena_init(arguments.unsafe_origin_cast[MutAnyOrigin]())
+    library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "usearch_arena_init")
+    return created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
+
+
+struct Arena[origin: ImmOrigin]:
     """The memory every output whose length scales with a call lands in - `usearch_arena_t`, freed
     when it goes out of scope.
 
@@ -1545,23 +1592,24 @@ struct Arena:
     call at a time; a second concurrent use is refused by the engine as `CONTENDED`, which leaves
     the holder's results readable.
 
-    Every verb takes it as its last required argument, deferred ones too, and the result borrows it
+    Every verb takes it as its last required argument, deferred ones too, and the result views it
     in turn, so the arena outlives both; a failed call leaves it valid.
 
     A result reads the arena in place until its next call rewinds it, and `describe` says where that
     memory lives, which a caller checks before reading a VRAM arena's results on the host. A VRAM
-    arena serves only calls on the executor that made it, and keeps that executor alive until it is
-    freed.
+    arena serves only calls on the executor that made it. An arena never outlives that executor: its
+    origin holds it, so Mojo frees the arena first.
+
+    Parameters:
+        origin: The executor that made it, untracked for `Arena(library)`, which no executor made.
     """
 
     var _library: Library
     """The loaded engine, held so the release can still reach `usearch_arena_free`."""
     var _address: Address
     """The `usearch_arena_t`, never null."""
-    var _executor: Optional[ArcPointer[_ExecutorHandle]]
-    """The VRAM executor that made it, held so the arena is freed first, on that executor's first stream."""
 
-    def __init__(out self, library: Library) raises Error:
+    def __init__(out self: Arena[ImmUntrackedOrigin], library: Library) raises Error:
         """Host pages for calls on the calling thread. Calls `usearch_arena_init`.
 
         Args:
@@ -1570,46 +1618,30 @@ struct Arena:
         Raises:
             `Error` if the engine cannot allocate the handle.
         """
-        self = Self(Executor(library))
+        var address = _arena_init(library, NULL_ADDRESS)
+        self._library = library
+        self._address = address
 
-    def __init__(out self, executor: Executor) raises Error:
+    def __init__(out self, ref[Self.origin] executor: Executor) raises Error:
         """Memory where `executor` computes - host pages, or the memory of its GPU - serving the calls
         of its residency. Calls `usearch_arena_init`.
 
         Args:
-            executor: The executor whose calls it serves; host pages may outlive it, and a VRAM arena
-                keeps it alive.
+            executor: The executor whose calls it serves, held until the arena is freed.
 
         Raises:
             `Error` if the engine cannot allocate the handle.
         """
-        var created = stack_allocation[1, Address]()
-        created[unsafe_offset=0] = NULL_ADDRESS
-        var outcome = stack_allocation[1, Outcome]()
-        outcome[unsafe_offset=0] = Outcome()
-        var arguments = stack_allocation[1, ArenaInitArguments]()
-        arguments[unsafe_offset=0] = ArenaInitArguments(
-            created.unsafe_origin_cast[MutUntrackedOrigin](),
-            executor.address,
-            outcome.unsafe_origin_cast[MutUntrackedOrigin](),
-        )
-        executor.library.symbols().arena_init(arguments.unsafe_origin_cast[MutAnyOrigin]())
-        executor.library._check(outcome.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0], "usearch_arena_init")
+        var address = _arena_init(executor.library, executor.address)
         self._library = executor.library
-        self._address = created.unsafe_origin_cast[MutAnyOrigin]()[unsafe_offset=0]
-        self._executor = None
-        if self.describe().residency == Residency.VRAM:
-            self._executor = Optional(executor._handle)
+        self._address = address
 
     def __deinit__(deinit self):
-        """Frees the arena and every output in it, then lets a VRAM arena's executor go.
-        Calls `usearch_arena_free`.
+        """Frees the arena and every output in it. Calls `usearch_arena_free`.
 
-        The executor and the loader reference are surrendered only after the call, for the reason
-        `_ExecutorHandle` records.
+        The loader reference is surrendered only after the call, for the reason `Executor` records.
         """
         self._library.symbols().arena_free(self._address)
-        _ = self._executor^
         _ = self._library^
 
     def describe(self) raises Error -> ArenaDescription:
@@ -1648,7 +1680,7 @@ struct Monolith[origin: MutOrigin](Movable):
     """The serialized index `save_buffer` lands in its arena, read in place.
 
     Parameters:
-        origin: The arena the bytes live in, which this result borrows.
+        origin: The arena the bytes live in, which this result views.
     """
 
     var data: Address
@@ -1657,7 +1689,7 @@ struct Monolith[origin: MutOrigin](Movable):
     """Bytes the monolith spans."""
 
     def bytes(ref self) -> Span[UInt8, origin_of(self)]:
-        """The monolith, borrowed from the arena this result reads.
+        """The monolith, viewed from the arena this result reads.
 
         Returns:
             The bytes, valid until the arena's next call.
@@ -1703,7 +1735,7 @@ struct CallHead(ImplicitlyCopyable):
 
 
 trait Call(Deinitable, Movable):
-    """One verb crossing into the engine: what it lends until final, and how its outputs become a result.
+    """One verb crossing into the engine: what it passes until final, and how its outputs become a result.
 
     Each receiver routes the same `Call` - the index and `index.on(executor)` block on it, and
     `index.deferred(executor)` wraps it in a `Deferred` - which is what keeps the verbs symmetric.
@@ -1716,7 +1748,7 @@ trait Call(Deinitable, Movable):
     comptime Result: Movable & Deinitable
     """What a successful call answers."""
     comptime symbol: StaticString
-    """The C entry point, carried into every error."""
+    """The C entry point, held into every error."""
 
     @staticmethod
     def verb(library: Library) -> Verb[Self.Arguments]:
@@ -1774,14 +1806,16 @@ def _block[C: Call](library: Library, var call: C, index: Address, executor: Add
     return result^
 
 
-struct Deferred[C: Call, origin: ImmOrigin](Movable):
-    """A call submitted to an executor, which owns its outcome and outputs until it is final. Binding-only.
+struct Deferred[C: Call, origin: ImmOrigin]:
+    """A call submitted to an executor, which holds its outcome and outputs inline until it is final. Binding-only.
 
-    `status` reads `DEFERRED` until then, without blocking, and `wait` blocks until the call is
-    final and answers its result or raises its failure, as many times as it is asked. The result is
-    the view a blocking call answers, borrowing the same arena. Dropping an unfinished one waits the
-    same way, so nothing the engine still writes is ever freed under it. The origins keep the index,
-    the executor, the arena and every borrowed input alive for as long as this is.
+    It never moves: a receiver builds it in the caller's place and submits it there, so the engine
+    writes into it directly. `status` reads `DEFERRED` until then, without blocking, and `wait`
+    blocks until the call is final and answers its result or raises its failure, as many times as
+    it is asked. `await` answers the same, yielding to the runtime while the call is pending. The
+    result is the view a blocking call answers, viewing the same arena. Dropping an unfinished one
+    waits, so nothing the engine still writes is ever freed under it. The origins keep the index,
+    the executor, the arena and every viewed input alive for as long as this is.
 
     A caller-exclusive pool runs a deferred call on its own thread 0, so polling alone finishes it,
     while an executor without threads of its own runs it at submission; a `wait` - or the last use
@@ -1789,31 +1823,24 @@ struct Deferred[C: Call, origin: ImmOrigin](Movable):
 
     Parameters:
         C: The verb's crossing, which names the result.
-        origin: The union of everything the call borrows.
+        origin: The union of everything the call views.
     """
 
     var library: Library
     """The loaded engine, held so the wait can still reach `usearch_outcome_wait`."""
-    var slots: OwnedPointer[CallSlots[Self.C.Outputs]]
-    """The outcome and scalar outputs the engine writes, on the heap since they outlive the verb."""
+    var slots: CallSlots[Self.C.Outputs]
+    """The outcome and outputs the engine writes."""
     var call: Optional[Self.C]
-    """What the call lends the engine, until a wait concludes it."""
+    """What the call passes the engine, until a wait concludes it."""
     var answer: Optional[Self.C.Result]
     """The result, once a wait found the call succeeded."""
     var failure: Optional[Error]
     """The failure, once a wait found the call failed."""
 
     def __init__(out self, library: Library, var call: Self.C, index: Address, executor: Address):
-        """Submits `call` deferred, on `executor`, against `index`.
-
-        Args:
-            library: The loaded engine the call crosses into.
-            call: The verb's crossing, owned until the call is final.
-            index: The handle the call names, or `NULL_ADDRESS` for one that names none.
-            executor: The executor the call is submitted to.
-        """
+        """Submits `call` deferred, on the receiver's executor."""
         self.library = library
-        self.slots = OwnedPointer(CallSlots[Self.C.Outputs]())
+        self.slots = CallSlots[Self.C.Outputs]()
         self.call = call^
         self.answer = None
         self.failure = None
@@ -1831,36 +1858,32 @@ struct Deferred[C: Call, origin: ImmOrigin](Movable):
         )
 
     def __deinit__(deinit self):
-        """Waits until the call is final, then frees what it lent. Calls `usearch_outcome_wait`."""
+        """Waits until the call is final, then frees what it passed. Calls `usearch_outcome_wait`."""
         if self.call:
             var slots = Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin](
-                unsafe_from_address=Int(Pointer(to=self.slots[]))
+                unsafe_from_address=Int(Pointer(to=self.slots))
             )
             _ = self.library.symbols().outcome_wait(Pointer(to=slots[].outcome))
             _ = self.call.take().conclude(slots[].outputs)
         _ = self.library^
 
     def _slots(self) -> Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin]:
-        """The heap slots, through the origin the engine's writes need."""
-        return Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.slots[])))
+        """The slots, through the origin the engine's writes need."""
+        return Pointer[CallSlots[Self.C.Outputs], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.slots)))
 
     def status(self) -> Status:
-        """`DEFERRED` until the call is final, then its final status; never blocks. Calls `usearch_outcome_status`.
-
-        Returns:
-            The status the outcome holds.
-        """
+        """`DEFERRED` until the call is final, then its final status; never blocks. Calls `usearch_outcome_status`."""
         return Status(self.library.symbols().outcome_status(Pointer(to=self._slots()[].outcome)))
 
     def wait(mut self) raises Error -> ref[self] Self.C.Result:
-        """Blocks until the call is final, then answers its result or raises its failure, every time it is asked.
-        Calls `usearch_outcome_wait`.
+        """Blocks until the call is final, then answers its result or raises its failure, every time it
+        is asked. Calls `usearch_outcome_wait`.
 
         Returns:
-            The result, owned by this `Deferred` and borrowed for as long as it is.
+            The result, owned by this `Deferred` and viewed for as long as it is.
 
         Raises:
-            `Error` carrying the call's failure, whether the engine or the binding refused it.
+            `Error` holding the call's failure, whether the engine or the binding refused it.
         """
         if self.call:
             var slots = self._slots()
@@ -1874,6 +1897,26 @@ struct Deferred[C: Call, origin: ImmOrigin](Movable):
         if case .Some(failure) = self.failure:
             raise failure
         return Pointer(to=self.answer.value()).unsafe_origin_cast[origin_of(self)]()[]
+
+    @always_inline
+    def __await__(mut self) raises Error -> ref[self] Self.C.Result:
+        """Yields to the runtime until the call is final, then answers as `wait` does.
+        Calls `usearch_outcome_status`.
+
+        Returns:
+            The result, owned by this `Deferred` and viewed for as long as it is.
+
+        Raises:
+            `Error` carrying the call's failure, whether the engine or the binding refused it.
+        """
+        while self.status() == Status.DEFERRED:
+
+            @always_inline
+            def requeue(handle: AnyCoroutine):
+                _async_execute[NoneType](handle, -1)
+
+            _suspend_async(requeue)
+        return self.wait()
 
 
 # endregion Deferred Calls

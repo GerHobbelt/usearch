@@ -626,38 +626,38 @@ inline void metal_search(constant metal_arguments_t& arguments, device uint4* ve
  *  slot zero's arena frontier past the widest rung, each under the name the host looks it up by. */
 
 template <uint slots_>
-kernel void metal_insert_kernel(constant metal_arguments_t& arguments [[buffer(metal_arguments_buffer_k)]],
-                                device uint4* vectors [[buffer(metal_vectors_buffer_k)]],
-                                device norms_t* norms [[buffer(metal_norms_buffer_k)]],
-                                device uint* neighbors [[buffer(metal_neighbors_buffer_k)]],
-                                device uint4 const* staging [[buffer(metal_staging_buffer_k)]],
-                                device uchar* arena [[buffer(metal_arena_buffer_k)]],
-                                device atomic_uint* counters [[buffer(metal_counters_buffer_k)]],
-                                device uint* link_heads [[buffer(metal_link_heads_buffer_k)]],
-                                device uint* link_next [[buffer(metal_link_next_buffer_k)]],
-                                device uint* touched_ids [[buffer(metal_touched_ids_buffer_k)]],
-                                device atomic_uint* touched_count [[buffer(metal_touched_count_buffer_k)]],
-                                uint group [[threadgroup_position_in_grid]],
-                                uint simdgroup [[simdgroup_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]]) {
+kernel void usearch_dense_insert_kernel(constant metal_arguments_t& arguments [[buffer(metal_arguments_buffer_k)]],
+                                        device uint4* vectors [[buffer(metal_vectors_buffer_k)]],
+                                        device norms_t* norms [[buffer(metal_norms_buffer_k)]],
+                                        device uint* neighbors [[buffer(metal_neighbors_buffer_k)]],
+                                        device uint4 const* staging [[buffer(metal_staging_buffer_k)]],
+                                        device uchar* arena [[buffer(metal_arena_buffer_k)]],
+                                        device atomic_uint* counters [[buffer(metal_counters_buffer_k)]],
+                                        device uint* link_heads [[buffer(metal_link_heads_buffer_k)]],
+                                        device uint* link_next [[buffer(metal_link_next_buffer_k)]],
+                                        device uint* touched_ids [[buffer(metal_touched_ids_buffer_k)]],
+                                        device atomic_uint* touched_count [[buffer(metal_touched_count_buffer_k)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
     metal_insert<slots_>(arguments, vectors, norms, neighbors, staging, arena, counters,
                          {link_heads, link_next, touched_ids, touched_count}, group * metal_simdgroups_k + simdgroup,
                          lane);
 }
 
-template [[host_name("metal_insert_kernel_0")]] kernel void metal_insert_kernel<0>(
+template [[host_name("usearch_dense_insert_kernel_0")]] kernel void usearch_dense_insert_kernel<0>(
     constant metal_arguments_t&, device uint4*, device norms_t*, device uint*, device uint4 const*, device uchar*,
     device atomic_uint*, device uint*, device uint*, device uint*, device atomic_uint*, uint, uint, uint);
-template [[host_name("metal_insert_kernel_2")]] kernel void metal_insert_kernel<2>(
+template [[host_name("usearch_dense_insert_kernel_2")]] kernel void usearch_dense_insert_kernel<2>(
     constant metal_arguments_t&, device uint4*, device norms_t*, device uint*, device uint4 const*, device uchar*,
     device atomic_uint*, device uint*, device uint*, device uint*, device atomic_uint*, uint, uint, uint);
-template [[host_name("metal_insert_kernel_4")]] kernel void metal_insert_kernel<4>(
+template [[host_name("usearch_dense_insert_kernel_4")]] kernel void usearch_dense_insert_kernel<4>(
     constant metal_arguments_t&, device uint4*, device norms_t*, device uint*, device uint4 const*, device uchar*,
     device atomic_uint*, device uint*, device uint*, device uint*, device atomic_uint*, uint, uint, uint);
-template [[host_name("metal_insert_kernel_8")]] kernel void metal_insert_kernel<8>(
+template [[host_name("usearch_dense_insert_kernel_8")]] kernel void usearch_dense_insert_kernel<8>(
     constant metal_arguments_t&, device uint4*, device norms_t*, device uint*, device uint4 const*, device uchar*,
     device atomic_uint*, device uint*, device uint*, device uint*, device atomic_uint*, uint, uint, uint);
-template [[host_name("metal_insert_kernel_16")]] kernel void metal_insert_kernel<16>(
+template [[host_name("usearch_dense_insert_kernel_16")]] kernel void usearch_dense_insert_kernel<16>(
     constant metal_arguments_t&, device uint4*, device norms_t*, device uint*, device uint4 const*, device uchar*,
     device atomic_uint*, device uint*, device uint*, device uint*, device atomic_uint*, uint, uint, uint);
 
@@ -804,8 +804,9 @@ inline bool metal_converged(constant metal_arguments_t& arguments, device uint c
 }
 
 /** A growth round's second pass, one thread per row: counts the rows proposed to each part, and
- *  empties the next frontier and the round's placed word for the passes after it, since the host
- *  writes nothing between the round's command buffers. */
+ *  empties the next frontier and the round's placed word for the passes after it, converged or not,
+ *  as the CUDA queue fills them before each round, since the host writes nothing between the
+ *  round's command buffers. */
 [[host_name("metal_partition_count_kernel")]] kernel void metal_partition_count_kernel(
     constant metal_arguments_t& arguments [[buffer(metal_arguments_buffer_k)]],
     device uint const* node_parts [[buffer(metal_node_parts_buffer_k)]],
@@ -814,9 +815,9 @@ inline bool metal_converged(constant metal_arguments_t& arguments, device uint c
     device atomic_uint* round_counts [[buffer(metal_round_counts_buffer_k)]],
     device uint* placed [[buffer(metal_placed_buffer_k)]], uint position [[thread_position_in_grid]],
     uint threads [[threads_per_grid]]) {
-    if (metal_converged(arguments, placed)) return;
     for (uint word = position; word < (arguments.end_id + 31) / 32; word += threads) next_frontier[word] = 0;
     if (position == 0) placed[arguments.round & 1u] = 0;
+    if (metal_converged(arguments, placed)) return;
     for (uint row = position; row < arguments.end_id; row += threads) {
         uint const proposal = proposals[row];
         if (proposal != metal_unknown_k)

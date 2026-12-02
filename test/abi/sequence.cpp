@@ -34,15 +34,15 @@ using us::sequence::pack_codes;
 using us::sequence::packed_code_bits;
 using us::sequence::packed_codes_bytes;
 
-/** Sequences a cell builds, the queries held out past them, the sequences a second source holds,
- *  and the nucleotides per template. */
+/** Sequences a cell builds, the sequences a second source holds, and the nucleotides per template;
+ *  the queries held out past them number @c recall_samples_k. */
 struct sequence_sizes_t {
-    std::size_t sequences = 0, queries = 0, packed_sequences = 0, length = 0;
+    std::size_t sequences = 0, packed_sequences = 0, length = 0;
 };
 
 /** The sizes of the bit-parallel metrics' cells, and the smaller ones of Needleman-Wunsch, whose
  *  every distance fills a whole alignment matrix. */
-static constexpr sequence_sizes_t sequence_sizes_k {1024, 128, 256, 100}, aligned_sizes_k {256, 64, 64, 32};
+static constexpr sequence_sizes_t sequence_sizes_k {1024, 256, 100}, aligned_sizes_k {256, 64, 32};
 
 /** The breadth every walk takes. */
 static constexpr std::size_t sequence_expansion_k = 128;
@@ -55,12 +55,12 @@ static constexpr std::array<std::size_t, 2> sequence_window_widths_k {3, 5};
 
 /** @p count sequences of about @p length nucleotides from eight templates, an eighth of every
  *  sequence's symbols substituted, inserted or erased. */
-static std::vector<std::string> generate_nucleotides(std::size_t count, std::size_t length, u64_t seed) {
+static std::vector<std::string> generate_nucleotides(std::size_t count, std::size_t length, util::u64_t seed) {
     constexpr std::size_t templates_k = 8;
     split_mix_generator_t random_generator {seed};
-    uniform_below<u32_t> const symbol_distribution {static_cast<u32_t>(nucleotides_k.size())};
-    uniform_below<u32_t> const template_distribution {templates_k};
-    uniform_below<u32_t> const edit_kind_distribution {3};
+    util::uniform_below<util::u32_t> const symbol_distribution {static_cast<util::u32_t>(nucleotides_k.size())};
+    util::uniform_below<util::u32_t> const template_distribution {templates_k};
+    util::uniform_below<util::u32_t> const edit_kind_distribution {3};
     std::array<std::string, templates_k> templates;
     for (std::string& symbols : templates)
         for (std::size_t symbol = 0; symbol != length; ++symbol)
@@ -69,7 +69,8 @@ static std::vector<std::string> generate_nucleotides(std::size_t count, std::siz
     for (std::string& symbols : strings) {
         symbols = templates[template_distribution(random_generator)];
         for (std::size_t edit = 0; edit != length / 8; ++edit) {
-            std::size_t const position = uniform_below<u32_t> {static_cast<u32_t>(symbols.size())}(random_generator);
+            std::size_t const position = util::uniform_below<util::u32_t> {static_cast<util::u32_t>(symbols.size())}(
+                random_generator);
             char const symbol = nucleotides_k[symbol_distribution(random_generator)];
             switch (edit_kind_distribution(random_generator)) {
             case 0: symbols[position] = symbol; break;
@@ -95,18 +96,18 @@ enum class nucleotides_layout_t : bool { bytes_k, packed_k };
 
 static sequence_tape_t generate_sequences(std::vector<std::string> const& strings, nucleotides_layout_t layout) {
     sequence_tape_t tape;
-    u32_t const code_bits = packed_code_bits(nucleotides_k.size());
-    std::vector<u8_t> codes;
+    util::u32_t const code_bits = packed_code_bits(nucleotides_k.size());
+    std::vector<util::u8_t> codes;
     for (std::string const& symbols : strings) {
         if (layout == nucleotides_layout_t::bytes_k) {
             tape.elements += symbols, tape.offsets.push_back(tape.elements.size());
             continue;
         }
         codes.clear();
-        for (char const symbol : symbols) codes.push_back(static_cast<u8_t>(nucleotides_k.find(symbol)));
+        for (char const symbol : symbols) codes.push_back(static_cast<util::u8_t>(nucleotides_k.find(symbol)));
         std::size_t const first = tape.elements.size(), bytes = packed_codes_bytes(codes.size(), code_bits);
         tape.elements.resize(first + bytes);
-        pack_codes(codes, code_bits, bytes_of(tape.elements.data() + first, bytes));
+        pack_codes(codes, code_bits, util::bytes_of(tape.elements.data() + first, bytes));
         tape.offsets.push_back(tape.elements.size());
     }
     return tape;
@@ -141,7 +142,7 @@ static void expect_gets(handle<sequence_verbs_t>& index, std::size_t count) {
 }
 
 /** One metric of one cell, as the file's docblock describes. */
-static void test_sequence_metric(sweep_cell_t const& cell, sequence_geometry_t geometry, u64_t seed) {
+static void test_sequence_metric(sweep_cell_t const& cell, sequence_geometry_t geometry, util::u64_t seed) {
     session_t session = open_session(settings_of(session_settings(), cell), cell.cpu_class);
     if (!expect_true(bool(session))) return;
     bool const aligned = geometry.metadata.metric == usearch_sequence_metric_needleman_wunsch_k;
@@ -155,22 +156,22 @@ static void test_sequence_metric(sweep_cell_t const& cell, sequence_geometry_t g
     sequence_sizes_t const sizes = aligned ? aligned_sizes_k : sequence_sizes_k;
     nucleotides_layout_t const layout = aligned ? nucleotides_layout_t::packed_k : nucleotides_layout_t::bytes_k;
     sequence_tape_t const sequences = generate_sequences(
-        generate_nucleotides(sizes.sequences + sizes.queries, sizes.length, seed), layout);
+        generate_nucleotides(sizes.sequences + recall_samples_k, sizes.length, seed), layout);
     sequence_tape_t const second_source = generate_sequences(
         generate_nucleotides(sizes.packed_sequences, sizes.length, ~seed), layout);
     usearch_tape_view_t const queries = sequence_verbs_t::slice(sequences.view(), sizes.sequences);
 
     if (!check_built(cell, index, sequences.view(), sizes.sequences)) return;
     expect_gets(index, sizes.sequences);
-    expect_walk_recall(index, queries, sizes.queries, sequence_expansion_k, 0.8);
-    expect_refined(index, queries, sizes.queries, sequence_expansion_k, usearch_status_success_k);
+    expect_walk_recall(index, queries, recall_samples_k, sequence_expansion_k, 0.8);
+    expect_refined(index, queries, recall_samples_k, sequence_expansion_k, usearch_status_success_k);
     expect_health(index, sizes.sequences);
     expect_cursor(index, sizes.sequences);
     expect_sample(index, sizes.sequences);
-    expect_buffer_round_trip(index, queries, sizes.queries, sequence_expansion_k, 0.8, usearch_status_unsupported_k);
+    expect_buffer_round_trip(index, queries, recall_samples_k, sequence_expansion_k, 0.8, usearch_status_unsupported_k);
     scratch_directory_t const scratch;
     std::string const stem = scratch.path("checkpoint");
-    expect_persistence(cell, index, sequences.view(), queries, sizes.queries, sequence_expansion_k, 0.8, stem,
+    expect_persistence(cell, index, sequences.view(), queries, recall_samples_k, sequence_expansion_k, 0.8, stem,
                        saved_bytes_t::identical_k, 0.0);
     if (cell.residency == usearch_residency_nvme_k) return;
     expect_refine_plan(index, sequences.view(), sizes.sequences, usearch_status_success_k);
@@ -197,10 +198,10 @@ void run_sequence_abi_cases() {
         for (std::size_t metric = 0; metric != metrics_count; ++metric) {
             std::string const name = fmt::format("sequence {} {}", name_of(cell), metric_names_k[metric]);
             sequence_geometry_t const geometry {{metrics_k[metric], 0}, nullptr, {}};
-            std::string const label = fmt::format("test_sequence_metric({}, {}, {}, {})", constant_of(cell.residency),
-                                                  constant_of(cell.cpu_class), cell.shards, metric_constants_k[metric]);
-            run_test_case(label.c_str(), test_sequence_metric, cell, geometry,
-                          stream_key(test_run.settings.seed, name));
+            run_test_case(fmt::format("test_sequence_metric({}, {}, {}, {})", constant_of(cell.residency),
+                                      constant_of(cell.cpu_class), cell.shards, metric_constants_k[metric])
+                              .c_str(),
+                          test_sequence_metric, cell, geometry, stream_key(test_run.settings.seed, name));
         }
     }
 }

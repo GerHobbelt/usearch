@@ -58,10 +58,6 @@ using hip_module_handle_t = struct hip_module_opaque_t*;
 using hip_function_handle_t = struct hip_function_opaque_t*;
 using hip_allocation_handle_t = struct hip_allocation_opaque_t*;
 
-/** @c hipStreamPerThread, the calling thread's default stream on the current device, which no one
- *  creates or destroys. */
-inline hip_stream_handle_t const hip_stream_per_thread_k = reinterpret_cast<hip_stream_handle_t>(2);
-
 /** The @c hipMemcpyKind of a copy; unified addressing tells the sides apart under the default. */
 enum hip_copy_kind_t : int {
     hip_copy_host_to_device_k = 1,
@@ -116,9 +112,10 @@ struct hip_access_descriptor_t {
     int flags = 0;
 };
 
-/** The flags USearch passes: @c hipEventBlockingSync, @c hipEventDisableTiming,
- *  @c hipHostMallocPortable, which @c hipHostRegisterPortable equals, @c hipMemAttachGlobal,
- *  @c hipMemAllocationGranularityMinimum and @c hipCpuDeviceId. */
+/** The flags USearch passes: @c hipStreamNonBlocking, @c hipEventBlockingSync,
+ *  @c hipEventDisableTiming, @c hipHostMallocPortable, which @c hipHostRegisterPortable equals,
+ *  @c hipMemAttachGlobal, @c hipMemAllocationGranularityMinimum and @c hipCpuDeviceId. */
+inline constexpr unsigned hip_stream_non_blocking_k = 1;
 inline constexpr unsigned hip_event_blocking_sync_k = 1;
 inline constexpr unsigned hip_event_disable_timing_k = 2;
 inline constexpr unsigned hip_host_portable_k = 1;
@@ -162,6 +159,8 @@ struct hip_api_t {
     hip_result_t (*fill)(void*, int, std::size_t) = nullptr;
     hip_result_t (*fill_async)(void*, int, std::size_t, hip_stream_handle_t) = nullptr;
     hip_result_t (*fill_words_async)(void*, int, std::size_t, hip_stream_handle_t) = nullptr;
+    hip_result_t (*stream_create_with_flags)(hip_stream_handle_t*, unsigned) = nullptr;
+    hip_result_t (*stream_destroy)(hip_stream_handle_t) = nullptr;
     hip_result_t (*stream_synchronize)(hip_stream_handle_t) = nullptr;
     hip_result_t (*stream_query)(hip_stream_handle_t) = nullptr;
     hip_result_t (*pointer_attribute)(void*, int, void const*) = nullptr;
@@ -224,6 +223,8 @@ struct hip_api_t {
             library.resolve("hipMemcpy2DAsync", runtime.copy_2d_async) && library.resolve("hipMemset", runtime.fill) &&
             library.resolve("hipMemsetAsync", runtime.fill_async) &&
             library.resolve("hipMemsetD32Async", runtime.fill_words_async) &&
+            library.resolve("hipStreamCreateWithFlags", runtime.stream_create_with_flags) &&
+            library.resolve("hipStreamDestroy", runtime.stream_destroy) &&
             library.resolve("hipStreamSynchronize", runtime.stream_synchronize) &&
             library.resolve("hipStreamQuery", runtime.stream_query) &&
             library.resolve("hipPointerGetAttribute", runtime.pointer_attribute) &&
@@ -312,10 +313,10 @@ struct hip_device_specs_t {
     }
 
     /**
-     *  Queries the runtime for @p ordinal's specification; meaningful only on @c success_k.
+     *  @brief Queries the runtime for @p ordinal's specification; meaningful only on @c success_k.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p ordinal is past the device listing.
+     *  - @c device_k The @p ordinal is past the device listing.
      */
     static expected<hip_device_specs_t> query(hip_api_t const& api, int ordinal) noexcept {
         hip_device_specs_t specs {ordinal};
@@ -334,12 +335,12 @@ struct hip_device_specs_t {
             api.get_device_attribute(&shared_memory_per_multiprocessor,
                                      hip_attribute_shared_memory_per_multiprocessor_k, ordinal) != hip_success_k ||
             api.get_device_memory(&specs.vram_bytes, device) != hip_success_k)
-            return {{ordinal}, status_t::device_error_k};
+            return {{ordinal}, status_code_t::device_k};
         specs.multiprocessor_count = static_cast<u32_t>(multiprocessors);
         specs.shared_memory_per_block_bytes = static_cast<std::size_t>(shared_memory_per_block);
         specs.shared_memory_per_multiprocessor_bytes = static_cast<std::size_t>(shared_memory_per_multiprocessor);
         specs.warp_lanes = static_cast<u32_t>(warp_lanes);
-        return {specs, status_t::success_k};
+        return {specs, status_code_t::success_k};
     }
 };
 
@@ -384,7 +385,7 @@ enum class hip_address_space_t : u32_t {
 /** The device analog of @c std::allocator, with the ordering stream and the target device bound at
  *  construction; @c address_space_k fixes host visibility. */
 template <typename allocator_>
-concept hip_allocator = requires(allocator_ allocator, typename allocator_::value_type* pointer, std::size_t count) {
+concept a_hip_allocator = requires(allocator_ allocator, typename allocator_::value_type* pointer, std::size_t count) {
     typename allocator_::value_type;
     { allocator_::address_space_k } -> std::convertible_to<hip_address_space_t>;
     { allocator.allocate(count) } -> std::same_as<typename allocator_::value_type*>;
@@ -394,9 +395,9 @@ concept hip_allocator = requires(allocator_ allocator, typename allocator_::valu
 };
 
 /** The flat storage backend contract: a reserve-once / commit-on-demand address range whose base
- *  never moves. Not a refinement of @c hip_allocator, since flat storage never frees mid-life. */
+ *  never moves. Not a refinement of @c a_hip_allocator, since flat storage never frees mid-life. */
 template <typename allocator_>
-concept hip_reservable_allocator = requires(allocator_ allocator, std::size_t bytes) {
+concept a_hip_reservable_allocator = requires(allocator_ allocator, std::size_t bytes) {
     typename allocator_::value_type;
     { allocator_::address_space_k } -> std::convertible_to<hip_address_space_t>;
     { allocator.reserve_range(bytes) } -> std::same_as<status_t>;
@@ -418,10 +419,6 @@ struct hip_virtual_memory_allocator {
     struct rebind {
         using other = hip_virtual_memory_allocator<other_>;
     };
-
-    /** Largest physical slab, rounded to the runtime's granularity at reservation; smaller ones
-     *  double up to it, so a sparse shard maps one granularity, not one full slab per column. */
-    inline static constexpr std::size_t preferred_slab_bytes_k = 128u << 20;
 
     byte_t* base_ = nullptr;
     std::size_t virtual_address_bytes_ = 0;
@@ -469,14 +466,14 @@ struct hip_virtual_memory_allocator {
         hip_allocation_properties_t const properties = allocation_properties_(device_);
         if (!api_ || !*api_ ||
             api_->memory_granularity(&granularity_, &properties, hip_granularity_minimum_k) != hip_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         slab_bytes_ = max_of(granularity_, preferred_slab_bytes_k / granularity_ * granularity_);
         virtual_address_bytes_ = fu::round_up_to_multiple(virtual_address_bytes, slab_bytes_);
         void* base = nullptr;
         if (api_->memory_address_reserve(&base, virtual_address_bytes_, 0, nullptr, 0) != hip_success_k)
-            return status_t::bad_alloc_k;
+            return status_code_t::out_of_memory_k;
         base_ = static_cast<byte_t*>(base);
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** Maps every slab for those of @p devices that can reach the owner too, so their kernels and
@@ -496,20 +493,20 @@ struct hip_virtual_memory_allocator {
      *  - @c config_mismatch_k One of @p devices cannot reach the owner; nothing is granted.
      */
     status_t grant(std::bitset<gpu_devices_capacity_k> devices) noexcept {
-        if (!api_ || !*api_) return status_t::device_error_k;
+        if (!api_ || !*api_) return status_code_t::device_k;
         devices[static_cast<std::size_t>(device_)] = false;
-        if (reachable_(devices) != devices) return status_t::config_mismatch_k;
+        if (reachable_(devices) != devices) return status_code_t::config_mismatch_k;
         std::bitset<gpu_devices_capacity_k> const granted = peers_ | devices;
-        if (granted == peers_) return status_t::success_k;
+        if (granted == peers_) return status_code_t::success_k;
         hip_access_descriptor_t access[gpu_devices_capacity_k];
         std::size_t const readers = access_of_(granted, access);
         for (std::size_t offset = 0, slab = 0; offset != mapped_bytes_; offset += slab) {
             slab = min_of(slab_bytes_, max_of(granularity_, offset));
             if (api_->memory_set_access(base_ + offset, slab, access, readers) != hip_success_k)
-                return status_t::device_error_k;
+                return status_code_t::device_k;
         }
         peers_ = granted;
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /**
@@ -522,7 +519,7 @@ struct hip_virtual_memory_allocator {
      *  - @c overflow_k The @p bytes pass the reserved range.
      */
     status_t commit(std::size_t bytes) noexcept {
-        if (bytes > virtual_address_bytes_) return status_t::overflow_k;
+        if (bytes > virtual_address_bytes_) return status_code_t::overflow_k;
         // A reservation exists only once `reserve_range` found the runtime, so the table is
         // complete.
         hip_api_t const& runtime = *api_;
@@ -533,17 +530,17 @@ struct hip_virtual_memory_allocator {
             hip_allocation_handle_t handle = nullptr;
             std::size_t const slab_bytes = min_of(slab_bytes_, max_of(granularity_, mapped_bytes_));
             if (runtime.memory_create(&handle, slab_bytes, &properties, 0) != hip_success_k)
-                return status_t::bad_alloc_k;
+                return status_code_t::out_of_memory_k;
             byte_t* const slab = base_ + mapped_bytes_;
             bool const mapped = runtime.memory_map(slab, slab_bytes, 0, handle, 0) == hip_success_k &&
                                 runtime.memory_set_access(slab, slab_bytes, access, readers) == hip_success_k;
             runtime.memory_release(handle);
-            if (!mapped) return status_t::device_error_k;
-            if (runtime.fill(slab, 0, slab_bytes) != hip_success_k) return status_t::device_error_k;
+            if (!mapped) return status_code_t::device_k;
+            if (runtime.fill(slab, 0, slab_bytes) != hip_success_k) return status_code_t::device_k;
             fu::standard_atomic_ref<std::size_t>(mapped_bytes_)
                 .store(mapped_bytes_ + slab_bytes, std::memory_order_release);
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     value_type* base() const noexcept { return reinterpret_cast<value_type*>(base_); }
@@ -637,11 +634,11 @@ struct hip_managed_allocator {
         virtual_address_bytes_ = virtual_address_bytes;
         void* base = nullptr;
         if (!api_ || !*api_ || api_->malloc_managed(&base, virtual_address_bytes, hip_attach_global_k) != hip_success_k)
-            return status_t::bad_alloc_k;
+            return status_code_t::out_of_memory_k;
         base_ = static_cast<value_type*>(base);
         api_->memory_advise(base, virtual_address_bytes, hip_advise_preferred_location_k, device_);
         api_->memory_advise(base, virtual_address_bytes, hip_advise_accessed_by_k, hip_host_device_k);
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /**
@@ -651,14 +648,14 @@ struct hip_managed_allocator {
      *  - @c overflow_k The @p bytes pass the reserved range.
      */
     status_t commit(std::size_t bytes) noexcept {
-        if (bytes > virtual_address_bytes_) return status_t::overflow_k;
-        if (bytes <= committed_bytes_) return status_t::success_k;
+        if (bytes > virtual_address_bytes_) return status_code_t::overflow_k;
+        if (bytes <= committed_bytes_) return status_code_t::success_k;
         // Managed pages arrive unzeroed; zeroing the fresh range also commits its residency.
         if (api_->fill(reinterpret_cast<byte_t*>(base_) + committed_bytes_, 0, bytes - committed_bytes_) !=
             hip_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         fu::standard_atomic_ref<std::size_t>(committed_bytes_).store(bytes, std::memory_order_release);
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     value_type* base() const noexcept { return base_; }
@@ -694,6 +691,11 @@ struct hip_device_allocator {
     struct rebind {
         using other = hip_device_allocator<other_>;
     };
+
+    /** A block returns to the pool on the stream that ordered it, so the allocator follows it. */
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::false_type;
 
     hip_device_allocator() noexcept = default;
 
@@ -737,6 +739,12 @@ struct hip_device_allocator {
     /** The code objects loaded on the stream it rides, which a context launches through. */
     hip_kernel_tables_t* kernel_tables() const noexcept { return kernel_tables_; }
 
+    /** Whether both free onto one stream of one device. */
+    template <typename other_>
+    bool operator==(hip_device_allocator<other_> const& other) const noexcept {
+        return api_ == other.api_ && stream_ == other.stream_ && device_ == other.device_;
+    }
+
   private:
     template <typename>
     friend struct hip_device_allocator;
@@ -769,6 +777,11 @@ struct hip_arena_allocator {
     struct rebind {
         using other = hip_arena_allocator<other_>;
     };
+
+    /** Bound to its run by reference, so a container never trades it for another run's. */
+    using propagate_on_container_move_assignment = std::false_type;
+    using propagate_on_container_swap = std::false_type;
+    using is_always_equal = std::false_type;
 
     /** Carves from @p arena on the executor's @p stream, which names the device. */
     template <typename stream_type_>
@@ -803,7 +816,10 @@ struct hip_arena_allocator {
 
     /** The run every rebound copy shares. */
     arena_t& arena() const noexcept { return arena_; }
-    bool operator==(hip_arena_allocator const& other) const noexcept { return &arena_ == &other.arena_; }
+    template <typename other_>
+    bool operator==(hip_arena_allocator<other_> const& other) const noexcept {
+        return &arena_ == &other.arena();
+    }
 
   private:
     template <typename>
@@ -832,6 +848,11 @@ struct hip_pinned_allocator {
     struct rebind {
         using other = hip_pinned_allocator<other_>;
     };
+
+    /** Pages unpin where they were pinned and return to their domain, so the allocator follows. */
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using is_always_equal = std::false_type;
 
     hip_pinned_allocator() noexcept = default;
 
@@ -875,6 +896,12 @@ struct hip_pinned_allocator {
     hip_stream_handle_t stream() const noexcept { return stream_; }
     int device() const noexcept { return device_; }
 
+    /** Whether both unpin beside one device and release to one memory domain. */
+    template <typename other_>
+    bool operator==(hip_pinned_allocator<other_> const& other) const noexcept {
+        return api_ == other.api_ && device_ == other.device_ && memory_domain_ == other.memory_domain_;
+    }
+
   private:
     template <typename>
     friend struct hip_pinned_allocator;
@@ -907,10 +934,6 @@ struct hip_pinned_slots_t {
      *  spare. */
     inline static constexpr std::size_t slot_bytes_k = 128;
 
-    /** Slots the first pin holds, more than the shards one device usually serves; past them the
-     *  run pins twice as many. */
-    inline static constexpr std::size_t slots_per_pin_k = 64;
-
     /** Pins its slots through @p api beside device @p device. */
     hip_pinned_slots_t(hip_api_t const& api, int device) noexcept : slots_ {hip_pinned_allocator_t {api, device}} {}
 
@@ -938,6 +961,47 @@ struct hip_pinned_slots_t {
     fu::spin_mutex_t guard_;
 };
 
+/** One device's ordering identity: a non-blocking stream an executor opens with itself and drains
+ *  and destroys when it dies, or the device's null legacy stream, which owns nothing. */
+struct hip_stream_t {
+
+    /**
+     *  @brief Opens a non-blocking stream on the current device, owned from now on.
+     *
+     *  @par Statuses:
+     *  - @c device_k The runtime refused the stream.
+     */
+    static expected<hip_stream_t> open(hip_api_t const& api) noexcept {
+        hip_stream_t stream;
+        stream.api_ = &api;
+        if (!api || api.stream_create_with_flags(&stream.handle_, hip_stream_non_blocking_k) != hip_success_k)
+            return {std::move(stream), {status_code_t::device_k, "Runtime refused a stream"}};
+        return {std::move(stream), status_code_t::success_k};
+    }
+
+    /** The null legacy stream of the current device, which nobody creates or destroys, for a call
+     *  without an executor. */
+    static hip_stream_t legacy(hip_api_t const& api) noexcept {
+        hip_stream_t stream;
+        stream.api_ = &api;
+        return stream;
+    }
+
+    hip_stream_t() noexcept = default;
+    hip_stream_t(hip_stream_t&& other) noexcept : api_(other.api_), handle_(std::exchange(other.handle_, nullptr)) {}
+    hip_stream_t(hip_stream_t const&) = delete;
+    hip_stream_t& operator=(hip_stream_t const&) = delete;
+    ~hip_stream_t() noexcept {
+        if (handle_) api_->stream_synchronize(handle_), api_->stream_destroy(handle_);
+    }
+
+    operator hip_stream_handle_t() const noexcept { return handle_; }
+
+  private:
+    hip_api_t const* api_ = nullptr;
+    hip_stream_handle_t handle_ = nullptr;
+};
+
 /** Owned event, born on the current device, marking a point on a stream that the host polls or
  *  awaits; it blocks on sync, so a drain sleeps instead of spinning a core. Destruction never
  *  waits. */
@@ -963,36 +1027,36 @@ struct hip_event_t {
      *      then await in order.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t record(hip_stream_handle_t stream) noexcept {
-        return handle_ && api_->event_record(handle_, stream) == hip_success_k ? status_t::success_k
-                                                                               : status_t::device_error_k;
+        return handle_ && api_->event_record(handle_, stream) == hip_success_k ? status_code_t::success_k
+                                                                               : status_code_t::device_k;
     }
 
     /**
-     *  Polls the recorded work without blocking; nothing recorded has nothing to run.
+     *  @brief Polls the recorded work without blocking; nothing recorded has nothing to run.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t finished() const noexcept {
-        if (!handle_) return status_t::device_error_k;
+        if (!handle_) return status_code_t::device_k;
         hip_result_t const queried = api_->event_query(handle_);
-        return queried == hip_success_k           ? status_t::success_k
-               : queried == hip_error_not_ready_k ? status_t::deferred_k
-                                                  : status_t::device_error_k;
+        return queried == hip_success_k           ? status_code_t::success_k
+               : queried == hip_error_not_ready_k ? status_code_t::deferred_k
+                                                  : status_code_t::device_k;
     }
 
     /**
-     *  Sleeps until the recorded work finishes and answers whether the device finished it.
+     *  @brief Sleeps until the recorded work finishes and answers whether the device finished it.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t wait() noexcept {
-        return handle_ && api_->event_synchronize(handle_) == hip_success_k ? status_t::success_k
-                                                                            : status_t::device_error_k;
+        return handle_ && api_->event_synchronize(handle_) == hip_success_k ? status_code_t::success_k
+                                                                            : status_code_t::device_k;
     }
 
   private:
@@ -1031,14 +1095,14 @@ struct hip_device_arena_t {
     status_t upload(void* destination, void const* source, std::size_t bytes) noexcept {
         return hip_set_device(*api_, device_) == hip_success_k &&
                        api_->copy_async(destination, source, bytes, hip_copy_host_to_device_k, stream_) == hip_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
+                   ? status_code_t::success_k
+                   : status_code_t::device_k;
     }
 
     /** Waits once for every upload queued so far - the end of the call holding the arena -
      *  sleeping on the stream's event. */
     status_t wait() noexcept {
-        if (hip_set_device(*api_, device_) != hip_success_k) return status_t::device_error_k;
+        if (hip_set_device(*api_, device_) != hip_success_k) return status_code_t::device_k;
         if (status_t const recorded = event_->record(stream_); failed(recorded)) return recorded;
         return event_->wait();
     }
@@ -1088,19 +1152,21 @@ struct hip_module_t {
     }
 
     /**
-     *  Loads @p code_object onto HIP ordinal @p device, binding it first, since a module loads into
-     *  the current device; an offload bundle loads the entry matching the device's architecture.
+     *  @brief Loads @p code_object onto HIP ordinal @p device, binding it first, since a module
+     *      loads into the current device.
+     *
+     *  An offload bundle loads the entry matching the device's architecture.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p code_object is empty.
+     *  - @c device_k The @p code_object is empty.
      */
     static expected<hip_module_t> load(hip_api_t const& api, int device, bytes_view_t code_object) noexcept {
         hip_module_t module;
         module.api_ = &api;
         if (code_object.empty() || hip_set_device(api, device) != hip_success_k ||
             api.module_load_data(&module.handle_, code_object.data()) != hip_success_k)
-            return {{}, status_t::device_error_k};
-        return {std::move(module), status_t::success_k};
+            return {{}, status_code_t::device_k};
+        return {std::move(module), status_code_t::success_k};
     }
 
     /** The kernel exported as @p name, or null when the code object has none. */
@@ -1133,14 +1199,14 @@ struct hip_kernel_table_t {
      *      does not require.
      *
      *  @par Statuses:
-     *  - @c device_error_k The code object is empty or lacks a required kernel, or the runtime
+     *  - @c device_k The code object is empty or lacks a required kernel, or the runtime
      *    would not load it.
      */
     template <typename speller_type_>
     status_t load(hip_api_t const& api, int on_device, bytes_view_t bytes, speller_type_ const& speller) noexcept {
         auto [loaded, status] = hip_module_t::load(api, on_device, bytes);
         if (failed(status)) return status;
-        if (failed(functions.resize(speller.count()))) return status_t::bad_alloc_k;
+        if (failed(functions.resize(speller.count()))) return status_code_t::out_of_memory_k;
         fatbin = bytes;
         device = on_device;
         module = std::move(loaded);
@@ -1148,9 +1214,9 @@ struct hip_kernel_table_t {
         for (std::size_t position = 0; position != functions.size(); ++position) {
             speller.spell(symbol, position);
             functions[position] = module.function(symbol.text);
-            if (!functions[position] && speller.required(position)) return status_t::device_error_k;
+            if (!functions[position] && speller.required(position)) return status_code_t::device_k;
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 };
 
@@ -1162,19 +1228,19 @@ struct hip_kernel_tables_t {
      *  @brief The table of @p fatbin on @p device, loaded through @p speller at the first ask.
      *
      *  @par Statuses:
-     *  - @c bad_alloc_k The table could not be allocated.
-     *  - @c device_error_k The code object would not load, or lacks a required kernel.
+     *  - @c out_of_memory_k The table could not be allocated.
+     *  - @c device_k The code object would not load, or lacks a required kernel.
      */
     template <typename speller_type_>
     expected<hip_kernel_table_t const*> table_of(hip_api_t const& api, int device, bytes_view_t fatbin,
                                                  speller_type_ const& speller) noexcept {
         for (std::unique_ptr<hip_kernel_table_t> const& table : tables_)
-            if (table->fatbin.data() == fatbin.data()) return {table.get(), status_t::success_k};
+            if (table->fatbin.data() == fatbin.data()) return {table.get(), status_code_t::success_k};
         std::unique_ptr<hip_kernel_table_t> table {new (std::nothrow) hip_kernel_table_t};
-        if (!table) return {nullptr, status_t::bad_alloc_k};
+        if (!table) return {nullptr, status_code_t::out_of_memory_k};
         if (status_t const loaded = table->load(api, device, fatbin, speller); failed(loaded)) return {nullptr, loaded};
-        if (failed(tables_.push_back(std::move(table)))) return {nullptr, status_t::bad_alloc_k};
-        return {tables_.back().get(), status_t::success_k};
+        if (failed(tables_.push_back(std::move(table)))) return {nullptr, status_code_t::out_of_memory_k};
+        return {tables_.back().get(), status_code_t::success_k};
     }
 
   private:
@@ -1182,12 +1248,12 @@ struct hip_kernel_tables_t {
 };
 
 /**
- *  Launches @p function over @p blocks of @p threads on @p stream - the only launch path - passing
- *  each argument by address, as the module API takes them, so each must already be the kernel's own
- *  type.
+ *  @brief Launches @p function over @p blocks of @p threads on @p stream - the only launch path -
+ *      passing each argument by address, as the module API takes them, so each must already be the
+ *      kernel's own type.
  *
  *  @par Statuses:
- *  - @c device_error_k The launch refuses a bad configuration or too much shared memory.
+ *  - @c device_k The launch refuses a bad configuration or too much shared memory.
  */
 template <typename... argument_types_>
 status_t hip_launch(hip_api_t const& api, hip_function_handle_t function, u32_t blocks, u32_t threads,
@@ -1196,15 +1262,24 @@ status_t hip_launch(hip_api_t const& api, hip_function_handle_t function, u32_t 
     void* addresses[] = {static_cast<void*>(&arguments)...};
     return api.module_launch_kernel(function, blocks, 1, 1, threads, 1, 1, shared_bytes, stream, addresses, nullptr) ==
                    hip_success_k
-               ? status_t::success_k
-               : status_t::device_error_k;
+               ? status_code_t::success_k
+               : status_code_t::device_k;
 }
 
-static_assert(hip_reservable_allocator<hip_virtual_memory_allocator<byte_t>>);
-static_assert(hip_reservable_allocator<hip_managed_allocator<byte_t>>);
-static_assert(hip_allocator<hip_device_allocator_t>);
-static_assert(hip_allocator<hip_arena_allocator_t>);
-static_assert(hip_allocator<hip_pinned_allocator_t>);
+static_assert(a_hip_reservable_allocator<hip_virtual_memory_allocator<byte_t>>);
+static_assert(a_hip_reservable_allocator<hip_managed_allocator<byte_t>>);
+static_assert(a_hip_allocator<hip_device_allocator_t>);
+static_assert(a_hip_allocator<hip_arena_allocator_t>);
+static_assert(a_hip_allocator<hip_pinned_allocator_t>);
+static_assert(std::allocator_traits<hip_device_allocator_t>::propagate_on_container_move_assignment::value &&
+              std::allocator_traits<hip_device_allocator_t>::propagate_on_container_swap::value &&
+              !std::allocator_traits<hip_device_allocator_t>::is_always_equal::value);
+static_assert(std::allocator_traits<hip_pinned_allocator_t>::propagate_on_container_move_assignment::value &&
+              std::allocator_traits<hip_pinned_allocator_t>::propagate_on_container_swap::value &&
+              !std::allocator_traits<hip_pinned_allocator_t>::is_always_equal::value);
+static_assert(!std::allocator_traits<hip_arena_allocator_t>::propagate_on_container_move_assignment::value &&
+              !std::allocator_traits<hip_arena_allocator_t>::propagate_on_container_swap::value &&
+              !std::is_move_assignable_v<hip_arena_allocator_t>);
 
 /** One stream's device-side scratch for driving an AMD index: the traversal arena, the batch
  *  staging, the output staging, the telemetry counters and the attend miss word, riding the stream
@@ -1213,7 +1288,7 @@ static_assert(hip_allocator<hip_pinned_allocator_t>);
  *  call's own scratch, from a run its owner rewinds. Two contexts on one index share only the
  *  storage and the published counter, never scratch. Callers observe it through @c results,
  *  @ref spent, @ref missed and @ref matched, its scratch being the index's verbs' alone. */
-template <hip_allocator allocator_type_ = hip_device_allocator_t>
+template <a_hip_allocator allocator_type_ = hip_device_allocator_t>
 struct hip_traversal_context {
     using allocator_t = allocator_type_;
     using kernel_table_t = hip_kernel_table_t;
@@ -1274,13 +1349,13 @@ struct hip_traversal_context {
      *
      *  @par Statuses:
      *  - @c uninitialized_k The context rides no executor stream.
-     *  - @c bad_alloc_k The table could not be allocated.
-     *  - @c device_error_k The code object would not load, or lacks a required kernel.
+     *  - @c out_of_memory_k The table could not be allocated.
+     *  - @c device_k The code object would not load, or lacks a required kernel.
      */
     template <typename speller_type_>
     expected<kernel_table_t const*> table_of(bytes_view_t fatbin, speller_type_ const& speller) const noexcept {
         hip_kernel_tables_t* const tables = allocator_.kernel_tables();
-        if (!tables) return {nullptr, status_t::uninitialized_k};
+        if (!tables) return {nullptr, status_code_t::uninitialized_k};
         return tables->table_of(api(), device(), fatbin, speller);
     }
 
@@ -1295,7 +1370,7 @@ struct hip_traversal_context {
      *  instead of spinning a core. Selects the context's device first, since an event records only
      *  on its own device. */
     status_t wait() noexcept {
-        if (hip_set_device(api(), device()) != hip_success_k) return status_t::device_error_k;
+        if (hip_set_device(api(), device()) != hip_success_k) return status_code_t::device_k;
         if (status_t const recorded = record(); failed(recorded)) return recorded;
         return event_.wait();
     }
@@ -1306,7 +1381,7 @@ struct hip_traversal_context {
      *      read; the context's device must be current.
      *
      *  @par Statuses:
-     *  - @c device_error_k The context has no counters.
+     *  - @c device_k The context has no counters.
      */
     status_t record() noexcept {
         hip_api_t const& runtime = api();
@@ -1315,7 +1390,7 @@ struct hip_traversal_context {
                                hip_copy_device_to_host_k, stream()) != hip_success_k ||
             runtime.copy_async(&host_counters_->missed, missed_.get(), sizeof(u32_t), hip_copy_device_to_host_k,
                                stream()) != hip_success_k)
-            return status_t::device_error_k;
+            return status_code_t::device_k;
         return event_.record(stream());
     }
 
@@ -1324,15 +1399,15 @@ struct hip_traversal_context {
      *      host thread awaits whichever of several streams finishes first.
      *
      *  @par Statuses:
-     *  - @c device_error_k The event was never created.
+     *  - @c device_k The event was never created.
      */
     status_t finished() const noexcept { return event_.finished(); }
 
     /** Queues on this context's stream a wait for everything @p other recorded last, so work here
      *  follows work there without the host waiting; the two may sit on different devices. */
     status_t follow(hip_traversal_context const& other) noexcept {
-        return api().stream_wait_event(stream(), other.event_, 0) == hip_success_k ? status_t::success_k
-                                                                                   : status_t::device_error_k;
+        return api().stream_wait_event(stream(), other.event_, 0) == hip_success_k ? status_code_t::success_k
+                                                                                   : status_code_t::device_k;
     }
 
     /** The telemetry of the last submission, zeroed when it was queued; read once it finished. */
@@ -1349,13 +1424,13 @@ struct hip_traversal_context {
      *      twin @ref matched reads, behind everything queued here so far.
      *
      *  @par Statuses:
-     *  - @c device_error_k The context has no counters, or the copy refused.
+     *  - @c device_k The context has no counters, or the copy refused.
      */
     status_t copy_matched(std::size_t const* total) noexcept {
         return host_counters_ && api().copy_async(&host_counters_->matched, total, sizeof(std::size_t),
                                                   hip_copy_device_to_host_k, stream()) == hip_success_k
-                   ? status_t::success_k
-                   : status_t::device_error_k;
+                   ? status_code_t::success_k
+                   : status_code_t::device_k;
     }
 
     /** The word @ref copy_matched last copied, such as the matches a batch found; read once it
@@ -1438,13 +1513,13 @@ struct hip_traversal_context {
         if (arena_bytes_ != before || epoch_floor_ + count > 0xFFFFFFFEull) {
             if (api().fill_async(arena_.get(), 0, arena_bytes_, stream()) != hip_success_k) {
                 arena_bytes_ = 0;
-                return {0, status_t::device_error_k};
+                return {0, status_code_t::device_k};
             }
             epoch_floor_ = 0;
         }
         u32_t const first = static_cast<u32_t>(epoch_floor_);
         epoch_floor_ += count;
-        return {first, status_t::success_k};
+        return {first, status_code_t::success_k};
     }
 
     /** Grow-only staging for one batch's device transport: an insert's padded vectors, or a
@@ -1469,9 +1544,6 @@ struct hip_traversal_context {
 struct hip_executor_t {
     using device_arena_t = hip_device_arena_t;
     inline static constexpr gpu_vendor_t vendor_k = gpu_vendor_t::amd_k;
-
-    /** A stream the caller names for @ref spawn to order work on. */
-    using stream_handle_t = hip_stream_handle_t;
 
     /** One device's run of scratch, carved and rewound between calls; it only grows, by
      *  @ref reserve, since relocation would be a host loop over device bytes. */
@@ -1502,10 +1574,9 @@ struct hip_executor_t {
          *  keep their address as the stream moves. */
         std::unique_ptr<hip_kernel_tables_t> kernel_tables;
 
-        /** The ordering identity every transfer and launch on this device rides: the device's
-         *  per-thread default stream, or a stream of the caller's, which the caller destroys
-         *  after freeing the executor. */
-        hip_stream_handle_t handle = nullptr;
+        /** The ordering identity every transfer and launch on this device rides: the stream the
+         *  executor opened, or the device's null legacy stream for a call without an executor. */
+        hip_stream_t handle;
 
         /** The point @ref wait and the C layer's arena record and sleep on, so a wait frees its
          *  core. */
@@ -1518,19 +1589,19 @@ struct hip_executor_t {
          *  across calls with their buffers, events and pinned slots. */
         growing_buffer<traversal_context_t> contexts {global_allocator};
 
-        /** Orders on @p handle, a stream of @p device, and binds the arena to it; the event is
-         *  born there too, so @p device must be current. */
-        stream_t(hip_api_t const& api, int device, hip_stream_handle_t handle) noexcept
+        /** Takes @p handle, a stream of @p device, and binds the arena to it; the event is born
+         *  there too, so @p device must be current. */
+        stream_t(hip_api_t const& api, int device, hip_stream_t&& handle) noexcept
             : api(&api), device(device), pinned_slots(new (std::nothrow) hip_pinned_slots_t {api, device}),
-              kernel_tables(new (std::nothrow) hip_kernel_tables_t), handle(handle), event(api),
+              kernel_tables(new (std::nothrow) hip_kernel_tables_t), handle(std::move(handle)), event(api),
               arena(hip_device_allocator_t {*this}) {}
 
         /**
          *  @brief The table of @p fatbin on this device, loaded by @p speller at the first ask.
          *
          *  @par Statuses:
-         *  - @c bad_alloc_k The table could not be allocated.
-         *  - @c device_error_k The code object would not load, or lacks a required kernel.
+         *  - @c out_of_memory_k The table could not be allocated.
+         *  - @c device_k The code object would not load, or lacks a required kernel.
          */
         template <typename speller_type_>
         expected<hip_kernel_table_t const*> table_of(bytes_view_t fatbin, speller_type_ const& speller) const noexcept {
@@ -1545,16 +1616,16 @@ struct hip_executor_t {
     hip_executor_t& operator=(hip_executor_t const&) = delete;
 
     /** Drains every stream, then frees each one's contexts and run with its device current, so the
-     *  runs, contexts and pinned slots die after the work on them; the streams themselves stay. */
+     *  runs, contexts and pinned slots die after the work on them, and its streams close last. */
     ~hip_executor_t() noexcept {
         [[maybe_unused]] status_t const drained = wait();
         for (stream_t& opened : streams_)
-            if (hip_set_device(*api_, opened.device) == hip_success_k) opened.contexts.reset(), opened.arena.reset();
+            if (hip_set_device(*opened.api, opened.device) == hip_success_k)
+                opened.contexts.reset(), opened.arena.reset();
     }
 
     /** Exchanges the stream tables; @c held_ stays, as a move with a call in flight is misuse. */
     void swap(hip_executor_t& other) noexcept {
-        std::swap(api_, other.api_);
         std::swap(streams_, other.streams_);
         std::swap(scratch_limit_, other.scratch_limit_);
         std::swap(cache_bytes_per_core_, other.cache_bytes_per_core_);
@@ -1567,20 +1638,19 @@ struct hip_executor_t {
      *  - @c contended_k Another call holds the executor.
      */
     expected<claim_t> claim() noexcept {
-        if (!held_.lock_if_free()) return {{}, status_t::contended_k};
-        return {claim_t {held_, std::adopt_lock}, status_t::success_k};
+        if (!held_.lock_if_free()) return {{}, {status_code_t::contended_k, "Another call holds the executor"}};
+        return {claim_t {held_, std::adopt_lock}, status_code_t::success_k};
     }
 
     /**
-     *  @brief Builds the executor over @p streams, destroying none of the streams they order on.
+     *  @brief Takes over @p streams, each one's handle owned here from now on.
      *
      *  @par Statuses:
      *  - @c config_mismatch_k The @p streams are empty.
      */
     static expected<hip_executor_t> acquire(growing_buffer<stream_t>&& streams) noexcept {
-        if (streams.empty()) return {{}, status_t::config_mismatch_k};
+        if (streams.empty()) return {{}, status_code_t::config_mismatch_k};
         hip_executor_t executor;
-        executor.api_ = streams[0].api;
         // Queried once here; every round reads it from the executor afterwards.
         for (stream_t const& opened : streams) {
             auto const [specs, status] = hip_device_specs_t::query(*opened.api, opened.device);
@@ -1591,7 +1661,7 @@ struct hip_executor_t {
                                                  : bytes;
         }
         executor.streams_ = std::move(streams);
-        return {std::move(executor), status_t::success_k};
+        return {std::move(executor), status_code_t::success_k};
     }
 
     /** Bytes of local data share a block keeps to itself on the smallest of this executor's
@@ -1599,32 +1669,49 @@ struct hip_executor_t {
     std::size_t cache_bytes_per_core() const noexcept { return cache_bytes_per_core_; }
 
     /**
-     *  @brief Orders work on @p streams, one per entry of @p devices, or on each device's
-     *      per-thread default stream when @p streams is empty.
-     *
-     *  Binds each device first, since its event is born on the current device, and creates and
-     *  destroys no stream; the runs never grow past @p scratch_limit bytes, zero for none.
+     *  @brief Opens one non-blocking stream per entry of @p devices, binding each first, since a
+     *      stream is born on the current device; their runs never grow past @p scratch_limit bytes,
+     *      zero for none.
      *
      *  @par Statuses:
-     *  - @c config_mismatch_k The @p devices are empty, or @p streams holds another count.
+     *  - @c config_mismatch_k The @p devices are empty.
+     *  - @c device_k A device or the runtime refused its stream.
      */
     static expected<hip_executor_t> spawn(hip_api_t const& api, std::span<int const> devices,
-                                          std::size_t scratch_limit = 0,
-                                          std::span<hip_stream_handle_t const> streams = {}) noexcept {
-        if (!streams.empty() && streams.size() != devices.size()) return {{}, status_t::config_mismatch_k};
+                                          std::size_t scratch_limit = 0) noexcept {
         growing_buffer<stream_t> bound {global_allocator};
-        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_t::bad_alloc_k};
-        for (std::size_t position = 0; position != devices.size(); ++position) {
-            int const device = devices[position];
-            if (hip_set_device(api, device) != hip_success_k) return {{}, status_t::device_error_k};
-            stream_t stream {api, device, streams.empty() ? hip_stream_per_thread_k : streams[position]};
-            if (!stream.pinned_slots || !stream.kernel_tables) return {{}, status_t::bad_alloc_k};
-            if (!stream.event) return {{}, status_t::device_error_k};
-            bound.push_back_reserved(std::move(stream));
+        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_code_t::out_of_memory_k};
+        for (int const device : devices) {
+            if (hip_set_device(api, device) != hip_success_k)
+                return {{}, {status_code_t::device_k, "Device selection failed"}};
+            auto [opened, opened_status] = hip_stream_t::open(api);
+            if (failed(opened_status)) return {{}, opened_status};
+            if (status_t const appended = bind_stream_(api, device, std::move(opened), bound); failed(appended))
+                return {{}, appended};
         }
         auto [executor, status] = acquire(std::move(bound));
         executor.scratch_limit_ = scratch_limit;
         return {std::move(executor), status};
+    }
+
+    /**
+     *  @brief Orders a call without an executor on the null legacy stream of every entry of
+     *      @p devices, opening no stream, so the call is final once its work drains.
+     *
+     *  @par Statuses:
+     *  - @c config_mismatch_k The @p devices are empty.
+     *  - @c device_k A device could not be bound.
+     */
+    static expected<hip_executor_t> on_default_streams(hip_api_t const& api, std::span<int const> devices) noexcept {
+        growing_buffer<stream_t> bound {global_allocator};
+        if (failed(bound.reserve_exactly(devices.size()))) return {{}, status_code_t::out_of_memory_k};
+        for (int const device : devices) {
+            if (hip_set_device(api, device) != hip_success_k)
+                return {{}, {status_code_t::device_k, "Device selection failed"}};
+            if (status_t const appended = bind_stream_(api, device, hip_stream_t::legacy(api), bound); failed(appended))
+                return {{}, appended};
+        }
+        return acquire(std::move(bound));
     }
 
     /**
@@ -1635,29 +1722,30 @@ struct hip_executor_t {
      *
      *  @par Statuses:
      *  - @c uninitialized_k The executor has no streams.
-     *  - @c bad_alloc_k The @p bytes_per_stream pass the scratch ceiling, or a run or a context
+     *  - @c out_of_memory_k The @p bytes_per_stream pass the scratch ceiling, or a run or a context
      *    could not grow.
      */
     status_t reserve(std::size_t bytes_per_stream, std::size_t contexts_per_stream = 0) noexcept {
-        if (streams_.empty()) return status_t::uninitialized_k;
-        if (scratch_limit_ && bytes_per_stream > scratch_limit_) return status_t::bad_alloc_k;
+        if (streams_.empty()) return status_code_t::uninitialized_k;
+        if (scratch_limit_ && bytes_per_stream > scratch_limit_) return status_code_t::out_of_memory_k;
         for (stream_t& opened : streams_) {
-            // A per-thread default stream is the current device's, so its run grows with it bound.
-            if (hip_set_device(*api_, opened.device) != hip_success_k) return status_t::device_error_k;
+            // The null legacy stream is the current device's, so that device is set first.
+            if (hip_set_device(*opened.api, opened.device) != hip_success_k)
+                return {status_code_t::device_k, "Device selection failed"};
             opened.arena.clear();
             // A rewound run holds one chunk, its widest, which a wider call replaces whole.
             if (opened.arena.capacity() < bytes_per_stream) {
                 opened.arena.reset();
-                if (failed(opened.arena.reserve_exactly(bytes_per_stream))) return status_t::bad_alloc_k;
+                if (failed(opened.arena.reserve_exactly(bytes_per_stream))) return status_code_t::out_of_memory_k;
             }
             if (opened.contexts.size() >= contexts_per_stream) continue;
-            if (failed(opened.contexts.reserve_exactly(contexts_per_stream))) return status_t::bad_alloc_k;
+            if (failed(opened.contexts.reserve_exactly(contexts_per_stream))) return status_code_t::out_of_memory_k;
             while (opened.contexts.size() != contexts_per_stream) {
                 opened.contexts.push_back_reserved(traversal_context_t {hip_arena_allocator_t {opened.arena, opened}});
-                if (!opened.contexts.back()) return status_t::bad_alloc_k;
+                if (!opened.contexts.back()) return status_code_t::out_of_memory_k;
             }
         }
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** The contexts @ref reserve keeps on stream @p index, the ones its shards use in the order
@@ -1670,11 +1758,12 @@ struct hip_executor_t {
      *  marking each stream with its device bound, then sleeping on each mark in turn. */
     status_t wait() noexcept {
         for (stream_t& opened : streams_)
-            if (hip_set_device(*api_, opened.device) != hip_success_k || failed(opened.event.record(opened.handle)))
-                return status_t::device_error_k;
+            if (hip_set_device(*opened.api, opened.device) != hip_success_k ||
+                failed(opened.event.record(opened.handle)))
+                return status_code_t::device_k;
         for (stream_t& opened : streams_)
             if (status_t const drained = opened.event.wait(); failed(drained)) return drained;
-        return status_t::success_k;
+        return status_code_t::success_k;
     }
 
     /** The stream at @p index, in the order the devices were named. */
@@ -1694,13 +1783,21 @@ struct hip_executor_t {
     std::size_t size() const noexcept { return streams_.size(); }
 
     /** The runtime every stream of this executor goes through. */
-    hip_api_t const& api() const noexcept { return *api_; }
+    hip_api_t const& api() const noexcept { return *streams_[0].api; }
 
   private:
 
-    /** The runtime the streams were opened through. */
-    hip_api_t const* api_ = nullptr;
+    /** Appends @p handle to @p bound as the stream of @p device, which is current. */
+    static status_t bind_stream_(hip_api_t const& api, int device, hip_stream_t&& handle,
+                                 growing_buffer<stream_t>& bound) noexcept {
+        stream_t stream {api, device, std::move(handle)};
+        if (!stream.pinned_slots || !stream.kernel_tables) return status_code_t::out_of_memory_k;
+        if (!stream.event) return {status_code_t::device_k, "Runtime refused a stream event"};
+        bound.push_back_reserved(std::move(stream));
+        return status_code_t::success_k;
+    }
 
+    /** The runtime the streams were opened through. */
     /** One stream per named entry, in the caller's order. */
     growing_buffer<stream_t> streams_ {global_allocator};
 
@@ -1732,10 +1829,10 @@ struct hip_vendor_t {
     using traversal_context = hip_traversal_context<allocator_type_>;
 
     /**
-     *  Makes HIP ordinal @p ordinal current on the calling thread.
+     *  @brief Makes HIP ordinal @p ordinal current on the calling thread.
      *
      *  @par Statuses:
-     *  - @c device_error_k The @p ordinal is past the device listing.
+     *  - @c device_k The @p ordinal is past the device listing.
      */
     static status_t select(api_t const& api, int ordinal) noexcept { return verdict_(hip_set_device(api, ordinal)); }
 
@@ -1769,7 +1866,7 @@ struct hip_vendor_t {
 
   private:
     static status_t verdict_(hip_result_t result) noexcept {
-        return result == hip_success_k ? status_t::success_k : status_t::device_error_k;
+        return result == hip_success_k ? status_code_t::success_k : status_code_t::device_k;
     }
 };
 
