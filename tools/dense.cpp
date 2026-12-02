@@ -2,16 +2,16 @@
  *  @file tools/dense.cpp
  *  @author Ash Vardanian
  *  @date October 17, 2026
- *  @brief The dense verbs: insert, absorb, refine, split, health, search and get, each over
- *      SafeGraphs checkpoints at any address.
+ *  @brief The dense verbs: insert, refine, reshard, health, search and get, each over SafeGraphs
+ *      checkpoints at any address.
  *
  *  @c insert indexes a contiguous slice of one RetriEval file or Arrow input on a GPU or in RAM and
- *  saves it, @c absorb merges checkpoints into one, donor by donor, @c refine re-selects a
- *  checkpoint's neighbors, @c split cuts one into the parts of a manifest, @c health audits how
- *  much of one a search reaches, @c search queries one with the rows of another RetriEval or Arrow
- *  input, and @c get retrieves the vectors of an Arrow column of keys. Keys come row-aligned from
- *  @c --keys or @c --keys-column, or are the dataset row numbers, so slices built apart keep
- *  distinct keys when merged.
+ *  saves it, @c refine runs rounds over a checkpoint's graph, @c reshard packs checkpoints into one
+ *  or splits one into the parts of a manifest, @c health audits how much of one a search reaches,
+ *  @c search queries one with the rows of another RetriEval or Arrow input, and @c get retrieves
+ *  the vectors of an Arrow column of keys. Keys come row-aligned from @c --keys or
+ *  @c --keys-column, or are the dataset row numbers, so slices built apart keep distinct keys once
+ *  they are merged.
  *
  *  An Arrow input reads a path or standard input, sniffed by its first bytes, and its columns reach
  *  the library through the converters of @c usearch/arrow.h. A checkpoint or an Arrow output may
@@ -44,7 +44,7 @@
 #include "usearch/dense_index.h"
 
 #include "abi.hpp"   // `count_t`, `devices_from_environment`, `session_t`, `handle`
-#include "world.hpp" // `world_t`, `parse_verb`, `checkpoint_save`, `checkpoint_split`
+#include "world.hpp" // `world_t`, `parse_verb`, `checkpoint_save`, `checkpoint_reshard`
 
 namespace unum::usearch::tools {
 
@@ -437,8 +437,7 @@ static bool dense_insert_setup(world_t const& world, dense_settings_t const& set
 
     usearch_scalar_t quantization = source.scalar;
     if (!settings.stored_dtype.empty()) {
-        quantization = usearch_scalar_from_name(bytes_view(settings.stored_dtype));
-        if (quantization == usearch_scalar_unknown_k) {
+        if (usearch_scalar_from_name(bytes_view(settings.stored_dtype), &quantization) != usearch_status_success_k) {
             fmt::println(stderr, "{}--stored-dtype=\"{}\" names no scalar", rank, settings.stored_dtype);
             return false;
         }
@@ -554,8 +553,8 @@ int modality_insert(dense_verbs_t, world_t& world, int argc, char const* const* 
         if (speaks) fmt::println(stderr, "- is one pipe, which several ranks cannot share");
         return EXIT_FAILURE;
     }
-    usearch_dense_metric_t const metric = usearch_dense_metric_from_name(bytes_view(settings.metric));
-    if (metric == usearch_dense_metric_unknown_k) {
+    usearch_dense_metric_t metric = usearch_dense_metric_unknown_k;
+    if (usearch_dense_metric_from_name(bytes_view(settings.metric), &metric) != usearch_status_success_k) {
         if (speaks) fmt::println(stderr, "--metric=\"{}\" names no metric", settings.metric);
         return EXIT_FAILURE;
     }
@@ -600,9 +599,9 @@ int modality_insert(dense_verbs_t, world_t& world, int argc, char const* const* 
     return EXIT_SUCCESS;
 }
 
-int modality_split(dense_verbs_t, world_t& world, int argc, char const* const* argv) {
-    return checkpoint_split<dense_verbs_t>(world, argc, argv, {},
-                                           [](usearch_dense_metadata_t const& metadata) { return metadata; });
+int modality_reshard(dense_verbs_t, world_t& world, int argc, char const* const* argv) {
+    return checkpoint_reshard<dense_verbs_t>(world, argc, argv, {},
+                                             [](usearch_dense_metadata_t const& metadata) { return metadata; });
 }
 
 /** Gathers the rows of the Arrow @p input into @p rows, and its keys when @p keys_column names a
@@ -779,8 +778,7 @@ int dense_get(world_t& world, int argc, char const* const* argv) {
     }
     usearch_scalar_t outputs = usearch_scalar_unknown_k;
     if (!outputs_dtype.empty()) {
-        outputs = usearch_scalar_from_name(bytes_view(outputs_dtype));
-        if (outputs == usearch_scalar_unknown_k) {
+        if (usearch_scalar_from_name(bytes_view(outputs_dtype), &outputs) != usearch_status_success_k) {
             fmt::println(stderr, "--outputs-dtype=\"{}\" names no scalar", outputs_dtype);
             return EXIT_FAILURE;
         }

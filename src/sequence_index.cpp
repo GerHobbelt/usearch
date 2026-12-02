@@ -26,21 +26,11 @@ struct usearch_sequence_cursor_handle_t {
 };
 
 struct usearch_sequence_refine_plan_handle_t {
-    basic_punned_plan<usearch_sequence_index_handle_t> punned;
+    basic_held_plan<plan_operation_t::refine_k, usearch_sequence_index_handle_t> held;
 };
 
-struct usearch_sequence_absorb_plan_handle_t {
-    basic_punned_plan<usearch_sequence_index_handle_t> punned;
-
-    /** The caller's donor slots, each nulled once the plan consumed its handle. */
-    std::span<usearch_sequence_index_t> donors;
-};
-
-struct usearch_sequence_split_plan_handle_t {
-    basic_punned_plan<usearch_sequence_index_handle_t> punned;
-
-    /** The caller's receivers, which the finish hands what each part counted. */
-    std::span<usearch_sequence_index_t const> receivers;
+struct usearch_sequence_reshard_plan_handle_t {
+    basic_held_plan<plan_operation_t::reshard_k, usearch_sequence_index_handle_t> held;
 };
 
 extern "C" {
@@ -50,8 +40,11 @@ USEARCH_EXPORT char const* usearch_sequence_metric_name(usearch_sequence_metric_
     // Every token is a string literal, so its data ends in a terminator.
     return token.empty() ? "unknown" : token.data();
 }
-USEARCH_EXPORT usearch_sequence_metric_t usearch_sequence_metric_from_name(usearch_bytes_view_t name) {
-    return sequence_metric_of(as_text(name));
+USEARCH_EXPORT usearch_status_t usearch_sequence_metric_from_name(usearch_bytes_view_t name,
+                                                                  usearch_sequence_metric_t* metric) {
+    usearch_sequence_metric_t const parsed = sequence_metric_of(as_text(name));
+    if (parsed == usearch_sequence_metric_unknown_k) return usearch_status_invalid_argument_k;
+    return *metric = parsed, usearch_status_success_k;
 }
 USEARCH_EXPORT void usearch_sequence_init_ram(usearch_sequence_init_ram_t* arguments) { basic_init_ram(arguments); }
 USEARCH_EXPORT void usearch_sequence_init_vram(usearch_sequence_init_vram_t* arguments) { basic_init_vram(arguments); }
@@ -109,20 +102,16 @@ USEARCH_EXPORT void usearch_sequence_cursor_free(usearch_sequence_cursor_t curso
 USEARCH_EXPORT void usearch_sequence_sample(usearch_sequence_sample_t* arguments) {
     basic_sample<usearch_sequence_sample>(arguments);
 }
-USEARCH_EXPORT void usearch_sequence_absorb(usearch_sequence_absorb_t* arguments) {
-    basic_absorb<usearch_sequence_absorb>(arguments);
-}
-USEARCH_EXPORT void usearch_sequence_split(usearch_sequence_split_t* arguments) {
-    basic_split<usearch_sequence_split>(arguments);
+USEARCH_EXPORT void usearch_sequence_reshard(usearch_sequence_reshard_t* arguments) {
+    basic_reshard<usearch_sequence_reshard, usearch_sequence_index_handle_t>(arguments);
 }
 USEARCH_EXPORT void usearch_sequence_refine_plan_finish(usearch_sequence_refine_plan_finish_t* arguments) {
-    finish_basic_plan<usearch_sequence_refine_plan_finish, usearch_sequence_refine_plan_handle_t>(arguments);
+    finish_planned<usearch_sequence_refine_plan_finish, plan_operation_t::refine_k,
+                   usearch_sequence_refine_plan_handle_t>(arguments);
 }
-USEARCH_EXPORT void usearch_sequence_absorb_plan_finish(usearch_sequence_absorb_plan_finish_t* arguments) {
-    finish_basic_plan<usearch_sequence_absorb_plan_finish, usearch_sequence_absorb_plan_handle_t>(arguments);
-}
-USEARCH_EXPORT void usearch_sequence_split_plan_finish(usearch_sequence_split_plan_finish_t* arguments) {
-    finish_basic_plan<usearch_sequence_split_plan_finish, usearch_sequence_split_plan_handle_t>(arguments);
+USEARCH_EXPORT void usearch_sequence_reshard_plan_finish(usearch_sequence_reshard_plan_finish_t* arguments) {
+    finish_planned<usearch_sequence_reshard_plan_finish, plan_operation_t::reshard_k,
+                   usearch_sequence_reshard_plan_handle_t>(arguments);
 }
 USEARCH_EXPORT void usearch_sequence_save(usearch_sequence_save_t* arguments) {
     basic_save<usearch_sequence_save>(arguments);

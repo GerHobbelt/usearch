@@ -26,6 +26,9 @@
 #if USEARCH_ARCH_CUDA_
 #include "usearch/shapes/vram_nvidia_index.hpp"
 #endif
+#if USEARCH_ARCH_METAL_
+#include "usearch/shapes/vram_apple_index.hpp"
+#endif
 
 #include "basic_specializations.cuh"
 
@@ -68,6 +71,7 @@ struct shapes_ram_variant {
     using codec_t = us::shapes::codec<kit_t>;
     using metric_t = us::shapes::shapes_metric<kit_t, thread_allocator_t>;
     using refine_plan_t = typename index_t::refine_plan_t;
+    using reshard_plan_t = typename index_t::reshard_plan_t;
     static constexpr cpu_class_t cpu_class_k = cpu_class_;
     static constexpr nk_dtype_t dtype_k = scalar_type_::dtype();
 
@@ -96,42 +100,41 @@ struct shapes_ram_variant {
                                        matches_outputs_t& outputs, search_config_t config, predicate_t const& predicate,
                                        executor_t& executor, progress_ticks_t& ticks) noexcept;
 
-    /** Opens a refinement that first moves every shard of each of @p donors into this index, then
-     *  runs one round per shard under the config's cache. */
-    expected<refine_plan_t> plan_absorb(std::span<index_t*> donors, refine_config_t config) noexcept {
-        typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_absorb(donors, {config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity},
-                                 codec_t {}, planning);
-    }
-
     /** Opens one round of every live shard in place under the config's cache. */
     expected<refine_plan_t> plan_refine(refine_config_t config) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_round({config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity}, codec_t {},
-                                planning);
+        return index.plan_refine({config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity}, codec_t {},
+                                 planning);
     }
 
-    /** Opens a split of every live shard into the same shard of each of @p receivers, its part
-     *  roots drawn from the config's seed, then one round per receiver shard. */
-    expected<refine_plan_t> plan_split(std::span<index_t*> receivers, split_config_t config) noexcept {
+    /** Opens a reshard of @p sources into @p targets driven by this index, the one target of a
+     *  pack or the one source of a split, a split's part roots drawn from @p seed, then one round
+     *  per shard that took entries. */
+    expected<reshard_plan_t> plan_reshard(std::span<index_t* const> sources, std::span<index_t* const> targets,
+                                          refine_config_t config, u64_t seed) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_split(receivers, {{config.refine.cache_bytes}, config.seed},
-                                basic::keep_diverse_t {geometry.connectivity}, codec_t {}, planning);
-    }
-    status_t refine(refine_plan_t& plan, executor_t& executor, progress_ticks_t& ticks) noexcept;
-
-    /** Adds the points of a consumed @p donor, whose nodes this index now holds. */
-    void count_absorbed_donor(shapes_ram_variant const& donor) noexcept {
-        atomic_ref<std::size_t>(total_points).store_add(donor.total_points, std::memory_order_relaxed);
+        return index.plan_reshard(sources, targets, {{config.cache_bytes}, 0, seed},
+                                  basic::keep_diverse_t {geometry.connectivity}, codec_t {}, planning);
     }
 
-    /** Counts the points of the part @p receiver now holds, once a split emptied this index. */
-    void count_split_receiver(shapes_ram_variant& receiver) noexcept {
+    /** Drives @p plan 's pending phases on the executor's threads until its round ends or @p ticks
+     *  cancels. */
+    template <typename plan_type_>
+    status_t drive(plan_type_& plan, executor_t& executor, progress_ticks_t& ticks) noexcept;
+
+    /** Takes over the points of an emptied @p source, whose nodes this index now holds. */
+    void count_packed_source(shapes_ram_variant& source) noexcept {
+        std::size_t const points = atomic_ref<std::size_t>(source.total_points).exchange(0, std::memory_order_relaxed);
+        atomic_ref<std::size_t>(total_points).store_add(points, std::memory_order_relaxed);
+    }
+
+    /** Counts the points of the part @p target now holds, once a split emptied this index. */
+    void count_split_target(shapes_ram_variant& target) noexcept {
         std::size_t points = 0;
-        for (shard_t const& one : receiver.index.live_shards())
+        for (shard_t const& one : target.index.live_shards())
             for (std::size_t node = 0; node != one.size(); ++node)
                 points += points_of(one.published_value_of(static_cast<typename shard_t::node_id_t>(node)));
-        atomic_ref<std::size_t>(receiver.total_points).store(points, std::memory_order_relaxed);
+        atomic_ref<std::size_t>(target.total_points).store(points, std::memory_order_relaxed);
         atomic_ref<std::size_t>(total_points).store(0, std::memory_order_relaxed);
     }
 
@@ -240,8 +243,9 @@ expected<sample_result_t> shapes_ram_variant<scalar_type_, cpu_class_>::sample(b
 }
 
 template <nk::shapes_dtype scalar_type_, cpu_class_t cpu_class_>
-status_t shapes_ram_variant<scalar_type_, cpu_class_>::refine(refine_plan_t& plan, executor_t& executor,
-                                                              progress_ticks_t& ticks) noexcept {
+template <typename plan_type_>
+status_t shapes_ram_variant<scalar_type_, cpu_class_>::drive(plan_type_& plan, executor_t& executor,
+                                                             progress_ticks_t& ticks) noexcept {
     auto [scratch, prepare_status] = prepare_refinement<shard_t>(
         plan, geometry.connectivity, shapes_metric_factory<metric_t>(geometry.metric), executor);
     if (failed(prepare_status)) return prepare_status;
@@ -512,9 +516,11 @@ struct shapes_vram_nvidia_variant {
         return cleared;
     }
 
-    /** Adds the points of a consumed @p donor, whose nodes this index now holds. */
-    void count_absorbed_donor(shapes_vram_nvidia_variant const& donor) noexcept {
-        fu::standard_atomic_ref<std::size_t>(total_points).store_add(donor.total_points, std::memory_order_relaxed);
+    /** Takes over the points of an emptied @p source, whose nodes this index now holds. */
+    void count_packed_source(shapes_vram_nvidia_variant& source) noexcept {
+        std::size_t const points =
+            fu::standard_atomic_ref<std::size_t>(source.total_points).exchange(0, std::memory_order_relaxed);
+        fu::standard_atomic_ref<std::size_t>(total_points).store_add(points, std::memory_order_relaxed);
     }
 
     /** Sampling answers @c unsupported_k until the shards sample on their devices. */
@@ -628,6 +634,185 @@ expected<traversal_stats_t> shapes_vram_nvidia_variant<scalar_type_, gpu_class_>
 }
 
 #endif
+#if USEARCH_ARCH_METAL_
+
+/** Builds one shard of the shapes face over packs of @p scalar_type_ on an Apple device, scoring
+ *  under the kernel the variant's frozen geometry names. */
+template <nk::shapes_dtype scalar_type_>
+struct shapes_vram_apple_build {
+    using face_t = us::shapes::vram_apple_index<scalar_type_, u32_t>;
+
+    /** The kernel every shard scores under. */
+    nk_kernel_kind_t kernel = nk_kernel_unknown_k;
+
+    std::unique_ptr<face_t> operator()(int device) const noexcept {
+        metal_context_t* const context = gpu_drivers().metal_contexts.context(device);
+        if (!context) return {};
+        return std::unique_ptr<face_t> {
+            new (std::nothrow) face_t(kernel, metal_shared_allocator_t {metal_stream_t {*context, device}})};
+    }
+};
+
+/** The shapes alternative on Apple GPUs of @p gpu_class_ or newer: the basic Apple shards over
+ *  packs of @p scalar_type_, scoring Chamfer or Hausdorff as the geometry names, with 32-bit node
+ *  IDs, as @c shapes_vram_nvidia_variant. Only f16 packs score here, so only they have one. */
+template <nk::shapes_dtype scalar_type_, gpu_class_t gpu_class_>
+struct shapes_vram_apple_variant {
+    using executor_t = metal_executor_t;
+    using build_t = shapes_vram_apple_build<scalar_type_>;
+    using face_t = typename build_t::face_t;
+    using index_t = basic::vram_apple_indexes<face_t, us::utilities::uuid128_t, build_t>;
+    using refine_plan_t = typename index_t::refine_plan_t;
+    using scalar_t = scalar_type_;
+    using pack_kit_t =
+        typename us::shapes::shapes_ladder<scalar_type_, numkong_capabilities_of(cpu_ladder_floor_k)>::kit_t;
+    static constexpr nk_dtype_t dtype_k = scalar_type_::dtype();
+    static constexpr gpu_class_t gpu_class_k = gpu_class_;
+
+    index_t index;
+
+    /** Holds no shard until the handle places them, each scoring under the kernel @p frozen
+     *  names. */
+    shapes_vram_apple_variant(int, shapes_geometry_t const& frozen) noexcept
+        : index(forkunion_allocator_t {no_memory_domain_k},
+                build_t {frozen.metric == usearch_shapes_metric_hausdorff_k ? nk_kernel_hausdorffs_packed_k
+                                                                            : nk_kernel_chamfers_packed_k}) {}
+
+    shapes_geometry_t geometry;
+
+    /** Points across every stored entry, added to by insertions through @c atomic_ref. */
+    std::size_t total_points = 0;
+
+    /** Reserves the entries and points @p capacity names, a pack taking a header and a partial
+     *  alignment line per axis past its points. */
+    status_t reserve(reserve_capacity_t capacity) noexcept {
+        nk_size_t header = 0;
+        if (status_t const sized = us::shapes::status_of(pack_kit_t::pack_size(0, &header)); failed(sized))
+            return sized;
+        std::size_t const pack_overhead = header + 3 * nk_default_alignment_k;
+        std::size_t const bytes = capacity.entries * pack_overhead +
+                                  capacity.points * 3 * sizeof(typename scalar_type_::raw_t);
+        return vram_apple_reserve(index, capacity.entries, geometry.connectivity, bytes);
+    }
+
+    expected<traversal_stats_t> insert(usearch_keys_view_t keys, caller_tape_t shapes, insert_config_t config,
+                                       metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        // The batch's own pages, since batches routed to disjoint shards may land at once.
+        growing_arena<forkunion_allocator_t> staging {forkunion_allocator_t {no_memory_domain_k}};
+        auto const [entries, lower_status] = counted_tape_of(shapes.tape, shapes.count, staging);
+        if (failed(lower_status)) return {{}, lower_status};
+        auto const [packs, pack_status] = pack_(entries, staging);
+        if (failed(pack_status)) return {{}, pack_status};
+        expected<traversal_stats_t> const inserted = vram_apple_insert(index, keys, packs, geometry.connectivity,
+                                                                       config.expansion_factor, ticks, executor);
+        if (failed(inserted.status)) return inserted;
+        fu::standard_atomic_ref<std::size_t>(total_points).store_add(elements_in(shapes), std::memory_order_relaxed);
+        return inserted;
+    }
+
+    /** Packs the queries into @p pages, the call arena's host pages, where the matches land too. A
+     *  device walk takes no host predicate. */
+    expected<traversal_stats_t> search(counted_tape_t queries, matches_outputs_t& outputs, search_config_t config,
+                                       growing_arena<forkunion_allocator_t>& pages, metal_executor_t& executor,
+                                       progress_ticks_t& ticks) noexcept {
+        auto const [packs, pack_status] = pack_(queries, pages);
+        if (failed(pack_status)) return {{}, pack_status};
+        return vram_apple_search(index, packs, outputs.wanted, config.expansion_factor, outputs, ticks, executor);
+    }
+
+    /** Writes the clouds as the RAM variants write them. */
+    status_t save(std::string_view path, metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        return with_shapes_provenance(geometry, [&](save_config_t const& config) noexcept {
+            return vram_apple_save(index, path, codec_t {}, config, token_of(geometry.metric), executor, ticks);
+        });
+    }
+
+    /** Reads a checkpoint any residency wrote into the placed shards, one part per shard. */
+    template <typename checkpoint_type_>
+    status_t load(checkpoint_type_ checkpoint, metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        if (status_t const loaded = index.load(checkpoint, codec_t {}, executor, load_config_t {},
+                                               static_cast<connectivity_t>(geometry.connectivity), ticks);
+            failed(loaded))
+            return loaded;
+        // The value columns hold three scalars per point, summed over every part.
+        auto const [metadata, status] = safegraphs_read_index_metadata(checkpoint);
+        if (failed(status)) return status;
+        total_points += metadata.value_bytes / (3 * sizeof(typename scalar_type_::raw_t));
+        return status_t::success_k;
+    }
+
+    /** Empties the index and its point count, retiring every shard behind a fresh shard generation
+     *  on the same devices. */
+    status_t clear() noexcept {
+        status_t const cleared = index.clear();
+        if (succeeded(cleared)) fu::standard_atomic_ref<std::size_t>(total_points).store(0, std::memory_order_relaxed);
+        return cleared;
+    }
+
+    /** Takes over the points of an emptied @p source, whose nodes this index now holds. */
+    void count_packed_source(shapes_vram_apple_variant& source) noexcept {
+        std::size_t const points =
+            fu::standard_atomic_ref<std::size_t>(source.total_points).exchange(0, std::memory_order_relaxed);
+        fu::standard_atomic_ref<std::size_t>(total_points).store_add(points, std::memory_order_relaxed);
+    }
+
+    /** Sampling answers @c unsupported_k until the shards sample on their devices. */
+    expected<sample_result_t> sample(basic_sample_inputs_t, basic_sample_outputs_t, sample_config_t,
+                                     executor_t&) noexcept {
+        return {{}, status_t::unsupported_k};
+    }
+
+  private:
+
+    /** The wire format every residency's checkpoints share: each cloud's points, unpacked. */
+    using codec_t = us::shapes::codec<pack_kit_t>;
+
+    /** The clouds of @p tape packed end to end on @p pages, cast to the stored scalar where the
+     *  caller's differs; refuses a count other than a frozen one. */
+    expected<tape_view<byte_t const>> pack_(counted_tape_t const& tape,
+                                            growing_arena<forkunion_allocator_t>& pages) const noexcept {
+        using raw_t = typename scalar_type_::raw_t;
+        std::size_t const count = tape.count();
+        nk_dtype_t const from = nk_dtype_of(tape.scalar);
+        std::size_t const from_bytes = nk_dtype_bits(from) / 8;
+        std::size_t* const offsets = carve<std::size_t>(pages, count + 1);
+        if (!offsets) return {{}, status_t::bad_alloc_k};
+        offsets[0] = 0;
+        std::size_t largest = 0;
+        for (std::size_t offset = 0; offset != count; ++offset) {
+            std::size_t const cloud = tape.offsets[offset + 1] - tape.offsets[offset];
+            if (geometry.points && cloud != geometry.points) return {{}, status_t::shape_mismatch_k};
+            largest = max_of(largest, cloud);
+            nk_size_t bytes = 0;
+            if (status_t const sized = us::shapes::status_of(pack_kit_t::pack_size(cloud, &bytes)); failed(sized))
+                return {{}, sized};
+            offsets[offset + 1] = offsets[offset] + bytes;
+        }
+        byte_t* const packed = carve<byte_t>(pages, offsets[count]);
+        raw_t* const converted = from == dtype_k ? nullptr : carve<raw_t>(pages, largest * 3);
+        if (!packed || (from != dtype_k && !converted)) return {{}, status_t::bad_alloc_k};
+        for (std::size_t offset = 0; offset != count; ++offset) {
+            std::size_t const cloud = tape.offsets[offset + 1] - tape.offsets[offset];
+            void const* const coordinates = static_cast<byte_t const*>(tape.elements) +
+                                            tape.offsets[offset] * 3 * from_bytes;
+            raw_t const* cloud_points = static_cast<raw_t const*>(coordinates);
+            if (from != dtype_k) {
+                if (status_t const cast = us::shapes::status_of(
+                        nk_cast_serial(coordinates, from, converted, dtype_k, cloud * 3, nullptr));
+                    failed(cast))
+                    return {{}, cast};
+                cloud_points = converted;
+            }
+            if (status_t const made = us::shapes::status_of(
+                    pack_kit_t::pack(cloud_points, cloud, packed + offsets[offset], nullptr));
+                failed(made))
+                return {{}, made};
+        }
+        return {{packed, {offsets, count + 1}}, status_t::success_k};
+    }
+};
+
+#endif
 
 #pragma endregion Shapes Variants
 
@@ -660,6 +845,12 @@ struct shapes_variants_of<vendored_residency_t::vram_nvidia_k, gpu_class_t::nvid
                            shapes_vram_nvidia_variant<nk::f16_t, gpu_class_t::nvidia_ampere_k>>;
 };
 #endif
+#if USEARCH_ARCH_METAL_
+template <>
+struct shapes_variants_of<vendored_residency_t::vram_apple_k, gpu_class_t::apple_metal7_k> {
+    using type = type_list<shapes_vram_apple_variant<nk::f16_t, gpu_class_t::apple_metal7_k>>;
+};
+#endif
 
 /** What the shapes verbs do to one variant: describe it, and export and tally its clouds. */
 template <>
@@ -669,11 +860,10 @@ struct variant_bodies<shapes_traits_t> {
     /** What a view keeps of a cloud it read: its points as saved, in its thread's arena. */
     using kept_t = bytes_view_t;
 
-    /** Whether @p donor enters @p variant: the same kind, scalar, point count and
-     *  connectivity. */
-    template <typename variant_type_, typename donor_type_>
-    static bool matches(variant_type_ const& variant, donor_type_ const& donor) noexcept {
-        geometry_t const &index = variant.geometry, &other = donor.geometry;
+    /** Whether @p source enters @p variant: the same kind, scalar, point count and connectivity. */
+    template <typename variant_type_, typename source_type_>
+    static bool matches(variant_type_ const& variant, source_type_ const& source) noexcept {
+        geometry_t const &index = variant.geometry, &other = source.geometry;
         return index.metric == other.metric && index.quantization == other.quantization &&
                index.points == other.points && index.connectivity == other.connectivity;
     }

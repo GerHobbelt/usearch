@@ -11,7 +11,7 @@
  */
 #pragma once
 
-#include <cstring> // `std::memcmp` - a donor's costs
+#include <cstring> // `std::memcmp` - a source's costs
 
 #include <array>       // `std::array` - the checkpoint's recorded fields
 #include <limits>      // `std::numeric_limits` - a window width past 32 bits
@@ -27,6 +27,9 @@
 #include "usearch/sequence/ram_index.hpp"
 #if USEARCH_ARCH_CUDA_
 #include "usearch/sequence/vram_nvidia_metric.cuh"
+#endif
+#if USEARCH_ARCH_METAL_
+#include "usearch/sequence/vram_apple_index.hpp"
 #endif
 
 #include "basic_specializations.cuh"
@@ -97,6 +100,7 @@ struct sequence_ram_variant {
     using index_t = basic::ram_indexes<shard_t>;
     using value_t = typename shard_t::value_t;
     using refine_plan_t = typename index_t::refine_plan_t;
+    using reshard_plan_t = typename index_t::reshard_plan_t;
     static constexpr cpu_class_t cpu_class_k = cpu_class_;
     static constexpr sz_capability_t capability_k = stringzilla_capabilities_of(cpu_class_);
 
@@ -117,29 +121,27 @@ struct sequence_ram_variant {
                                        predicate_t const& predicate, executor_t& executor,
                                        progress_ticks_t& ticks) noexcept;
 
-    /** Opens a refinement that first moves every shard of each of @p donors into this index, then
-     *  runs one round per shard under the config's cache. */
-    expected<refine_plan_t> plan_absorb(std::span<index_t*> donors, refine_config_t config) noexcept {
-        typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_absorb(donors, {config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity},
-                                 us::sequence::codec_t {}, planning);
-    }
-
     /** Opens one round of every live shard in place under the config's cache. */
     expected<refine_plan_t> plan_refine(refine_config_t config) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_round({config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity},
-                                us::sequence::codec_t {}, planning);
+        return index.plan_refine({config.cache_bytes}, basic::keep_diverse_t {geometry.connectivity},
+                                 us::sequence::codec_t {}, planning);
     }
 
-    /** Opens a split of every live shard into the same shard of each of @p receivers, its part
-     *  roots drawn from the config's seed, then one round per receiver shard. */
-    expected<refine_plan_t> plan_split(std::span<index_t*> receivers, split_config_t config) noexcept {
+    /** Opens a reshard of @p sources into @p targets driven by this index, the one target of a
+     *  pack or the one source of a split, a split's part roots drawn from @p seed, then one round
+     *  per shard that took entries. */
+    expected<reshard_plan_t> plan_reshard(std::span<index_t* const> sources, std::span<index_t* const> targets,
+                                          refine_config_t config, u64_t seed) noexcept {
         typename shard_t::traversal_context_t planning {index.size(), index.get_allocator()};
-        return index.plan_split(receivers, {{config.refine.cache_bytes}, config.seed},
-                                basic::keep_diverse_t {geometry.connectivity}, us::sequence::codec_t {}, planning);
+        return index.plan_reshard(sources, targets, {{config.cache_bytes}, 0, seed},
+                                  basic::keep_diverse_t {geometry.connectivity}, us::sequence::codec_t {}, planning);
     }
-    status_t refine(refine_plan_t& plan, executor_t& executor, progress_ticks_t& ticks) noexcept;
+
+    /** Drives @p plan 's pending phases on the executor's threads until its round ends or @p ticks
+     *  cancels. */
+    template <typename plan_type_>
+    status_t drive(plan_type_& plan, executor_t& executor, progress_ticks_t& ticks) noexcept;
 
     /** Writes the checkpoint under a path, or into a buffer of @ref storage_requirements bytes. */
     template <typename checkpoint_type_>
@@ -200,8 +202,9 @@ expected<sample_result_t> sequence_ram_variant<cpu_class_>::sample(basic_sample_
 }
 
 template <cpu_class_t cpu_class_>
-status_t sequence_ram_variant<cpu_class_>::refine(refine_plan_t& plan, executor_t& executor,
-                                                  progress_ticks_t& ticks) noexcept {
+template <typename plan_type_>
+status_t sequence_ram_variant<cpu_class_>::drive(plan_type_& plan, executor_t& executor,
+                                                 progress_ticks_t& ticks) noexcept {
     auto with_metric = [&](auto make_metric) noexcept {
         auto [scratch, prepare_status] = prepare_refinement<shard_t>(plan, geometry.connectivity, make_metric,
                                                                      executor);
@@ -382,7 +385,10 @@ inline constexpr usearch_distance_t distance_unit<us::sequence::vram_nvidia_inde
     sequence_nvidia_kit<usearch_sequence_metric_overlap_k>, node_id_type_, kernels_type_>> =
     1.0 / us::sequence::overlap_resolution_k;
 
-/** The parameters a sequence kit scores with on NVIDIA, from the frozen @p geometry and @p costs:
+#endif
+#if USEARCH_ARCH_CUDA_ || USEARCH_ARCH_METAL_
+
+/** The parameters a sequence kit scores with on a GPU, from the frozen @p geometry and @p costs:
  *  none for Levenshtein, the window widths narrowed into @p widths for overlap, which refuses one
  *  past 32 bits with @c config_mismatch_k, and the folded costs for Needleman-Wunsch. */
 inline expected<std::monostate> parameters_of(std::type_identity<std::monostate>, sequence_geometry_t const&,
@@ -406,6 +412,9 @@ inline expected<us::sequence::needleman_wunsch_costs_t> parameters_of(
     us::sequence::needleman_wunsch_costs_t const& costs, growing_buffer<u32_t, std::allocator<byte_t>>&) noexcept {
     return {costs, status_t::success_k};
 }
+
+#endif
+#if USEARCH_ARCH_CUDA_
 
 /** Builds one shard of the sequence kind @p metric_ on a CUDA device, holding its kit's parameters
  *  from the variant's frozen @c geometry and costs, uploaded at its first reservation. */
@@ -502,13 +511,127 @@ struct sequence_vram_nvidia_variant {
 };
 
 #endif
+#if USEARCH_ARCH_METAL_
+
+/** The kit each sequence kind scores with on Apple GPUs, its ladder's pick at Metal's
+ *  capability. */
+template <usearch_sequence_metric_t metric_>
+using sequence_apple_kit = std::conditional_t<
+    metric_ == usearch_sequence_metric_overlap_k, typename us::sequence::overlap_ladder<sz_cap_metal_k>::kit_t,
+    std::conditional_t<
+        metric_ == usearch_sequence_metric_needleman_wunsch_k,
+        typename us::sequence::needleman_wunsch_ladder<sz_cap_metal_k>::kit_t,
+        std::conditional_t<metric_ == usearch_sequence_metric_levenshtein_utf8_k,
+                           typename us::sequence::levenshtein_ladder<sz_levenshtein_runes_k, sz_cap_metal_k>::kit_t,
+                           typename us::sequence::levenshtein_ladder<sz_levenshtein_bytes_k, sz_cap_metal_k>::kit_t>>>;
+
+/** A GPU overlap index on Apple scores in the same fixed point as the RAM metric. */
+template <typename node_id_type_>
+inline constexpr usearch_distance_t
+    distance_unit<us::sequence::vram_apple_index<us::sequence::apple_overlap_kit_t, node_id_type_>> =
+        1.0 / us::sequence::overlap_resolution_k;
+
+/** Builds one shard of the sequence kind @p metric_ on an Apple device, holding its kit's
+ *  parameters from the variant's frozen @c geometry and costs, uploaded at its first reserve. */
+template <usearch_sequence_metric_t metric_>
+struct sequence_vram_apple_build {
+    using face_t = us::sequence::vram_apple_index<sequence_apple_kit<metric_>, u32_t>;
+
+    /** The geometry and costs of the variant holding the shards, frozen before the first is
+     *  placed. */
+    sequence_geometry_t const* geometry = nullptr;
+    us::sequence::needleman_wunsch_costs_t const* costs = nullptr;
+
+    std::unique_ptr<face_t> operator()(int device) const noexcept {
+        metal_context_t* const context = gpu_drivers().metal_contexts.context(device);
+        if (!context) return {};
+        std::unique_ptr<face_t> face {new (std::nothrow)
+                                          face_t(metal_shared_allocator_t {metal_stream_t {*context, device}})};
+        growing_buffer<u32_t, std::allocator<byte_t>> widths {std::allocator<byte_t> {}};
+        auto const [parameters, parameters_status] = parameters_of(std::type_identity<typename face_t::parameters_t> {},
+                                                                   *geometry, *costs, widths);
+        if (face && (failed(parameters_status) || failed(face->parameters(parameters)))) face.reset();
+        return face;
+    }
+};
+
+/** The sequence alternative on Apple GPUs of @p gpu_class_ or newer: the basic Apple shards under
+ *  the sequence kind @p metric_, with 32-bit node IDs, as @c sequence_vram_nvidia_variant. */
+template <usearch_sequence_metric_t metric_, gpu_class_t gpu_class_>
+struct sequence_vram_apple_variant {
+    using executor_t = metal_executor_t;
+    using build_t = sequence_vram_apple_build<metric_>;
+    using face_t = typename build_t::face_t;
+    using index_t = basic::vram_apple_indexes<face_t, us::utilities::uuid128_t, build_t>;
+    using refine_plan_t = typename index_t::refine_plan_t;
+    static constexpr usearch_sequence_metric_t metric_k = metric_;
+    static constexpr gpu_class_t gpu_class_k = gpu_class_;
+
+    sequence_geometry_t geometry;
+    us::sequence::needleman_wunsch_costs_t costs {};
+    index_t index;
+
+    /** Holds no shard until the handle places them; their kind is the template's, and their window
+     *  widths and costs the geometry's. */
+    sequence_vram_apple_variant(int, sequence_geometry_t const&) noexcept
+        : index(forkunion_allocator_t {no_memory_domain_k}, build_t {&geometry, &costs}) {}
+
+    status_t reserve(reserve_capacity_t capacity) noexcept {
+        return vram_apple_reserve(index, capacity.entries, geometry.connectivity, capacity.bytes);
+    }
+
+    expected<traversal_stats_t> insert(usearch_keys_view_t keys, caller_tape_t sequences, insert_config_t config,
+                                       metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        // The batch's own pages, since batches routed to disjoint shards may land at once.
+        growing_arena<forkunion_allocator_t> staging {forkunion_allocator_t {no_memory_domain_k}};
+        auto const [entries, lower_status] = counted_tape_of(sequences.tape, sequences.count, staging);
+        if (failed(lower_status)) return {{}, lower_status};
+        return vram_apple_insert(index, keys, bytes_tape_of(entries), geometry.connectivity, config.expansion_factor,
+                                 ticks, executor);
+    }
+
+    /** A device walk takes no host predicate. */
+    expected<traversal_stats_t> search(counted_tape_t queries, matches_outputs_t& outputs, search_config_t config,
+                                       metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        return vram_apple_search(index, bytes_tape_of(queries), outputs.wanted, config.expansion_factor, outputs, ticks,
+                                 executor);
+    }
+
+    /** Writes the strings as the RAM variants write them. */
+    status_t save(std::string_view path, metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        return with_sequence_provenance(geometry, costs, [&](save_config_t const& config) noexcept {
+            return vram_apple_save(index, path, us::sequence::codec_t {}, config, token_of(geometry.metric), executor,
+                                   ticks);
+        });
+    }
+
+    /** Reads a checkpoint any residency wrote, at a path or in host memory, into the placed shards,
+     *  one part per shard. */
+    template <typename checkpoint_type_>
+    status_t load(checkpoint_type_ checkpoint, metal_executor_t& executor, progress_ticks_t& ticks) noexcept {
+        return index.load(checkpoint, us::sequence::codec_t {}, executor, load_config_t {},
+                          static_cast<connectivity_t>(geometry.connectivity), ticks);
+    }
+
+    /** Empties the index, retiring every shard behind a fresh shard generation on the same
+     *  devices. */
+    status_t clear() noexcept { return index.clear(); }
+
+    /** Sampling answers @c unsupported_k until the shards sample on their devices. */
+    expected<sample_result_t> sample(basic_sample_inputs_t, basic_sample_outputs_t, sample_config_t,
+                                     executor_t&) noexcept {
+        return {{}, status_t::unsupported_k};
+    }
+};
+
+#endif
 
 #pragma endregion Sequence Variants
 
 #pragma region Sequence Bodies
 
 /** The sequence variants each class unit compiles: one per CPU class on the host and on storage,
- *  and one per kind on an NVIDIA GPU. */
+ *  and one per kind on an NVIDIA or Apple GPU. */
 template <auto class_>
 struct sequence_variants_of<vendored_residency_t::ram_k, class_> {
     using type = type_list<sequence_ram_variant<class_>>;
@@ -535,6 +658,16 @@ struct sequence_variants_of<vendored_residency_t::vram_nvidia_k, gpu_class_t::nv
         sequence_vram_nvidia_variant<usearch_sequence_metric_needleman_wunsch_k, gpu_class_t::nvidia_ampere_k>>;
 };
 #endif
+#if USEARCH_ARCH_METAL_
+template <>
+struct sequence_variants_of<vendored_residency_t::vram_apple_k, gpu_class_t::apple_metal7_k> {
+    using type =
+        type_list<sequence_vram_apple_variant<usearch_sequence_metric_levenshtein_bytes_k, gpu_class_t::apple_metal7_k>,
+                  sequence_vram_apple_variant<usearch_sequence_metric_levenshtein_utf8_k, gpu_class_t::apple_metal7_k>,
+                  sequence_vram_apple_variant<usearch_sequence_metric_overlap_k, gpu_class_t::apple_metal7_k>,
+                  sequence_vram_apple_variant<usearch_sequence_metric_needleman_wunsch_k, gpu_class_t::apple_metal7_k>>;
+};
+#endif
 
 /** What the sequence verbs do to one variant: fold its costs, describe it, and land and tally its
  *  strings. */
@@ -547,14 +680,14 @@ struct variant_bodies<sequence_traits_t> {
     /** What a view keeps of a string it read, copied into its thread's arena. */
     using kept_t = bytes_view_t;
 
-    /** Whether @p donor enters @p variant: the same kind, window widths, costs and
+    /** Whether @p source enters @p variant: the same kind, window widths, costs and
      *  connectivity. */
-    template <typename variant_type_, typename donor_type_>
-    static bool matches(variant_type_ const& variant, donor_type_ const& donor) noexcept {
-        geometry_t const &index = variant.geometry, &other = donor.geometry;
+    template <typename variant_type_, typename source_type_>
+    static bool matches(variant_type_ const& variant, source_type_ const& source) noexcept {
+        geometry_t const &index = variant.geometry, &other = source.geometry;
         if (index.metric != other.metric || index.connectivity != other.connectivity ||
             index.window_widths.size() != other.window_widths.size() ||
-            std::memcmp(&variant.costs, &donor.costs, sizeof(costs_t)) != 0)
+            std::memcmp(&variant.costs, &source.costs, sizeof(costs_t)) != 0)
             return false;
         for (std::size_t window = 0; window != index.window_widths.size(); ++window)
             if (index.window_widths[window] != other.window_widths[window]) return false;

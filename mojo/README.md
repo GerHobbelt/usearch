@@ -3,7 +3,7 @@
 The Mojo package binds the C ABI in `c/usearch/`, opening the engine's shared library with `dlopen` rather than linking it, so a consumer builds with no linker flags of its own.
 It needs Mojo 1.2 through pixi, on Linux x86-64, Linux AArch64 or macOS on Apple silicon.
 On Linux it needs glibc 2.39 or newer, the first conda-forge sysroot whose kernel headers carry the `io_uring` flags the NVMe engine sets.
-It exposes dense indexes, Vector Search over equidimensional embeddings; sequence, matrix and geospatial indexes follow as the C library ships them.
+It exposes dense, sequence, shape and geospatial indexes.
 
 ## Installation
 
@@ -100,8 +100,8 @@ Every output whose length only the call knows, such as matches, rows, products, 
 Each call rewinds its arena, so the previous call's views die and a steady loop allocates once.
 To keep a result past the next call, or to read one while making the next, pass that call another arena.
 An arena serves one call at a time, so each deferred call needs its own.
-A view's origin keeps its arena alive, and reading a stale one raises `Status.UNINITIALIZED`.
-An arena from a VRAM executor holds device memory, which host accessors refuse with `Status.DEVICE`, and serves only that executor's calls, keeping the executor alive until the arena goes.
+A view's origin keeps its arena alive, and the view reads it in place until the arena's next call.
+An arena from a VRAM executor holds device memory, which `arena.describe()` reports and the host cannot read, and serves only that executor's calls, keeping the executor alive until the arena goes.
 
 ```mojo
 var arena = Arena(executor)  # Arena(library) makes host pages for the calling thread
@@ -170,11 +170,12 @@ var domains = [Int32(0), Int32(1)]
 var in_ram = DenseIndex.init_ram(library, options, RamOptions.on(domains))  # one graph per socket
 var devices = [Int32(0), Int32(1), Int32(2), Int32(3)]
 var in_vram = DenseIndex.init_vram(library, options, VramOptions.on(devices))  # sharded, never replicated
-var on_nvme = DenseIndex.view_nvme(Executor.for_nvme(library), "index.safegraphs")
+var on_nvme = DenseIndex.view_nvme(Executor.for_nvme(library), "index.safegraphs", key_table=RamOptions.on(domains))
 ```
 
-An NVMe index is only ever viewed: external-memory graphs are never modified in place.
-Until NVMe checkpoints carry keys, `view_nvme` answers `Status.UNSUPPORTED`.
+An NVMe view serves a checkpoint in place, and external-memory graphs are never modified in place.
+`key_table` holds a key table in RAM beside the view; without one, `count`, `get`, `sample`, MaxSim and hinted searches answer `Status.UNSUPPORTED`.
+`load_nvme` takes the same arguments and opens a manifest writable, so `refine` rewrites its parts one at a time, while a lone monolith answers `Status.UNSUPPORTED`.
 
 ## Serialization
 
@@ -217,7 +218,7 @@ Sub-byte kinds count logical dimensions rather than bytes and name their kind ex
 
 ```mojo
 var packed = List[UInt8](unsafe_uninit_length=rows * 16)  # filled before the call
-var bits = RowsView.of(packed, 128, ScalarKind.U1X8)
+var bits = RowsView.of[kind=ScalarKind.U1X8](packed, 128)
 ```
 
 A dataset whose rows are padded to a wider pitch builds the view field by field, with its own `stride` in bytes.
@@ -274,7 +275,10 @@ Mojo handlers work on linux-64 in Mojo 1.2; AArch64 and macOS are confirmed by C
 
 ```mojo
 var stored = index.get[DType.float32](Key(integer=42), arena)  # empty when the key is absent
+var signs = index.get[DType.uint8, ScalarKind.U1X8](Key(integer=42), arena)  # packed bits, as bytes
 ```
+
+`DType` names no e4m3, e5m2, u1x8 or i4, so the scalar kind beside the element type names those, read as the bytes the element type holds.
 
 A cursor walks the contents, writing each batch in the arena; `next_keys` walks the key column alone, and `next_links` lands the keys each entry links to beside it, while the vectors come from `get`.
 Without start keys it yields every entry as stored; `cursor(starts)` yields the starts' own entries first, then the entries those link to breadth-first, each once.
@@ -304,26 +308,41 @@ Both borrow the index and the executor, so neither can be released while a curso
 
 ### Refinement
 
-`refine` re-runs the neighbor selection over entries already in the graph, returning a `DenseRefineReport`: the entries re-selected and changed, the islands found and reconnected, and the closing audit.
-A batch built at a low expansion factor reaches the quality of a slower build afterwards, and `changed` reaching zero is what settled looks like:
+`refine` re-runs the neighbor selection over entries already in the graph, returning a `DenseRefineReport`: the entries re-selected and changed, the islands found and reconnected, the neighborhoods re-stitched with the links added and dropped, the `verdict`, and the health checks opening the round and closing the heal.
+A batch built at a low expansion factor reaches the quality of a slower build afterwards, and a `verdict` other than `RefineVerdict.IMPROVED` is what settled looks like:
 
 ```mojo
-while index.on(executor).refine(DenseRefineConfig(expansion_factor=128)).changed != 0:
+while index.on(executor).refine().verdict == RefineVerdict.IMPROVED:
     pass
 ```
 
-### Absorbing & Splitting
-
-Bigger indexes come from absorbing, never mutating: `absorb` takes its donors by value, appends each one's entries with its graph, then refines across the appended part, and the engine frees each donor it absorbs.
-`split` is the inverse: it hands graph-local parts of the index to empty receivers of the same configuration, one part each, keeping their edges and leaving the index empty but live.
-Both report the closing refines as `refine` does.
+A `DenseRefinePlan` lent through the config makes the rounds resumable: the first refine opens it, a cancel from the progress handler leaves it live, the next refine continues where it stopped, and `refine_plan_finish` closes it and reports the whole plan.
+A `PhaseProgress` slot receives where each call stopped, its `Phase` spelled by `library.phase_name`.
 
 ```mojo
-var donors = List[DenseIndex]()
-donors.append(shard^)
-_ = index.on(executor).absorb(donors^)
-_ = index.on(executor).split(receivers, seed=42)
+var plan = DenseRefinePlan()
+var progress = PhaseProgress()
+_ = index.on(executor).refine(DenseRefineConfig(plan=Pointer(to=plan), phase=Pointer(to=progress)))
+var whole = index.on(executor).refine_plan_finish(plan^)
 ```
+
+### Resharding
+
+`dense_reshard` moves the entries of its sources into its targets, keeping their links rather than re-inserting their vectors, then runs a round on every target that took entries and reports it as `refine` does.
+Several sources into one target among them gather into it, one source into several empty targets cuts it into one graph-local part apiece, and one index as its only source and target recuts its own shards; a source the targets do not name ends empty and live.
+Both lists are spans of one list of indexes, so an index can be a source and a target at once:
+
+```mojo
+var parts = List[DenseIndex]()
+parts.append(index^)
+parts.append(shard^)
+_ = dense_reshard(executor, parts, Span(parts)[0:1])  # gathers the shard into the index, leaving it empty
+var placement = RamOptions()
+placement.shard_capacity = c_size_t(10_000_000)
+_ = dense_reshard(executor, Span(parts)[0:1], Span(parts)[0:1], DenseReshardConfig(ram=placement))
+```
+
+`dense_reshard_deferred` submits the same call and answers a `Deferred`, and a `DenseReshardPlan` resumes it as a refine plan does, closed by `dense_reshard_plan_finish` or `dense_reshard_plan_finish_deferred`.
 
 ### Sampling
 
@@ -398,14 +417,81 @@ print(reachability.reachable, "of", reachability.audited, "entries reachable")
 print(library.version_name(), library.capabilities_available())
 ```
 
-`health` audits how much of the graph a search reaches from its landmarks; entries it misses stay unfound until a `refine` re-links them.
+`health` measures how much of the graph a search reaches from the root; entries it misses stay unfound until a `refine` re-links them.
+
+## Sequence Indexes
+
+A `SequenceIndex` searches byte strings, UTF-8 text, DNA, RNA and proteins under edit distances and alignments.
+Its sequences cross as a `TapeView`, the Apache Arrow `Binary` layout of bytes end to end around one more offset than entries: a `Tape` packs separate entries, and `TapeView.of` borrows the two runs of an Arrow column as they are.
+
+```mojo
+var index = SequenceIndex.init_ram(library, SequenceOptions(SequenceMetric.LEVENSHTEIN_UTF8))
+var words = Tape[DType.uint8]()
+for word in ["kitten", "sitting", "mitten"]:
+    words.append(word)
+index.insert([Key(integer=1), Key(integer=2), Key(integer=3)], words.view())
+
+var query = Tape[DType.uint8]()
+query.append("sittin")
+var matches = index.search(query.view(), 1, arena)
+print(matches.query_keys(0)[0], matches.query_distances(0)[0])  # 2, one edit away
+```
+
+`SequenceMetric.NEEDLEMAN_WUNSCH` takes `SequenceWeights`, a 256 × 256 substitution matrix with a gap cost, and `SequenceMetric.OVERLAP` takes `window_widths`; every load and view names the weights again, since no checkpoint records them.
+`get` writes a key's sequences into an arena as `TapeEntries`, and `count` reports a key's entries with their total and largest byte lengths.
+The verbs come from `SequenceVerbs`, and the receivers, reports and plans work as the dense ones do: `refine` and `sequence_reshard` take a `SequenceRefinePlan` or a `SequenceReshardPlan` and answer a `DenseRefineReport`.
+
+## Shape Indexes
+
+A `ShapesIndex` searches 3D point clouds of any size, like molecules, conformers and protein backbones, invariant to rotation, reflection, translation and point order.
+Its tape holds `x`, `y` and `z` of every point end to end, with offsets that count points, as an Arrow `List` column lays them out:
+
+```mojo
+var index = ShapesIndex.init_ram(library)  # Chamfer over f32 points
+var clouds = Tape[DType.float32, 3]()
+clouds.append([Float32(0), 0, 0, 1.1, 0, 0])
+clouds.append([Float32(0), 0, 0, 1.5, 0, 0, 0, 1.5, 0])
+index.insert([Key(integer=1), Key(integer=2)], clouds.view())
+
+var probe = Tape[DType.float32, 3]()
+probe.append([Float32(0), 0, 0, 1, 0, 0])
+print(index.search(probe.view(), 1, arena).query_keys(0)[0])  # 1
+```
+
+The metrics are Chamfer, Hausdorff, Gromov-Wasserstein and Wasserstein-Procrustes, over `F16` or `F32` storage, whatever scalar the points arrive in.
+A non-zero `points` in `ShapesOptions` freezes every shape's point count.
+`get[DType.float32]` converts each shape to the scalar it is asked for and returns it in its inserted pose, and `count` reports a key's total and largest point counts.
+
+## Geospatial Indexes
+
+A `GeospatialIndex` searches observations on and above the Earth, like photos, video frames, drone footage and sensor fixes.
+`GeospatialObservation` is the library's own eleven doubles, so a span of them crosses with no copy; a field no device recorded stays NaN, which only widens the tests that read it, and `GeospatialObservation(latitude, longitude)` leaves every other field that way:
+
+```mojo
+var index = GeospatialIndex.init_ram(library)
+var stops = [
+    GeospatialObservation(48.8566, 2.3522),
+    GeospatialObservation(48.8656, 2.3522),  # a kilometre north
+    GeospatialObservation(52.52, 13.405),
+]
+index.insert([Key(integer=1), Key(integer=2), Key(integer=3)], stops)
+
+var nearby = index.within(Span(stops)[0:1], 2000, arena)
+print(len(nearby.query_keys(0)))  # 2: both Paris stops within two kilometres, in chord metres
+```
+
+`within` reports every entry the relation admits inside the radius, however many, while `search` ranks the `wanted` nearest, a zero `metres` ranking by distance alone.
+The relation is a field of each call's config: `NEAR` widens the radius by both positions' accuracies, `SEES` and `SEEN` test the view cones, and `VISIBLE` tests a line of sight over the `GeospatialTerrain` the handle was built with, borrowed whole by `GeospatialTerrain.of` or filled on demand by `GeospatialTerrain.filled`.
+`get` returns a key's observations within the stored rounding.
 
 ## What This Binding Does Not Expose
 
-- __Progress on loads, saves, absorbs and splits.__
+- __Progress on loads and saves.__
   Their entry points take no config, so those calls run without a handler.
 - __Deferred cursors and streams.__
-  `DenseIndexDeferredOn` offers neither, since their pulls block.
+  `DenseIndexDeferredOn` and the deferred receivers of the other modalities offer neither, since their pulls block.
+- __Terrain datasets on disk.__
+  `GeospatialTerrain` borrows heights or fills them, and never names a dataset path, which every residency refuses.
 
 ## Design
 

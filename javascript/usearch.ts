@@ -10,7 +10,6 @@
  */
 export {
   Arena,
-  ArenaView,
   Deferred,
   Executor,
   Matches,
@@ -21,6 +20,7 @@ export {
   RowsView,
   Scalar,
   Status,
+  Tape,
   Traversal,
   formatKey,
   integerFromKey,
@@ -54,10 +54,11 @@ export {
   DenseIndexOn,
   DenseMetric,
   DenseProducts,
+  DenseRefinePlan,
+  DenseReshardPlan,
   DenseSearchStream,
   DenseTraversalStats,
   DenseVectors,
-  DenseVerbs,
 } from "./dense_index";
 export type {
   DenseAttendConfig,
@@ -75,21 +76,90 @@ export type {
   DenseMetadataReadConfig,
   DenseMultiplyConfig,
   DenseOptions,
+  DensePhaseProgress,
   DenseReachability,
   DenseRefineConfig,
   DenseRefineReport,
+  DenseReshardConfig,
   DenseSampleConfig,
   DenseSearchConfig,
   DenseSearchStreamInitConfig,
-  DenseSplitConfig,
   DenseViewNvmeConfig,
+  RefineVerdict,
   ValueRowOf,
 } from "./dense_index";
+
+export {
+  SequenceIndex,
+  SequenceIndexDeferredOn,
+  SequenceIndexOn,
+  SequenceMetric,
+  SequenceRefinePlan,
+  SequenceReshardPlan,
+} from "./sequence_index";
+export type {
+  SequenceIndexDescription,
+  SequenceKeyStats,
+  SequenceLoadConfig,
+  SequenceMetadata,
+  SequenceOptions,
+  SequencePhaseProgress,
+  SequenceRefineConfig,
+  SequenceReshardConfig,
+  SequenceViewNvmeConfig,
+  SequenceWeights,
+  SequencesLike,
+} from "./sequence_index";
+
+export {
+  ShapesIndex,
+  ShapesIndexDeferredOn,
+  ShapesIndexOn,
+  ShapesMetric,
+  ShapesRefinePlan,
+  ShapesReshardPlan,
+} from "./shapes_index";
+export type {
+  ShapesGetConfig,
+  ShapesIndexDescription,
+  ShapesKeyStats,
+  ShapesLike,
+  ShapesLoadConfig,
+  ShapesMetadata,
+  ShapesOptions,
+  ShapesPhaseProgress,
+  ShapesRefineConfig,
+  ShapesReshardConfig,
+  ShapesViewNvmeConfig,
+} from "./shapes_index";
+
+export {
+  GeospatialIndex,
+  GeospatialIndexDeferredOn,
+  GeospatialIndexOn,
+  GeospatialRefinePlan,
+  GeospatialRelation,
+  GeospatialReshardPlan,
+  observationsOf,
+} from "./geospatial_index";
+export type {
+  GeospatialIndexDescription,
+  GeospatialKeyStats,
+  GeospatialLoadConfig,
+  GeospatialMetadata,
+  GeospatialObservation,
+  GeospatialOptions,
+  GeospatialPhaseProgress,
+  GeospatialRefineConfig,
+  GeospatialReshardConfig,
+  GeospatialSearchConfig,
+  GeospatialViewNvmeConfig,
+  GeospatialWithinConfig,
+} from "./geospatial_index";
 
 import { compiled } from "./library";
 import {
   Arena,
-  ArenaView,
   Deferred,
   Executor,
   Matches,
@@ -100,6 +170,7 @@ import {
   RowsView,
   Scalar,
   Status,
+  Tape,
   Traversal,
   formatKey,
   integerFromKey,
@@ -118,11 +189,37 @@ import {
   DenseIndexOn,
   DenseMetric,
   DenseProducts,
+  DenseRefinePlan,
+  DenseReshardPlan,
   DenseSearchStream,
   DenseTraversalStats,
   DenseVectors,
-  DenseVerbs,
 } from "./dense_index";
+import {
+  SequenceIndex,
+  SequenceIndexDeferredOn,
+  SequenceIndexOn,
+  SequenceMetric,
+  SequenceRefinePlan,
+  SequenceReshardPlan,
+} from "./sequence_index";
+import {
+  ShapesIndex,
+  ShapesIndexDeferredOn,
+  ShapesIndexOn,
+  ShapesMetric,
+  ShapesRefinePlan,
+  ShapesReshardPlan,
+} from "./shapes_index";
+import {
+  GeospatialIndex,
+  GeospatialIndexDeferredOn,
+  GeospatialIndexOn,
+  GeospatialRefinePlan,
+  GeospatialRelation,
+  GeospatialReshardPlan,
+  observationsOf,
+} from "./geospatial_index";
 
 /** The library's version, as the release tooling stamped it. */
 export function version(): string {
@@ -141,7 +238,6 @@ export function capabilitiesAvailable(): string {
 
 const usearch = {
   Arena,
-  ArenaView,
   Deferred,
   DenseCursor,
   DenseCursorBatch,
@@ -152,19 +248,39 @@ const usearch = {
   DenseIndexOn,
   DenseMetric,
   DenseProducts,
+  DenseRefinePlan,
+  DenseReshardPlan,
   DenseSearchStream,
   DenseTraversalStats,
   DenseVectors,
-  DenseVerbs,
   Executor,
+  GeospatialIndex,
+  GeospatialIndexDeferredOn,
+  GeospatialIndexOn,
+  GeospatialRefinePlan,
+  GeospatialRelation,
+  GeospatialReshardPlan,
   Matches,
-  QueryMatches,
   Monolith,
   Mood,
+  QueryMatches,
   Residency,
   RowsView,
   Scalar,
+  SequenceIndex,
+  SequenceIndexDeferredOn,
+  SequenceIndexOn,
+  SequenceMetric,
+  SequenceRefinePlan,
+  SequenceReshardPlan,
+  ShapesIndex,
+  ShapesIndexDeferredOn,
+  ShapesIndexOn,
+  ShapesMetric,
+  ShapesRefinePlan,
+  ShapesReshardPlan,
   Status,
+  Tape,
   Traversal,
   capabilitiesAvailable,
   capabilitiesCompiled,
@@ -173,6 +289,7 @@ const usearch = {
   keyAt,
   keyBytes,
   keyFromInteger,
+  observationsOf,
   parseKey,
   version,
 };

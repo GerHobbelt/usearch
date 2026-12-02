@@ -33,6 +33,9 @@
 #if USEARCH_ARCH_CUDA_
 #include "usearch/basic/vram_nvidia_indexes.hpp" // `basic::vram_nvidia_indexes` - every GPU variant's shards
 #endif
+#if USEARCH_ARCH_METAL_
+#include "usearch/basic/vram_apple_indexes.hpp" // `basic::vram_apple_indexes` - every Apple GPU variant's shards
+#endif
 
 #include "basic_punned.cuh"
 
@@ -299,8 +302,9 @@ expected<thread_scratch<shard_type_, made_metric<make_metric_type_>>> prepare_re
  *
  *  Every task of a phase runs before the barrier, and every barrier of a round hears the phase it
  *  closed in that phase's own units, so a cancel leaves the plan at the next phase, where the next
- *  call starts; a move no stop skips runs to its end first, and a task's failure ends the call. The
- *  scratch is this call's, from @ref prepare_refinement, and the plan holds what later calls need.
+ *  call starts; a move no stop skips runs to its end first, and a task's failure ends the call.
+ *  The scratch is this call's, from @ref prepare_refinement, while the plan keeps whatever the
+ *  later calls need.
  */
 template <typename plan_type_, typename shard_type_, typename metric_type_, typename selector_type_>
 status_t drive_refinement(plan_type_& plan, thread_scratch<shard_type_, metric_type_>& scratch,
@@ -324,8 +328,9 @@ status_t drive_refinement(plan_type_& plan, thread_scratch<shard_type_, metric_t
         plan.taken = taken = 0;
         std::size_t const completed = plan.completed(), total = plan.total();
         bool const following = plan.advance();
-        if (total && ticks(completed, total) == continuation_t::cancel_k && !plan.moving())
-            return status_t::cancelled_k;
+        bool moving = false;
+        if constexpr (requires { plan.moving(); }) moving = plan.moving();
+        if (total && ticks(completed, total) == continuation_t::cancel_k && !moving) return status_t::cancelled_k;
         if (!following) return status_t::success_k;
     }
 }
@@ -992,14 +997,209 @@ expected<std::size_t> get_entries(variant_type_& variant, usearch_key_t key,
 #pragma endregion GPU Variants
 #endif
 
+#if USEARCH_ARCH_METAL_
+#pragma region Apple GPU Variants
+
+/** Reserves @p entries nodes of @p connectivity neighbors and @p bytes of values over every shard
+ *  of an Apple GPU variant's @p index, freezing the connectivity, as @ref vram_nvidia_reserve. */
+template <typename indexes_type_>
+status_t vram_apple_reserve(indexes_type_& index, std::size_t entries, std::size_t connectivity,
+                            std::size_t bytes) noexcept {
+    typename indexes_type_::reserve_capacity_t config {};
+    config.capacity = entries;
+    config.connectivity = static_cast<connectivity_t>(connectivity);
+    config.bytes = bytes;
+    return index.reserve(config).status;
+}
+
+/** Writes the live shards of @p index under @p path through @p codec, as @ref vram_nvidia_save. */
+template <typename indexes_type_, typename codec_type_>
+status_t vram_apple_save(indexes_type_& index, std::string_view path, codec_type_ const& codec,
+                         save_config_t const& config, std::string_view metric, metal_executor_t& executor,
+                         progress_ticks_t& ticks) noexcept {
+    return index.save(path, codec, executor, config, metric, ticks);
+}
+
+/** Inserts the entries of @p tape under the keys of @p keys_view as one batch over the shards of
+ *  @p index, freezing @p connectivity first unless a reservation did, as
+ *  @ref vram_nvidia_insert. */
+template <typename indexes_type_>
+expected<traversal_stats_t> vram_apple_insert(indexes_type_& index, usearch_keys_view_t keys_view,
+                                              tape_view<byte_t const> tape, std::size_t connectivity,
+                                              std::size_t expansion, progress_ticks_t& ticks,
+                                              metal_executor_t& executor) noexcept {
+    std::size_t const count = tape.size();
+    if (!index.capacity())
+        if (status_t const reserved = vram_apple_reserve(index, count, connectivity,
+                                                         tape.offsets[count] - tape.offsets[0]);
+            failed(reserved))
+            return {{}, reserved};
+    growing_buffer<us::utilities::uuid128_t, forkunion_allocator_t> keys {forkunion_allocator_t {no_memory_domain_k}};
+    if (failed(keys.reserve_exactly(count))) return {{}, status_t::bad_alloc_k};
+    for (std::size_t offset = 0; offset != count; ++offset) keys.push_back_reserved(uuid_of(key_at(keys_view, offset)));
+    typename indexes_type_::insert_config_t const config {static_cast<u32_t>(expansion)};
+    auto const [inserted, status] = index.insert(to_span(keys), tape, executor, config);
+    if (failed(status)) return {{}, status};
+    [[maybe_unused]] continuation_t const heard = ticks(count - 1);
+    return {{.computed_distances = inserted.computed_distances,
+             .visited_members = inserted.visited_members,
+             .restarts = inserted.restarts},
+            status_t::success_k};
+}
+
+/** Searches the queries of @p queries a progress step at a time over every shard of @p index, the
+ *  matches landing in @p outputs in place, as memory is unified; as @ref vram_nvidia_search. */
+template <typename indexes_type_>
+expected<traversal_stats_t> vram_apple_search(indexes_type_& index, tape_view<byte_t const> queries, std::size_t wanted,
+                                              std::size_t expansion, matches_outputs_t& outputs,
+                                              progress_ticks_t& ticks, metal_executor_t& executor) noexcept {
+    using face_t = typename indexes_type_::index_t;
+    std::size_t const count = queries.size();
+    if (!wanted) {
+        for (std::size_t query = 0; query != count; ++query) outputs.counts[query] = 0;
+        return {{}, status_t::success_k};
+    }
+    using key_t = us::utilities::uuid128_t;
+    static_assert(sizeof(key_t) == sizeof(usearch_key_t), "Keys land whole in the caller's outputs");
+    typename face_t::search_config_t const config {static_cast<u32_t>(expansion), static_cast<u32_t>(wanted)};
+    std::size_t const step = ticks.slice();
+    traversal_stats_t total;
+    for (std::size_t first = 0; first != count;) {
+        std::size_t const taking = min_of(step, count - first);
+        std::size_t const first_match = first * wanted, matches = taking * wanted;
+        usearch_distance_t* const scores = outputs.scores + first_match;
+        auto const [found, status] = index.search(
+            queries.subview(first, taking),
+            nk::matrix_span<key_t> {reinterpret_cast<key_t*>(outputs.keys + first_match), {taking, wanted}},
+            nk::matrix_span<usearch_distance_t> {scores, {taking, wanted}},
+            std::span<std::size_t> {outputs.counts + first, taking}, config, executor);
+        if (failed(status)) return {total, status};
+        total.visited_members += found.visited_members;
+        total.computed_distances += found.computed_distances;
+        total.restarts += found.restarts;
+        for (std::size_t match = 0; match != matches; ++match) scores[match] *= distance_unit<face_t>;
+        first += taking;
+        if (ticks(first, count) == continuation_t::cancel_k) return {total, status_t::cancelled_k};
+    }
+    return {total, status_t::success_k};
+}
+
+/** Counts the entries an Apple GPU variant stores under @p key on every shard's host key map. */
+template <typename traits_type_, typename variant_type_, typename stats_type_>
+    requires is_vram_index<variant_type_>
+status_t count_entries(variant_type_& variant, usearch_key_t key, stats_type_& stats, metal_executor_t&) noexcept {
+    stats.entries = variant.index.count(uuid_of(key));
+    return status_t::success_k;
+}
+
+/** Writes the entries an Apple GPU variant stores under @p key to @p outputs, carved from
+ *  @p memory: memory is unified, so each shard's values copy back to back on the host straight from
+ *  its tape, where the modality reads each stored value back as it writes it. */
+template <typename traits_type_, typename variant_type_>
+    requires is_vram_index<variant_type_> && requires(typename variant_bodies<traits_type_>::kept_t& kept) {
+        variant_bodies<traits_type_>::keep_stored(bytes_view_t {}, kept);
+    }
+expected<std::size_t> get_entries(variant_type_& variant, usearch_key_t key,
+                                  typename traits_type_::get_outputs_t outputs,
+                                  growing_arena<forkunion_allocator_t>& memory, metal_executor_t&) noexcept {
+    using bodies_t = variant_bodies<traits_type_>;
+    using kept_t = typename bodies_t::kept_t;
+    using graph_t = typename variant_type_::index_t::index_t;
+    using node_id_t = typename graph_t::node_id_t;
+    us::utilities::uuid128_t const identity = uuid_of(key);
+    std::size_t const held = variant.index.count(identity);
+    if (!held) return {0, status_t::success_k};
+    node_id_t* const listed = carve<node_id_t>(memory, held);
+    kept_t* const kept = carve<kept_t>(memory, held);
+    if (!listed || !kept) return {0, status_t::bad_alloc_k};
+    std::size_t found = 0;
+    for (graph_t const& graph : variant.index.live_shards()) {
+        std::size_t const first = found;
+        graph.find_each(identity, [&](node_id_t node) noexcept {
+            if (found != held) listed[found++] = node;
+        });
+        std::size_t const count = found - first;
+        if (!count) continue;
+        u64_t const* const stored_offsets = graph.storage().offsets;
+        std::size_t tape_bytes = 0;
+        for (std::size_t entry = first; entry != found; ++entry)
+            tape_bytes += static_cast<std::size_t>(stored_offsets[listed[entry] + 1] - stored_offsets[listed[entry]]);
+        u64_t* const host_offsets = carve<u64_t>(memory, count + 1);
+        byte_t* const host_tape = carve<byte_t>(memory, tape_bytes);
+        if (!host_offsets || (tape_bytes && !host_tape)) return {0, status_t::bad_alloc_k};
+        host_offsets[0] = 0;
+        if (status_t const gathered = graph.gather_tape_({listed + first, count}, host_tape, {host_offsets, count + 1});
+            failed(gathered))
+            return {0, gathered};
+        for (std::size_t entry = 0; entry != count; ++entry) {
+            bytes_view_t const stored {host_tape + host_offsets[entry],
+                                       static_cast<std::size_t>(host_offsets[entry + 1] - host_offsets[entry])};
+            if (status_t const read = bodies_t::keep_stored(stored, kept[first + entry]); failed(read))
+                return {0, read};
+        }
+    }
+    auto kept_at = [&](std::size_t entry) noexcept -> kept_t const& { return kept[entry]; };
+    return {found, bodies_t::write_values(variant, found, kept_at, memory, outputs)};
+}
+
+/** A modality whose bodies spell no @c keep_stored cannot read its stored bytes back from an Apple
+ *  GPU variant, so it answers @c unsupported_k, as on NVIDIA. */
+template <typename traits_type_, typename variant_type_>
+    requires is_vram_index<variant_type_> && (!requires(typename variant_bodies<traits_type_>::kept_t& kept) {
+                 variant_bodies<traits_type_>::keep_stored(bytes_view_t {}, kept);
+             })
+expected<std::size_t> get_entries(variant_type_&, usearch_key_t, typename traits_type_::get_outputs_t,
+                                  growing_arena<forkunion_allocator_t>&, metal_executor_t&) noexcept {
+    return {0, status_t::unsupported_k};
+}
+
+#pragma endregion Apple GPU Variants
+#endif
+
 #pragma region Variant Bodies
 
-/** A plan in flight: each donor's or receiver's index, which the engine plan nulls as it consumes
- *  it whole, and the engine plan itself, which also says where the calls stand. */
+/** What a basic reshard moves before its rounds: other sources packed into one target, or the
+ *  first source, with every other gathered into it, split into several targets. */
+enum class reshard_shape_t : u8_t { pack_k, split_k };
+
+/** Whether a reshard plan of @p plan_type_ tells which variant of @p variant_type_ it emptied. */
+template <typename plan_type_, typename variant_type_>
+concept names_emptied = requires(plan_type_ const& plan, variant_type_ const& variant) { plan.moved(&variant.index); };
+
+/** Whether a variant of @p variant_type_ folds the counts of a source a pack emptied into it. */
 template <typename variant_type_>
-struct basic_plan {
-    growing_buffer<typename variant_type_::index_t*, forkunion_allocator_t> others;
-    typename variant_type_::refine_plan_t plan;
+concept folds_packed_sources = requires(variant_type_& driven, variant_type_& source) {
+    driven.count_packed_source(source);
+};
+
+/** Whether a variant of @p variant_type_ counts the part each target of its split took. */
+template <typename variant_type_>
+concept counts_split_targets = requires(variant_type_& driven, variant_type_& target) {
+    driven.count_split_target(target);
+};
+
+/** A refine plan in flight: the variant whose rounds it drives, and the engine plan, which also
+ *  says where the calls stand. */
+template <typename variant_type_, typename plan_type_>
+struct basic_refine_plan {
+    variant_type_* driven = nullptr;
+    plan_type_ plan;
+};
+
+/**
+ *  @brief A reshard plan in flight: the variant whose rounds it drives, the variants whose entries
+ *      move into it or out of it, and the engine plan, which also says where the calls stand.
+ *
+ *  A pack moves every other source into the driven target, and a split moves every other source
+ *  into the driven one and it into every target; once the plan closes, every variant's own counts
+ *  follow the entries it holds.
+ */
+template <typename variant_type_, typename plan_type_>
+struct basic_reshard_plan {
+    variant_type_* driven = nullptr;
+    growing_buffer<variant_type_*, forkunion_allocator_t> moved_variants;
+    reshard_shape_t shape = reshard_shape_t::pack_k;
+    plan_type_ plan;
 };
 
 /**
@@ -1177,110 +1377,209 @@ struct specialized_variant {
         return of(variant).sample(inputs, outputs, config, executor);
     }
 
-    /** Whether the variant at @p donor shares this one's geometry, so its nodes land here. */
-    static bool matches(void const* variant, void const* donor) noexcept {
-        return bodies_t::matches(of(variant), of(donor));
+    /** Whether the variant at @p source shares this one's geometry, so its nodes land here. */
+    static bool matches(void const* variant, void const* source) noexcept {
+        return bodies_t::matches(of(variant), of(source));
     }
 
-    /** Opens a refine plan of the variant, an absorb of @p donors or a split into @p receivers: a
-     *  RAM variant's own plan, or a GPU one's sharded index's on the streams of @p executor. */
-    static expected<void*> plan_open(void* variant, variants_view_t donors, variants_view_t receivers,
-                                     split_config_t config, executor_t& executor) noexcept {
+    /** Opens one round over every shard of @p driven: a RAM variant's own plan, or a GPU one's
+     *  sharded index's on the streams of @p executor. */
+    static expected<void*> open_refine(variant_t& driven, refine_config_t config, executor_t& executor) noexcept {
+        using index_t = typename variant_t::index_t;
+        using held_t = basic_refine_plan<variant_t, typename index_t::refine_plan_t>;
+        auto [plan, status] = [&]() noexcept -> expected<typename index_t::refine_plan_t> {
+            if constexpr (is_vram_index<variant_t>) {
+                typename index_t::refine_config_t const refine_config {config.cache_bytes};
+                return driven.index.plan_refine(refine_config, executor);
+            }
+            else {
+                // A round's tiles follow the cores it runs on unless the caller overrides them.
+                if (!config.cache_bytes) config.cache_bytes = executor.cache_bytes_per_core();
+                return driven.plan_refine(config);
+            }
+        }();
+        if (failed(status)) return {nullptr, status};
+        held_t* const opened = new (std::nothrow) held_t {&driven, std::move(plan)};
+        if (!opened) return {nullptr, status_t::bad_alloc_k};
+        return {opened, status_t::success_k};
+    }
+
+    /** Opens the engine reshard of @p shape over @p driven, moving the variants of @p moved in or
+     *  out of it: a RAM variant's own plan over the whole lists @p sources and @p targets, or a GPU
+     *  one's sharded index's on the streams of @p executor. */
+    static expected<void*> open_reshard(variant_t& driven, std::span<variant_t* const> moved,
+                                        std::span<variant_t* const> sources, std::span<variant_t* const> targets,
+                                        reshard_shape_t shape, reshard_options_t options,
+                                        executor_t& executor) noexcept {
+        using index_t = typename variant_t::index_t;
+        using held_t = basic_reshard_plan<variant_t, typename index_t::reshard_plan_t>;
+        forkunion_allocator_t const allocator {no_memory_domain_k};
+        growing_buffer<variant_t*, forkunion_allocator_t> moved_variants {allocator};
+        growing_buffer<index_t*, forkunion_allocator_t> source_indexes {allocator};
+        growing_buffer<index_t*, forkunion_allocator_t> target_indexes {allocator};
+        if (failed(moved_variants.reserve_exactly(moved.size())) ||
+            failed(source_indexes.reserve_exactly(sources.size())) ||
+            failed(target_indexes.reserve_exactly(targets.size())))
+            return {nullptr, status_t::bad_alloc_k};
+        for (variant_t* const variant : moved) moved_variants.push_back_reserved(variant);
+        for (variant_t* const variant : sources) source_indexes.push_back_reserved(&variant->index);
+        for (variant_t* const variant : targets) target_indexes.push_back_reserved(&variant->index);
+        auto [plan, status] = [&]() noexcept -> expected<typename index_t::reshard_plan_t> {
+            if constexpr (is_vram_index<variant_t>) {
+                typename index_t::refine_config_t const refine_config {options.refine.cache_bytes};
+                return driven.index.plan_reshard(to_span(source_indexes), to_span(target_indexes),
+                                                 {refine_config, 0, options.seed}, executor);
+            }
+            else {
+                // A round's tiles follow the cores it runs on unless the caller overrides them.
+                refine_config_t sized = options.refine;
+                if (!sized.cache_bytes) sized.cache_bytes = executor.cache_bytes_per_core();
+                return driven.plan_reshard(to_span(source_indexes), to_span(target_indexes), sized, options.seed);
+            }
+        }();
+        if (failed(status)) return {nullptr, status};
+        held_t* const opened = new (std::nothrow) held_t {&driven, std::move(moved_variants), shape, std::move(plan)};
+        if (!opened) return {nullptr, status_t::bad_alloc_k};
+        return {opened, status_t::success_k};
+    }
+
+    /** Opens one round over every shard of the variant. */
+    static expected<void*> refine_plan_open(void* variant, refine_config_t config, executor_t& executor) noexcept {
+        if constexpr (viewed_k) return {nullptr, status_t::read_only_k};
+        else return open_refine(of(variant), config, executor);
+    }
+
+    /** Opens a pack of every other source into the one target, or a split of the first source,
+     *  every other gathered into it, into every target; one shard has nothing to recut in place. */
+    static expected<void*> reshard_plan_open(variants_view_t sources, variants_view_t targets,
+                                             reshard_options_t options, executor_t& executor) noexcept {
         if constexpr (viewed_k) return {nullptr, status_t::read_only_k};
         else {
-            using refining_t = basic_plan<variant_t>;
-            using index_t = typename variant_t::index_t;
-            using refine_plan_t = typename variant_t::refine_plan_t;
-            variants_view_t const others = receivers.empty() ? donors : receivers;
-            growing_buffer<index_t*, forkunion_allocator_t> typed_indexes {forkunion_allocator_t {no_memory_domain_k}};
-            if (failed(typed_indexes.reserve_exactly(others.size()))) return {nullptr, status_t::bad_alloc_k};
-            for (std::size_t position = 0; position != others.size(); ++position)
-                typed_indexes.push_back_reserved(&of(others[position]).index);
-            std::span<index_t*> const typed = to_writable_span(typed_indexes);
-            variant_t& refined = of(variant);
-            // A RAM plan borrows these slots, whose storage moves along with the buffer.
-            auto [plan, status] = [&]() noexcept -> expected<refine_plan_t> {
-                if constexpr (is_vram_index<variant_t>) {
-                    typename index_t::refine_config_t const refine_config {config.refine.expansion_factor,
-                                                                           config.refine.memory_limit};
-                    if (!receivers.empty())
-                        return refined.index.plan_split(typed, {refine_config, config.seed}, executor);
-                    if (!donors.empty()) return refined.index.plan_absorb(typed, refine_config, executor);
-                    return refined.index.plan_refine(refine_config, executor);
-                }
-                else {
-                    // A round's tiles follow the cores it runs on unless the caller overrides them.
-                    split_config_t sized = config;
-                    if (!sized.refine.cache_bytes) sized.refine.cache_bytes = executor.cache_bytes_per_core();
-                    if (!receivers.empty()) return refined.plan_split(typed, sized);
-                    if (!donors.empty()) return refined.plan_absorb(typed, sized.refine);
-                    return refined.plan_refine(sized.refine);
-                }
-            }();
-            if (failed(status)) return {nullptr, status};
-            refining_t* const opened = new (std::nothrow) refining_t {std::move(typed_indexes), std::move(plan)};
-            if (!opened) return {nullptr, status_t::bad_alloc_k};
-            return {opened, status_t::success_k};
-        }
-    }
-    static status_t plan_next(void* variant, void* opened, executor_t& executor, progress_ticks_t& ticks) noexcept {
-        if constexpr (viewed_k) return status_t::read_only_k;
-        else {
-            typename variant_t::refine_plan_t& plan = static_cast<basic_plan<variant_t>*>(opened)->plan;
-            if constexpr (is_vram_index<variant_t>) return plan.run(executor, ticks);
-            else return of(variant).refine(plan, executor, ticks);
-        }
-    }
-    static bool plan_consumed(void const* opened, std::size_t donor) noexcept {
-        if constexpr (viewed_k) return false;
-        else return static_cast<basic_plan<variant_t> const*>(opened)->plan.consumed(donor);
-    }
-
-    /** Folds what a consumed @p donor counts into the variant, as the points of the clouds it
-     *  held. */
-    static void count_absorbed_donor(void* variant, void const* donor) noexcept {
-        if constexpr (requires(variant_t& typed) { typed.count_absorbed_donor(typed); })
-            of(variant).count_absorbed_donor(of(donor));
-    }
-    static void count_split_receiver(void* variant, void const* opened, void* receiver) noexcept {
-        if constexpr (requires(variant_t& typed) { typed.count_split_receiver(typed); })
-            if (!static_cast<basic_plan<variant_t> const*>(opened)->plan.moving())
-                of(variant).count_split_receiver(of(receiver));
-    }
-    static refine_report_t plan_running(void* opened) noexcept {
-        if constexpr (viewed_k) return {};
-        else if constexpr (is_vram_index<variant_t>)
-            return static_cast<basic_plan<variant_t> const*>(opened)->plan.running();
-        else return static_cast<basic_plan<variant_t>*>(opened)->plan.finish().value;
-    }
-
-    /** Stops a refine's round at the barrier it stands at, runs the closing health check, or a
-     *  round after moves to its end, and reports; a refine whose donors have not all moved in
-     *  reports zero in every count. */
-    static expected<refine_report_t> plan_finish(void* variant, void* opened, executor_t& executor) noexcept {
-        if constexpr (viewed_k) return {{}, status_t::read_only_k};
-        else {
-            typename variant_t::refine_plan_t& plan = static_cast<basic_plan<variant_t>*>(opened)->plan;
-            if (plan.moving()) return {{}, status_t::success_k};
-            if constexpr (is_vram_index<variant_t>) return plan.finish(executor);
-            else {
-                plan.stop();
-                progress_ticks_t closing_alone {{}, 0};
-                status_t const closed = of(variant).refine(plan, executor, closing_alone);
-                return {plan.finish().value, closed};
+            forkunion_allocator_t const allocator {no_memory_domain_k};
+            growing_buffer<variant_t*, forkunion_allocator_t> listed_sources {allocator};
+            growing_buffer<variant_t*, forkunion_allocator_t> listed_targets {allocator};
+            growing_buffer<variant_t*, forkunion_allocator_t> moved {allocator};
+            if (failed(listed_sources.reserve_exactly(sources.size())) ||
+                failed(listed_targets.reserve_exactly(targets.size())) ||
+                failed(moved.reserve_exactly(sources.size() + targets.size())))
+                return {nullptr, status_t::bad_alloc_k};
+            for (std::size_t source = 0; source != sources.size(); ++source)
+                listed_sources.push_back_reserved(&of(sources[source]));
+            for (std::size_t target = 0; target != targets.size(); ++target)
+                listed_targets.push_back_reserved(&of(targets[target]));
+            if (targets.size() == 1) {
+                variant_t& target = *listed_targets[0];
+                for (variant_t* const source : listed_sources)
+                    if (source != &target) moved.push_back_reserved(source);
+                if (moved.empty()) return {nullptr, status_t::unsupported_k};
+                return open_reshard(target, to_span(moved), to_span(listed_sources), to_span(listed_targets),
+                                    reshard_shape_t::pack_k, options, executor);
             }
+            variant_t& source = *listed_sources[0];
+            // The gathered sources lead, so their counts fold into the first before the split's.
+            for (variant_t* const gathered : to_span(listed_sources).subspan(1)) moved.push_back_reserved(gathered);
+            if (lists_share(to_span(listed_sources), to_span(listed_targets)))
+                return {nullptr, status_t::config_mismatch_k};
+            for (variant_t* const target : listed_targets) moved.push_back_reserved(target);
+            return open_reshard(source, to_span(moved), to_span(listed_sources), to_span(listed_targets),
+                                reshard_shape_t::split_k, options, executor);
         }
     }
-    static void plan_free(void* opened) noexcept {
-        if constexpr (!viewed_k) delete static_cast<basic_plan<variant_t>*>(opened);
+
+    template <typename held_type_>
+    static status_t run_plan(void* opened, executor_t& executor, progress_ticks_t& ticks) noexcept {
+        held_type_& held = *static_cast<held_type_*>(opened);
+        if constexpr (is_vram_index<variant_t>) return held.plan.run(executor, ticks);
+        else return held.driven->drive(held.plan, executor, ticks);
     }
-    static usearch_phase_t plan_phase(void const* opened) noexcept {
+
+    /** Hands each variant a reshard moved in or out what its entries count: the driven index folds
+     *  every emptied source's, and every target of a split counts its part. */
+    template <typename plan_type_>
+    static void count_moved(basic_reshard_plan<variant_t, plan_type_>& held) noexcept {
+        for (variant_t* const moved : held.moved_variants) {
+            if (emptied_by_(held.plan, *moved)) fold_packed_(*held.driven, *moved);
+            else if (held.shape == reshard_shape_t::split_k) count_split_(*held.driven, *moved);
+        }
+    }
+
+    /** Whether @p plan moved @p variant 's entries out and left it empty; never, for a plan that
+     *  empties none it could name. */
+    template <typename plan_type_>
+    static bool emptied_by_(plan_type_ const&, variant_t const&) noexcept {
+        return false;
+    }
+    template <typename plan_type_>
+        requires names_emptied<plan_type_, variant_t>
+    static bool emptied_by_(plan_type_ const& plan, variant_t const& variant) noexcept {
+        return plan.moved(&variant.index);
+    }
+
+    /** Folds the counts of @p source, which @p driven took in, into @p driven 's own. */
+    static void fold_packed_(variant_t&, variant_t&) noexcept {}
+    static void fold_packed_(variant_t& driven, variant_t& source) noexcept
+        requires folds_packed_sources<variant_t>
+    {
+        driven.count_packed_source(source);
+    }
+
+    /** Counts the part @p target took from @p driven 's split. */
+    static void count_split_(variant_t&, variant_t&) noexcept {}
+    static void count_split_(variant_t& driven, variant_t& target) noexcept
+        requires counts_split_targets<variant_t>
+    {
+        driven.count_split_target(target);
+    }
+
+    /** Stops the round at the barrier it stands at, runs the closing health check, or a round after
+     *  moves to its end, counts what a reshard moved, and reports; a reshard whose entries have not
+     *  all moved reports zero in every count. */
+    template <typename held_type_>
+    static expected<refine_report_t> finish_plan(void* opened, executor_t& executor) noexcept {
+        held_type_& held = *static_cast<held_type_*>(opened);
+        if constexpr (requires { held.plan.moving(); })
+            if (held.plan.moving()) return {{}, status_t::success_k};
+        if constexpr (requires { held.moved_variants; }) count_moved(held);
+        if constexpr (is_vram_index<variant_t>) return held.plan.finish(executor);
+        else {
+            held.plan.stop();
+            progress_ticks_t closing_alone {{}, 0};
+            status_t const closed = held.driven->drive(held.plan, executor, closing_alone);
+            return {held.plan.finish().value, closed};
+        }
+    }
+    template <typename held_type_>
+    static void next_round(void* opened) noexcept {
+        static_cast<held_type_*>(opened)->plan.next_round();
+    }
+    template <typename held_type_>
+    static usearch_phase_progress_t plan_phase(void const* opened) noexcept {
+        return phase_of(static_cast<held_type_ const*>(opened)->plan);
+    }
+    template <typename held_type_>
+    static refine_report_t plan_running(void const* opened) noexcept {
+        held_type_ const& held = *static_cast<held_type_ const*>(opened);
+        if constexpr (is_vram_index<variant_t>) return held.plan.running();
+        else return held.plan.finish().value;
+    }
+    template <typename held_type_>
+    static void free_plan(void* opened) noexcept {
+        delete static_cast<held_type_*>(opened);
+    }
+
+    /** The entries every plan of @p operation_ runs through; none on a view, whose openings refuse
+     *  first. */
+    template <plan_operation_t operation_>
+    static constexpr plan_verbs<executor_t> plan_verbs_for() noexcept {
         if constexpr (viewed_k) return {};
-        else return phase_of(static_cast<basic_plan<variant_t> const*>(opened)->plan);
-    }
-    static void plan_next_round(void* opened) noexcept {
-        if constexpr (requires(typename variant_t::refine_plan_t& plan) { plan.next_round(); })
-            static_cast<basic_plan<variant_t>*>(opened)->plan.next_round();
+        else {
+            using index_t = typename variant_t::index_t;
+            using held_t = std::conditional_t<operation_ == plan_operation_t::refine_k,
+                                              basic_refine_plan<variant_t, typename index_t::refine_plan_t>,
+                                              basic_reshard_plan<variant_t, typename index_t::reshard_plan_t>>;
+            return {&run_plan<held_t>,     &next_round<held_t>,  &plan_phase<held_t>,
+                    &plan_running<held_t>, &finish_plan<held_t>, &free_plan<held_t>};
+        }
     }
 
     /** Audits every shard of the variant: a RAM one on the calling thread, a GPU one on its
@@ -1350,16 +1649,10 @@ struct specialized_variant {
             // Refining
             .health = &health,
             // Plans
-            .plan_open = &plan_open,
-            .plan_next = &plan_next,
-            .plan_consumed = &plan_consumed,
-            .count_absorbed_donor = &count_absorbed_donor,
-            .count_split_receiver = &count_split_receiver,
-            .plan_running = &plan_running,
-            .plan_finish = &plan_finish,
-            .plan_free = &plan_free,
-            .plan_phase = &plan_phase,
-            .plan_next_round = &plan_next_round,
+            .refine_plan_open = &refine_plan_open,
+            .reshard_plan_open = &reshard_plan_open,
+            .refine_plan = plan_verbs_for<plan_operation_t::refine_k>(),
+            .reshard_plan = plan_verbs_for<plan_operation_t::reshard_k>(),
             // Lookups
             .count = &count,
             .get = &get,

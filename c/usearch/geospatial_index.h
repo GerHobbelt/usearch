@@ -100,30 +100,22 @@ typedef struct usearch_geospatial_cursor_handle_t* usearch_geospatial_cursor_t;
  *  A @c usearch_geospatial_refine holding it continues the round a cancel stopped, or starts the
  *  next round from the same root once the last one ended; @c usearch_geospatial_refine_plan_finish
  *  closes the round in hand and frees it. The index admits no insertion and no save while the plan
- *  lives, and each call names the index and executor the plan was opened with.
+ *  lives, and each call names the index and executor the plan was opened with; both must outlive
+ *  the call and the plan's finish.
  */
 typedef struct usearch_geospatial_refine_plan_handle_t* usearch_geospatial_refine_plan_t;
 
 /**
- *  @brief One absorb in flight: the donors still to move, then the rounds that link them in.
+ *  @brief One reshard in flight: its own lists of sources and targets, the entries still to move,
+ *      then the rounds of every target that took entries.
  *
- *  A @c usearch_geospatial_absorb holding it moves the donors still pending and continues the
- *  rounds where a cancel stopped them; @c usearch_geospatial_absorb_plan_finish closes them and
- *  frees it. The plan keeps the donor array it was opened with, which must outlive it, and nulls
- *  each slot it consumes. The index admits no insertion and no save while the plan lives, and each
- *  call names the index and executor the plan was opened with.
+ *  A @c usearch_geospatial_reshard holding it moves what is still pending and continues the rounds
+ *  where a cancel stopped them; @c usearch_geospatial_reshard_plan_finish closes them and frees it.
+ *  Every handle it names admits no insertion and no save while the plan lives, and each call names
+ *  the executor the plan was opened with. Every handle a call or the plan names, and that executor,
+ *  must outlive the call and the plan's finish.
  */
-typedef struct usearch_geospatial_absorb_plan_handle_t* usearch_geospatial_absorb_plan_t;
-
-/**
- *  @brief One split in flight: the partition and moves, then the rounds each receiver runs.
- *
- *  A @c usearch_geospatial_split holding it continues the rounds where a cancel stopped them;
- *  @c usearch_geospatial_split_plan_finish closes them and frees it. The plan keeps the receiver
- *  array it was opened with, which must outlive it. The index and every receiver admit no insertion
- *  and no save while the plan lives; each call names the index and executor it was opened with.
- */
-typedef struct usearch_geospatial_split_plan_handle_t* usearch_geospatial_split_plan_t;
+typedef struct usearch_geospatial_reshard_plan_handle_t* usearch_geospatial_reshard_plan_t;
 
 /**
  *  @brief One observation as devices record it: every field in its natural unit, and NaN wherever
@@ -289,13 +281,13 @@ typedef struct usearch_geospatial_init_ram_t {
 } usearch_geospatial_init_ram_t;
 
 /**
- *  Creates an empty, mutable geospatial index in host memory.
+ *  @brief Creates an empty, mutable geospatial index in host memory.
  *
  *  @par Statuses:
  *  - @c usearch_status_invalid_argument_k A terrain both borrowing @c heights and naming a
- *    @c callback.
- *  - @c usearch_status_unsupported_k A terrain @c path, which no residency reads yet, or a pinned
- *    class the CPU does not admit.
+ *    @c callback, or a @c cpu_class_ceiling no class takes.
+ *  - @c usearch_status_unsupported_k A terrain @c path, which no residency reads yet, or a
+ *    @c cpu_class_ceiling below every compiled class this CPU runs.
  *  - @c usearch_status_config_mismatch_k A terrain whose row or column step is not positive.
  */
 USEARCH_EXPORT void usearch_geospatial_init_ram(usearch_geospatial_init_ram_t* arguments);
@@ -324,13 +316,14 @@ typedef struct usearch_geospatial_init_vram_t {
 } usearch_geospatial_init_vram_t;
 
 /**
- *  Creates an empty, mutable geospatial index in device memory.
+ *  @brief Creates an empty, mutable geospatial index in device memory.
  *
  *  @par Statuses:
  *  - @c usearch_status_invalid_argument_k A terrain both borrowing @c heights and naming a
- *    @c callback.
+ *    @c callback, or a @c gpu_class_ceiling no class takes.
  *  - @c usearch_status_unsupported_k A terrain @c path or @c callback, a @c values_per_key bound,
- *    or devices that do not run the pinned class.
+ *    devices that load no class under @c gpu_class_ceiling, or an Apple GPU, which no geospatial
+ *    kernel serves to the f64 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes, or a terrain whose row or column
  *    step is not positive.
  *  - @c usearch_status_device_k A device past the listing, one this build carries no kernels for,
@@ -378,11 +371,13 @@ typedef struct usearch_geospatial_load_ram_t {
  *  the placed ones open over those domains in turn.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does
- *    not parse, or a terrain both borrowing @c heights and naming a @c callback.
+ *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does not
+ *    parse, a terrain both borrowing @c heights and naming a @c callback, or a @c cpu_class_ceiling
+ *    no class takes.
  *  - @c usearch_status_malformed_k The checkpoint lists no part, or a part, its header, columns or
  *    sums do not parse.
- *  - @c usearch_status_unsupported_k A terrain @c path, or a pinned class the CPU does not admit.
+ *  - @c usearch_status_unsupported_k A terrain @c path, or a @c cpu_class_ceiling below every
+ *    compiled class this CPU runs.
  *  - @c usearch_status_uninitialized_k The executor holds no pool workers.
  *  - @c usearch_status_config_mismatch_k A terrain whose row or column step is not positive, or
  *    the checkpoint's columns differ from the shards' in dtype, shape or key width.
@@ -431,11 +426,12 @@ typedef struct usearch_geospatial_load_ram_buffer_t {
  *  bytes through a mapping, so @c buffer needs no file behind it, and a mapped file no copy.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k An empty @c buffer, or a terrain both borrowing
- *    @c heights and naming a @c callback.
+ *  - @c usearch_status_invalid_argument_k An empty @c buffer, a terrain both borrowing @c heights
+ *    and naming a @c callback, or a @c cpu_class_ceiling no class takes.
  *  - @c usearch_status_malformed_k The manifest lists no part, or a part, its header, columns or
  *    sums do not parse.
- *  - @c usearch_status_unsupported_k A terrain @c path, or a pinned class the CPU does not admit.
+ *  - @c usearch_status_unsupported_k A terrain @c path, or a @c cpu_class_ceiling below every
+ *    compiled class this CPU runs.
  *  - @c usearch_status_uninitialized_k The executor holds no pool workers.
  *  - @c usearch_status_config_mismatch_k A terrain whose row or column step is not positive, or
  *    the checkpoint's columns differ from the shards' in dtype, shape or key width.
@@ -482,12 +478,14 @@ typedef struct usearch_geospatial_load_vram_t {
  *      of @c usearch_geospatial_load_ram.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does
- *    not parse, or a terrain both borrowing @c heights and naming a @c callback.
+ *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does not
+ *    parse, a terrain both borrowing @c heights and naming a @c callback, or a @c gpu_class_ceiling
+ *    no class takes.
  *  - @c usearch_status_malformed_k The checkpoint lists no part, or a part, its header, columns or
  *    sums do not parse.
  *  - @c usearch_status_unsupported_k A terrain @c path or @c callback, a @c values_per_key bound,
- *    or devices that do not run the pinned class.
+ *    devices that load no class under @c gpu_class_ceiling, or an Apple GPU, which no geospatial
+ *    kernel serves to the f64 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes, a terrain whose row or column
  *    step is not positive, the executor driving no stream on some shard's device, or the
  *    checkpoint's columns differing from the shards' in dtype, shape or key width.
@@ -536,12 +534,13 @@ typedef struct usearch_geospatial_load_vram_buffer_t {
  *      reporting and cancelling like @c usearch_geospatial_load_vram.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k An empty @c buffer, or a terrain both borrowing
- *    @c heights and naming a @c callback.
+ *  - @c usearch_status_invalid_argument_k An empty @c buffer, a terrain both borrowing @c heights
+ *    and naming a @c callback, or a @c gpu_class_ceiling no class takes.
  *  - @c usearch_status_malformed_k The manifest lists no part, or a part, its header, columns or
  *    sums do not parse.
  *  - @c usearch_status_unsupported_k A @c buffer in device memory, a terrain @c path or
- *    @c callback, a @c values_per_key bound, or devices that do not run the pinned class.
+ *    @c callback, a @c values_per_key bound, devices that load no class under
+ *    @c gpu_class_ceiling, or an Apple GPU, which no geospatial kernel serves to the f64 contract.
  *  - @c usearch_status_config_mismatch_k Devices of two classes, a terrain whose row or column
  *    step is not positive, the executor driving no stream on some shard's device, or the
  *    checkpoint's columns differing from the shards' in dtype, shape or key width.
@@ -568,17 +567,18 @@ typedef struct usearch_geospatial_view_ram_t {
     usearch_geospatial_terrain_t terrain;
 
     /** The class to dispatch as; a view reads its shards from the checkpoint, so only
-     *  @c usearch_ram_options_t::cpu_class is read. */
+     *  @c usearch_ram_options_t::cpu_class_ceiling is read. */
     usearch_ram_options_t ram;
 } usearch_geospatial_view_ram_t;
 
 /**
- *  Serves a checkpoint in place through a memory mapping, as a read-only index whose mutating
- *  verbs report @c usearch_status_read_only_k.
+ *  @brief Serves a checkpoint in place through a memory mapping, as a read-only index whose
+ *      mutating verbs report @c usearch_status_read_only_k.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does
- *    not parse, or a terrain both borrowing @c heights and naming a @c callback.
+ *  - @c usearch_status_invalid_argument_k An empty @c path, a checkpoint or part path that does not
+ *    parse, a terrain both borrowing @c heights and naming a @c callback, or a @c cpu_class_ceiling
+ *    no class takes.
  *  - @c usearch_status_malformed_k The checkpoint lists no part, or a part or its header does not
  *    parse.
  *  - @c usearch_status_config_mismatch_k A terrain whose row or column step is not positive.
@@ -622,13 +622,14 @@ typedef struct usearch_geospatial_view_nvme_t {
  *  @par Statuses:
  *  - @c usearch_status_device_k @c executor is not an NVMe executor.
  *  - @c usearch_status_invalid_argument_k An empty @c path, @c NULL paths for a nonzero count, a
- *    path that does not parse or names a base off its medium's block, or a terrain both borrowing
- *    @c heights and naming a @c callback.
+ *    path that does not parse or names a base off its medium's block, a terrain both borrowing
+ *    @c heights and naming a @c callback, or a @c cpu_class_ceiling no class takes.
  *  - @c usearch_status_malformed_k The manifest names no part, or a manifest, header or row
  *    directory does not parse.
  *  - @c usearch_status_config_mismatch_k Parts disagreeing with this index's values, keys, node
  *    IDs or metric, or with @c nvme, or a terrain whose row or column step is not positive.
- *  - @c usearch_status_unsupported_k A terrain @c path, or a pinned class the CPU does not admit.
+ *  - @c usearch_status_unsupported_k A terrain @c path, or a @c cpu_class_ceiling below every
+ *    compiled class this CPU runs.
  *  - @c usearch_status_uninitialized_k The executor holds no threads or pool workers.
  *  - @c usearch_status_contended_k Another call holds the executor, or its pool runs another
  *    dispatch.
@@ -806,9 +807,9 @@ typedef struct usearch_geospatial_refine_t {
      *  leaves live; a live one continues its round where it stopped, or starts the next. */
     usearch_geospatial_refine_plan_t* plan;
 
-    /** The @b optional output for the phase this call stopped in, or the closing one; a call
-     *  without a @c plan writes zeros. */
-    usearch_phase_t* phase;
+    /** The @b optional output for where this call stopped, @c usearch_phase_done_k once its round
+     *  ended. */
+    usearch_phase_progress_t* phase;
 } usearch_geospatial_refine_t;
 
 /**
@@ -839,11 +840,11 @@ typedef struct usearch_geospatial_refine_t {
  *  is refused the same way, as is a save.
  *
  *  @par Statuses:
+ *  - @c usearch_status_invalid_argument_k A @c plan without an executor, or a live @c plan opened
+ *    on another index or executor.
  *  - @c usearch_status_read_only_k The handle is an NVMe view.
  *  - @c usearch_status_unsupported_k An AMD or Apple GPU handle, which no basic tower serves.
  *  - @c usearch_status_contended_k An insertion or another refinement holds the handle.
- *  - @c usearch_status_invalid_argument_k A live @c plan opened on another index or executor, or a
- *    @c plan without an executor.
  */
 USEARCH_EXPORT void usearch_geospatial_refine(usearch_geospatial_refine_t* arguments);
 
@@ -1166,13 +1167,24 @@ typedef struct usearch_geospatial_get_t {
  */
 USEARCH_EXPORT void usearch_geospatial_get(usearch_geospatial_get_t* arguments);
 
-/** The arguments of @c usearch_geospatial_absorb. */
-typedef struct usearch_geospatial_absorb_t {
+/** The arguments of @c usearch_geospatial_reshard. Every handle @c sources and @c targets name must
+ *  outlive the call and, with a @c plan, the plan's finish. */
+typedef struct usearch_geospatial_reshard_t {
 
-    /** The handle absorbing the donors. */
-    usearch_geospatial_index_t index;
+    /** Source handles whose entries move, each named once. */
+    size_t sources_count;
 
-    /** The executor each donor's move and the closing refinement fan out over. */
+    /** Array of @c sources_count handles; a source the targets do not name ends empty and live. */
+    usearch_geospatial_index_t const* sources;
+
+    /** Target handles the entries move into, each named once. */
+    size_t targets_count;
+
+    /** Array of @c targets_count handles of the sources' residency, class, scalar, kind and
+     *  geometry, each a source itself or empty. */
+    usearch_geospatial_index_t const* targets;
+
+    /** The executor every move and the closing rounds fan out over. */
     usearch_executor_t executor;
 
     /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
@@ -1180,142 +1192,19 @@ typedef struct usearch_geospatial_absorb_t {
 
     /** Blocking, the default, or deferred. */
     usearch_completion_t completion;
-
-    /** Donor handles to absorb. */
-    size_t count;
-
-    /** Array of @c count handles, each consumed and nulled once its entries are published here. */
-    usearch_geospatial_index_t* donors;
 
     /** The @b optional output for what the call did to the graph, as @c usearch_refine_report_t
      *  counts it; @c NULL skips reporting. */
     usearch_refine_report_t* report;
 
-    /** The @b optional breadth and bytes of the closing refine. */
+    /** The @b optional spending of the closing rounds, as @c usearch_refine_options_t names it. */
     usearch_refine_options_t refine;
 
-    /** The @b optional handler, called with donor entries stitched so far and their total; a cancel
-     *  stops the stitching walks as it stops @c usearch_geospatial_refine, never a move. */
-    usearch_progress_t progress;
-
-    /** The @b optional traversal telemetry; @c NULL skips reporting. */
-    usearch_traversal_stats_t* stats;
-
-    /** The @b optional plan: @c NULL moves and runs to the end, a @c NULL pointee opens one that a
-     *  cancel leaves live, a live one continues where it stopped. */
-    usearch_geospatial_absorb_plan_t* plan;
-
-    /** The @b optional output for the phase this call stopped in, or the closing one; a call
-     *  without a @c plan writes zeros. */
-    usearch_phase_t* phase;
-} usearch_geospatial_absorb_t;
-
-/**
- *  @brief Absorbs every handle in @c donors into @c index, one after another, keeping their graphs
- *      rather than re-inserting their observations, and links each in by walks across.
- *
- *  A consumed donor handle must not be used afterwards, not even for @c usearch_geospatial_free.
- *
- *  Every donor is checked and held before the first one enters, so a refusal consumes none. The
- *  donors then enter one after another, each all-or-nothing: its entries append to @c index with
- *  their edges rebased, publish at once, and the donor is consumed, so at most one donor's entries
- *  are ever held twice. One refinement then walks every entry across the parts the donors appended,
- *  round by round, so a group of donors costs one refinement rather than one per donor. Readers of
- *  @c index may keep searching throughout, since unpublished entries hide behind the watermark,
- *  while nothing may search a donor. Insertions into @c index arriving meanwhile are refused with
- *  @c usearch_status_contended_k. A donor's terrain stays with it: the observations already carry
- *  the ground they were inserted over.
- *
- *  The handler reports and cancels the closing refinement alone, exactly as in
- *  @c usearch_geospatial_refine: a cancel skips the rest of the walks across, still re-links, and
- *  answers @c usearch_status_cancelled_k with every donor consumed. A caller wanting to continue
- *  later passes a @c plan: a cancel then leaves it live, the next call naming it moves any donor
- *  still pending and continues, and @c usearch_geospatial_absorb_plan_finish closes it. A live plan
- *  reads its own donors, never the call's @c count and @c donors.
- *
- *  @par Statuses:
- *  - @c usearch_status_read_only_k @c index is an NVMe view.
- *  - @c usearch_status_unsupported_k @c index on an AMD or Apple GPU, which no basic tower serves.
- *  - @c usearch_status_invalid_argument_k A @c NULL slot in @c donors, or @c NULL @c donors
- *    for a nonzero @c count.
- *  - @c usearch_status_config_mismatch_k A donor of another residency, class or connectivity,
- *    or @c index itself.
- *  - @c usearch_status_contended_k An insertion or refinement in flight on @c index or on a
- *    donor; every donor stays a live handle.
- *  - @c usearch_status_invalid_argument_k A live @c plan opened on another index or executor, or a
- *    @c plan without an executor.
- */
-USEARCH_EXPORT void usearch_geospatial_absorb(usearch_geospatial_absorb_t* arguments);
-
-/** The arguments of @c usearch_geospatial_absorb_plan_finish. */
-typedef struct usearch_geospatial_absorb_plan_finish_t {
-
-    /** The handle the plan was opened on. */
-    usearch_geospatial_index_t index;
-
-    /** The executor the plan was opened with. */
-    usearch_executor_t executor;
-
-    /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
-    usearch_outcome_t* outcome;
-
-    /** Blocking, the default, or deferred. */
-    usearch_completion_t completion;
-
-    /** The plan to close; freed by the call, whatever it answers. */
-    usearch_geospatial_absorb_plan_t plan;
-
-    /** The @b optional output for what the whole plan did to the graph. */
-    usearch_refine_report_t* report;
-} usearch_geospatial_absorb_plan_finish_t;
-
-/**
- *  @brief Closes and frees @c plan whatever the call answers, reopening the index.
- *
- *  Donors still pending stay live handles the caller owns. The round a cancel stopped closes as a
- *  stop at that barrier would, its verdict reading stopped; a plan whose donors have not all moved
- *  runs no round and reports zeros.
- *
- *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k A @c NULL @c plan, or one opened on another index or
- *    executor; the plan is still freed.
- */
-USEARCH_EXPORT void usearch_geospatial_absorb_plan_finish(usearch_geospatial_absorb_plan_finish_t* arguments);
-
-/** The arguments of @c usearch_geospatial_split. */
-typedef struct usearch_geospatial_split_t {
-
-    /** The handle split into the receivers, left empty and live. */
-    usearch_geospatial_index_t index;
-
-    /** The executor the partition, each part's move and the closing refinements fan out over. */
-    usearch_executor_t executor;
-
-    /** Output for the outcome, final once its status leaves @c usearch_status_deferred_k. */
-    usearch_outcome_t* outcome;
-
-    /** Blocking, the default, or deferred. */
-    usearch_completion_t completion;
-
-    /** Receiver handles to split into, at least two. */
-    size_t count;
-
-    /** Array of @c count empty handles of the source's residency, class and connectivity, each
-     *  receiving one part. */
-    usearch_geospatial_index_t const* receivers;
-
-    /** The @b optional output for what the call did to the graph, as @c usearch_refine_report_t
-     *  counts it; @c NULL skips reporting. */
-    usearch_refine_report_t* report;
-
-    /** The @b optional breadth and bytes of the closing refines. */
-    usearch_refine_options_t refine;
-
-    /** Picks the part roots: equal seeds over an unchanged index split equally. */
+    /** Picks the part roots of a cut: equal seeds over an unchanged source cut it equally. */
     uint64_t seed;
 
-    /** The @b optional handler, called with entries the closing refines re-selected; a cancel stops
-     *  them as it stops @c usearch_geospatial_refine, never a move. */
+    /** The @b optional handler, called at every barrier of the closing rounds' phases with that
+     *  phase's units; a cancel stops them as @c usearch_geospatial_refine does, never a move. */
     usearch_progress_t progress;
 
     /** The @b optional traversal telemetry; @c NULL skips reporting. */
@@ -1323,57 +1212,65 @@ typedef struct usearch_geospatial_split_t {
 
     /** The @b optional plan: @c NULL moves and runs to the end, a @c NULL pointee opens one that a
      *  cancel leaves live, a live one continues where it stopped. */
-    usearch_geospatial_split_plan_t* plan;
+    usearch_geospatial_reshard_plan_t* plan;
 
-    /** The @b optional output for the phase this call stopped in, or the closing one; a call
-     *  without a @c plan writes zeros. */
-    usearch_phase_t* phase;
-} usearch_geospatial_split_t;
+    /** The @b optional output for where this call stopped, @c usearch_phase_done_k once its rounds
+     *  ended. */
+    usearch_phase_progress_t* phase;
+} usearch_geospatial_reshard_t;
 
 /**
- *  @brief Splits @c index into the handles in @c receivers, the inverse of
- *      @c usearch_geospatial_absorb: graph-local parts keeping their edges rather than re-inserting
- *      their observations, one part per receiver, and @c index left empty but live.
+ *  @brief Moves the entries of @c sources into @c targets, keeping their links rather than
+ *      re-inserting their observations, then runs a round on every target that took entries.
  *
- *  Every receiver is checked and held before the first part moves, so a refusal moves nothing. The
- *  part roots are drawn from @c seed without a scan, and each part grows breadth-first over the
- *  links from its root, capped at an equal share of the entries, while entries no root reaches
- *  enter the smallest part. Each part then enters its receiver all-or-nothing, its edges rebased,
- *  its edges into other parts dropped, and the entries that lost one placed first; @c index clears
- *  once every part moved. Each receiver closes by re-selecting the entries that lost an edge and
- *  re-linking the islands that leaves, as @c usearch_geospatial_refine does. Insertions into
- *  @c index or a receiver arriving meanwhile are refused with @c usearch_status_contended_k, and
- *  nothing may search either until the call is final. A receiver keeps its own terrain: the
- *  observations already carry the ground they were inserted over.
+ *  Gathering names several sources and one target, itself a source or empty. Each other source
+ *  lands all-or-nothing, its entries appending to the target with their edges rebased, so at most
+ *  one source's entries are ever held twice.
  *
- *  The handler reports and cancels the closing refinements alone, exactly as in
- *  @c usearch_geospatial_refine: a cancel skips the rest of the re-selection, still re-links, and
- *  answers @c usearch_status_cancelled_k with every part moved. A caller wanting to continue later
- *  passes a @c plan: a cancel then leaves it live, the next call naming it continues, and
- *  @c usearch_geospatial_split_plan_finish closes it. A live plan reads its own receivers, never
- *  the call's @c count and @c receivers.
+ *  Cutting names one source and several targets, one graph-local part each. The part roots are
+ *  drawn from @c seed without a scan, each part grows breadth-first over the links from its root,
+ *  capped at an equal share of the entries, and entries no root reaches enter the smallest part.
+ *  Each part enters its target with its edges into other parts dropped and the entries that lost
+ *  one placed first.
+ *
+ *  Gathering then cutting names several sources and several targets, none of them a source: every
+ *  other source gathers into the first as a gather would, with no round, and the first is then
+ *  cut into the targets, every source ending empty and live.
+ *
+ *  No walk links a moved entry in: each target then runs a round, as @c usearch_geospatial_refine
+ *  does, healing what arrived as an island and re-stitching the neighborhoods it shares with the
+ *  entries already there. Every handle is checked and held before the first entry moves, so a
+ *  refusal moves nothing, and every handle stays the caller's: a source the targets do not name
+ *  ends empty and live, and @c usearch_geospatial_free frees it as any other. Readers of a target
+ *  may keep searching throughout, since unpublished entries hide behind the watermark, and
+ *  insertions into any handle named arriving meanwhile are refused with
+ *  @c usearch_status_contended_k.
+ *
+ *  The handler reports and cancels the closing rounds alone, exactly as in
+ *  @c usearch_geospatial_refine, and answers @c usearch_status_cancelled_k with every entry moved.
+ *  A caller wanting to continue later passes a @c plan: a cancel then leaves it live, the next call
+ *  naming it moves what is still pending and continues, and
+ *  @c usearch_geospatial_reshard_plan_finish closes it. A live plan reads its own sources and
+ *  targets, never the call's.
  *
  *  @par Statuses:
- *  - @c usearch_status_read_only_k @c index is a view.
- *  - @c usearch_status_invalid_argument_k Fewer than two receivers, @c NULL @c receivers, or a
- *    @c NULL slot in them.
- *  - @c usearch_status_config_mismatch_k A receiver of another residency, class or
- *    connectivity, one holding entries or another shard count, one named twice, or @c index
- *    itself.
- *  - @c usearch_status_contended_k An insertion or refinement in flight on @c index or on a
- *    receiver; nothing moves.
- *  - @c usearch_status_overflow_k A part passes a receiver shard's ceiling.
- *  - @c usearch_status_unsupported_k @c index on an AMD or Apple GPU, which no basic tower serves.
- *  - @c usearch_status_invalid_argument_k A live @c plan opened on another index or executor, or a
- *    @c plan without an executor.
+ *  - @c usearch_status_invalid_argument_k No sources or no targets, a @c NULL list or slot, a
+ *    handle named twice among the sources or among the targets, a @c plan without an executor, or a
+ *    live @c plan opened with another executor.
+ *  - @c usearch_status_read_only_k A handle is an NVMe view.
+ *  - @c usearch_status_config_mismatch_k A handle of another residency, class, scalar, kind or
+ *    geometry than the first source, a target neither a source nor empty, or a source cut into
+ *    targets that include it.
+ *  - @c usearch_status_unsupported_k One handle as its only source and target, since a handle of
+ *    one shard has nothing to recut, or a handle on an AMD or Apple GPU, which no tower serves.
+ *  - @c usearch_status_contended_k An insertion or refinement in flight on a handle named; nothing
+ *    moves.
+ *  - @c usearch_status_overflow_k A part passes a target shard's ceiling.
  */
-USEARCH_EXPORT void usearch_geospatial_split(usearch_geospatial_split_t* arguments);
+USEARCH_EXPORT void usearch_geospatial_reshard(usearch_geospatial_reshard_t* arguments);
 
-/** The arguments of @c usearch_geospatial_split_plan_finish. */
-typedef struct usearch_geospatial_split_plan_finish_t {
-
-    /** The handle the plan was opened on. */
-    usearch_geospatial_index_t index;
+/** The arguments of @c usearch_geospatial_reshard_plan_finish. */
+typedef struct usearch_geospatial_reshard_plan_finish_t {
 
     /** The executor the plan was opened with. */
     usearch_executor_t executor;
@@ -1385,23 +1282,24 @@ typedef struct usearch_geospatial_split_plan_finish_t {
     usearch_completion_t completion;
 
     /** The plan to close; freed by the call, whatever it answers. */
-    usearch_geospatial_split_plan_t plan;
+    usearch_geospatial_reshard_plan_t plan;
 
     /** The @b optional output for what the whole plan did to the graph. */
     usearch_refine_report_t* report;
-} usearch_geospatial_split_plan_finish_t;
+} usearch_geospatial_reshard_plan_finish_t;
 
 /**
- *  @brief Closes and frees @c plan whatever the call answers, reopening the index and receivers.
+ *  @brief Closes and frees @c plan whatever the call answers, reopening every handle it names.
  *
  *  The rounds a cancel stopped close as a stop at that barrier would, their verdict reading
- *  stopped; a plan whose parts have not all moved runs no round and reports zeros.
+ *  stopped; a plan whose entries have not all moved runs no round and reports zeros, every handle
+ *  holding what it held when the plan stopped.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k A @c NULL @c plan, or one opened on another index or
- *    executor; the plan is still freed.
+ *  - @c usearch_status_invalid_argument_k A @c NULL @c plan, or one opened with another executor;
+ *    the plan is still freed.
  */
-USEARCH_EXPORT void usearch_geospatial_split_plan_finish(usearch_geospatial_split_plan_finish_t* arguments);
+USEARCH_EXPORT void usearch_geospatial_reshard_plan_finish(usearch_geospatial_reshard_plan_finish_t* arguments);
 
 /** The arguments of @c usearch_geospatial_cursor_init. */
 typedef struct usearch_geospatial_cursor_init_t {
@@ -1484,7 +1382,8 @@ typedef struct usearch_geospatial_cursor_next_t {
  *
  *  @par Statuses:
  *  - @c usearch_status_io_k A read from an NVMe view's drives failed.
- *  - @c usearch_status_invalid_argument_k @c index is not the handle the cursor was opened on.
+ *  - @c usearch_status_invalid_argument_k A @c NULL @c cursor, or @c index not the handle the
+ *    cursor was opened on.
  */
 USEARCH_EXPORT void usearch_geospatial_cursor_next(usearch_geospatial_cursor_next_t* arguments);
 

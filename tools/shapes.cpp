@@ -2,7 +2,7 @@
  *  @file tools/shapes.cpp
  *  @author Ash Vardanian
  *  @date November 1, 2026
- *  @brief The shapes verbs: insert, absorb, refine, split, health and search, each over SafeGraphs
+ *  @brief The shapes verbs: insert, refine, reshard, health and search, each over SafeGraphs
  *      checkpoints at any address.
  *
  *  Point clouds come as the shapes benchmark reads them: the points of every cloud end to end, 3
@@ -29,7 +29,7 @@ int modality_insert(shapes_verbs_t, world_t& world, int argc, char const* const*
     std::string_view counts_path, metric_name = "chamfer";
     std::array<flag_t, 2> const flags {{
         {"--counts", "path", "required: points per cloud, an .ibin of 1 column", &counts_path},
-        {"--metric", "name", "defaults to chamfer: chamfer, hausdorff, gromov_wasserstein or wasserstein_procrustes",
+        {"--metric", "name", "defaults to chamfer: chamfer, hausdorff, gromov-wasserstein or wasserstein-procrustes",
          &metric_name},
     }};
     point_clouds_t clouds;
@@ -37,8 +37,8 @@ int modality_insert(shapes_verbs_t, world_t& world, int argc, char const* const*
         world, argc, argv, "usearch shapes insert <points> --counts <path> --save <address> [flags]", flags,
         [&](std::string_view path,
             checkpoint_settings_t const& settings) -> std::optional<checkpoint_entries<shapes_verbs_t>> {
-            usearch_shapes_metric_t const metric = usearch_shapes_metric_from_name(bytes_view(metric_name));
-            if (metric == usearch_shapes_metric_unknown_k) {
+            usearch_shapes_metric_t metric = usearch_shapes_metric_unknown_k;
+            if (usearch_shapes_metric_from_name(bytes_view(metric_name), &metric) != usearch_status_success_k) {
                 fmt::println(stderr, "--metric=\"{}\" names no metric", metric_name);
                 return std::nullopt;
             }
@@ -52,9 +52,9 @@ int modality_insert(shapes_verbs_t, world_t& world, int argc, char const* const*
         });
 }
 
-int modality_split(shapes_verbs_t, world_t& world, int argc, char const* const* argv) {
-    return checkpoint_split<shapes_verbs_t>(world, argc, argv, {},
-                                            [](usearch_shapes_metadata_t const& metadata) { return metadata; });
+int modality_reshard(shapes_verbs_t, world_t& world, int argc, char const* const* argv) {
+    return checkpoint_reshard<shapes_verbs_t>(world, argc, argv, {},
+                                              [](usearch_shapes_metadata_t const& metadata) { return metadata; });
 }
 
 int modality_search(shapes_verbs_t, world_t& world, int argc, char const* const* argv) {

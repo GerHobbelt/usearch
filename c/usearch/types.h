@@ -635,9 +635,9 @@ typedef struct usearch_keys_tape_view_t {
     size_t const* offsets;
 } usearch_keys_tape_view_t;
 
-/** The CPU families USearch ships tuned variants for - dispatch reports its pick in
- *  this vocabulary, and callers may pin one. Each class bundles the compute features,
- *  wait instruction, and atomics its silicon generation guarantees. */
+/** The CPU families USearch ships tuned variants for - dispatch reports its pick in this
+ *  vocabulary, and callers may cap it with a ceiling. Each class bundles the compute features, wait
+ *  instruction, and atomics its silicon generation guarantees. */
 typedef enum usearch_cpu_class_t {
 
     /** No class detected. */
@@ -899,28 +899,72 @@ typedef struct usearch_reachability_t {
     size_t components;
 } usearch_reachability_t;
 
-/** Where a plan stands: its phase, and that phase's own count. */
-typedef struct usearch_phase_t {
+/** The kind of work a plan is doing, shared by refine and reshard in every residency: a reshard's
+ *  moves first, then a round's phases in their order, then the closing write. */
+typedef enum usearch_phase_t {
 
-    /** Static name: "health", "heal", "hubs", "gather" or "restitch" inside a round, "partition" or
-     *  "scatter" while a split moves entries, and "done" once the round ended. */
-    char const* name;
+    /** No plan, or one that has not started. */
+    usearch_phase_none_k = 0,
 
-    /** This phase's position, and how many the round planned. */
-    size_t ordinal;
-    size_t count;
+    /** A reshard copying source entries into their target with their links shifted. */
+    usearch_phase_copy_k,
 
-    /** Units of this phase done and in all, and their name: "entries" or "islands". */
-    size_t completed;
-    size_t total;
-    char const* unit;
+    /** A reshard building graphs over entries that arrived with no links, as NVMe parts do. */
+    usearch_phase_build_k,
+
+    /** A reshard cutting a source into one part per target. */
+    usearch_phase_partition_k,
+
+    /** A reshard moving each part into its target. */
+    usearch_phase_scatter_k,
+
+    /** A round's health check, opening or closing it. */
+    usearch_phase_health_k,
+
+    /** A round linking each island with the root's component. */
+    usearch_phase_heal_k,
+
+    /** A round drawing the hubs its gather streams entries past. */
+    usearch_phase_hubs_k,
+
+    /** A round gathering every entry into a neighborhood. */
+    usearch_phase_gather_k,
+
+    /** A round re-stitching each neighborhood. */
+    usearch_phase_restitch_k,
+
+    /** A plan filing what its moves or rounds produced where it lands: a cut's keys, or NVMe
+     *  parts. */
+    usearch_phase_write_k,
+
+    /** The plan ended its round, and nothing is pending. */
+    usearch_phase_done_k,
 } usearch_phase_t;
+
+/** Where a plan stands: its phase, that phase's position in the plan, and its own count. */
+typedef struct usearch_phase_progress_t {
+
+    /** The kind of work in hand. */
+    usearch_phase_t phase;
+
+    /** This phase's position among the ones the plan runs. */
+    size_t ordinal;
+
+    /** Units of this phase done, entries or islands. */
+    size_t completed;
+
+    /** Units of this phase in all. */
+    size_t total;
+} usearch_phase_progress_t;
 
 /** What a round concluded, so no caller picks a change rate. */
 typedef enum usearch_refine_verdict_t {
 
+    /** No round concluded: a report no round filled yet. */
+    usearch_refine_none_k = 0,
+
     /** The round changed some entry's link set, so another round can help. */
-    usearch_refine_improved_k = 0,
+    usearch_refine_improved_k,
 
     /** The round changed no entry's link set. */
     usearch_refine_converged_k,
@@ -934,8 +978,8 @@ typedef enum usearch_refine_verdict_t {
 
 /**
  *  @brief What one refining call did to the graph, counted alike in every modality and residency:
- *      @c refine, @c absorb, @c reshard and @c split land it, so far when their plan stays live,
- *      and each operation's @c plan_finish lands the whole plan's.
+ *      @c refine and @c reshard land it, so far when their plan stays live, and each operation's
+ *      @c plan_finish lands the whole plan's.
  *
  *  Every one of those verbs ends in rounds, each a health check, a heal, a draw of hubs, a gather
  *  and a restitch, closed by a second health check, and the report counts them. @c changed never
@@ -1020,9 +1064,9 @@ typedef struct usearch_ram_options_t {
      *  domains; zero, or anything past the 32-bit ID space, means 2^32 - 2. */
     size_t shard_capacity;
 
-    /** The class to dispatch as if the CPU were of it, admitting every rung whose features it
-     *  holds; @c usearch_cpu_class_unknown_k derives the CPU's own. */
-    usearch_cpu_class_t cpu_class;
+    /** The newest class dispatch may pick, intersected with what the CPU runs, so a class the CPU
+     *  lacks narrows the pick rather than refusing it; @c usearch_cpu_class_unknown_k sets none. */
+    usearch_cpu_class_t cpu_class_ceiling;
 
     /** Bytes an NVMe view's key table may hold, on the first named domain or the heap without one;
      *  zero sets no ceiling. */
@@ -1043,8 +1087,8 @@ typedef struct usearch_ram_options_t {
  *  fails rather than paging to the host, and the answer is to name more devices.
  *
  *  One index spans one vendor and runs the best class all its devices load, never above
- *  @c gpu_class; devices of two vendors, or with no class in common, refuse. Separate indexes may
- *  sit on different vendors in one process.
+ *  @c gpu_class_ceiling; devices of two vendors, or with no class in common, refuse. Separate
+ *  indexes may sit on different vendors in one process.
  */
 typedef struct usearch_vram_options_t {
 
@@ -1060,9 +1104,9 @@ typedef struct usearch_vram_options_t {
      *  2^32 - 2. */
     size_t shard_capacity;
 
-    /** The class to dispatch as if every named device were of it, admitting only a class the
-     *  devices run; @c usearch_gpu_class_unknown_k derives the devices' own. */
-    usearch_gpu_class_t gpu_class;
+    /** The newest class dispatch may pick, capping the best class every named device loads, so a
+     *  ceiling no named device loads is refused; @c usearch_gpu_class_unknown_k sets none. */
+    usearch_gpu_class_t gpu_class_ceiling;
 } usearch_vram_options_t;
 
 /**
@@ -1093,9 +1137,9 @@ typedef struct usearch_nvme_options_t {
     /** Number of entries in @c paths; zero derives. */
     size_t paths_count;
 
-    /** The class to dispatch as if the CPU were of it, admitting every rung whose features it
-     *  holds; @c usearch_cpu_class_unknown_k derives the CPU's own. */
-    usearch_cpu_class_t cpu_class;
+    /** The newest class dispatch may pick, intersected with what the CPU runs, so a class the CPU
+     *  lacks narrows the pick rather than refusing it; @c usearch_cpu_class_unknown_k sets none. */
+    usearch_cpu_class_t cpu_class_ceiling;
 } usearch_nvme_options_t;
 
 /** Whether a predicate admits one candidate key or passes over it. */
@@ -1158,7 +1202,7 @@ typedef enum usearch_continuation_t {
  *  synchronization of its own - and never after the call it was passed to stores its final status.
  *
  *  Arguments, in order:
- *  - @c completed: units finished so far, never decreasing across one call's reports.
+ *  - @c completed: units finished so far, never decreasing within one phase.
  *  - @c total: units the call finishes unless cancelled.
  *  - @c state: the opaque pointer registered alongside the handler, forwarded verbatim.
  */
@@ -1288,6 +1332,9 @@ typedef struct usearch_executor_for_ram_t {
  *  the default stops at 7/8 of the cores because full occupancy starves the ordered publication
  *  path. A borrowed pool keeps its own threads and its lender's mood, so one machine runs one pool
  *  however many libraries schedule onto it.
+ *
+ *  @par Statuses:
+ *  - @c usearch_status_invalid_argument_k A @c cpu_class_ceiling no class takes.
  */
 USEARCH_EXPORT void usearch_executor_for_ram(usearch_executor_for_ram_t* arguments);
 
@@ -1349,6 +1396,7 @@ typedef struct usearch_executor_for_vram_t {
  *  GPU executor never changes process-wide device flags.
  *
  *  @par Statuses:
+ *  - @c usearch_status_invalid_argument_k A @c gpu_class_ceiling no class takes.
  *  - @c usearch_status_unsupported_k Borrowed @c streams, which are not wired yet.
  *  - @c usearch_status_device_k An ordinal past the listing, or no device named.
  *  - @c usearch_status_config_mismatch_k Devices of more than one vendor.
@@ -1440,8 +1488,8 @@ typedef struct usearch_executor_for_nvme_t {
  *  reads only to the thread that owns it, so deferred calls finish on those threads.
  *
  *  @par Statuses:
- *  - @c usearch_status_invalid_argument_k @c NULL paths for a nonzero count, or an unknown
- *    @c nvme_class.
+ *  - @c usearch_status_invalid_argument_k @c NULL paths for a nonzero count, an unknown
+ *    @c nvme_class, or a @c cpu_class_ceiling no class takes.
  *  - @c usearch_status_config_mismatch_k Kernel paths mixed with transport identifiers, SPDK
  *    pinned over kernel paths or a kernel engine over transport identifiers, or more threads than
  *    an SPDK controller granted I/O queue pairs.
@@ -1608,8 +1656,8 @@ USEARCH_EXPORT usearch_status_t usearch_status_from_name(usearch_bytes_view_t na
 /** The canonical spelling of a scalar kind, as @c usearch_scalar_f32_k spells "f32". */
 USEARCH_EXPORT char const* usearch_scalar_name(usearch_scalar_t scalar);
 
-/** Reads a scalar kind back; @c usearch_scalar_unknown_k when unrecognized. */
-USEARCH_EXPORT usearch_scalar_t usearch_scalar_from_name(usearch_bytes_view_t name);
+/** Reads a scalar kind back into @p scalar, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_scalar_from_name(usearch_bytes_view_t name, usearch_scalar_t* scalar);
 
 /** The canonical spelling of a residency, as @c usearch_residency_ram_k spells "ram". */
 USEARCH_EXPORT char const* usearch_residency_name(usearch_residency_t residency);
@@ -1629,6 +1677,20 @@ USEARCH_EXPORT char const* usearch_mood_name(usearch_mood_t mood);
 /** Reads a mood back into @p mood, or fails with @c usearch_status_invalid_argument_k. */
 USEARCH_EXPORT usearch_status_t usearch_mood_from_name(usearch_bytes_view_t name, usearch_mood_t* mood);
 
+/** The canonical spelling of a refine verdict, as @c usearch_refine_stalled_k spells "stalled". */
+USEARCH_EXPORT char const* usearch_refine_verdict_name(usearch_refine_verdict_t verdict);
+
+/** Reads a refine verdict back into @p verdict, or fails with
+ *  @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_refine_verdict_from_name(usearch_bytes_view_t name,
+                                                                 usearch_refine_verdict_t* verdict);
+
+/** The canonical spelling of a plan's phase, as @c usearch_phase_restitch_k spells "restitch". */
+USEARCH_EXPORT char const* usearch_phase_name(usearch_phase_t phase);
+
+/** Reads a plan's phase back into @p phase, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_phase_from_name(usearch_bytes_view_t name, usearch_phase_t* phase);
+
 /** The canonical spelling of a load path, as @c usearch_load_path_cufile_k spells "cufile". */
 USEARCH_EXPORT char const* usearch_load_path_name(usearch_load_path_t load_path);
 
@@ -1647,8 +1709,9 @@ USEARCH_EXPORT usearch_status_t usearch_gpu_class_from_name(usearch_bytes_view_t
 /** The canonical spelling of an NVMe class, as the I/O engine ladder names its rungs. */
 USEARCH_EXPORT char const* usearch_nvme_class_name(usearch_nvme_class_t nvme_class);
 
-/** Reads an NVMe class back; @c usearch_nvme_class_unknown_k when unrecognized. */
-USEARCH_EXPORT usearch_nvme_class_t usearch_nvme_class_from_name(usearch_bytes_view_t name);
+/** Reads an NVMe class into @p nvme_class, or fails with @c usearch_status_invalid_argument_k. */
+USEARCH_EXPORT usearch_status_t usearch_nvme_class_from_name(usearch_bytes_view_t name,
+                                                             usearch_nvme_class_t* nvme_class);
 
 /**
  *  @brief Reports the version of the library this process linked, which may differ from the
@@ -1661,7 +1724,8 @@ USEARCH_EXPORT usearch_nvme_class_t usearch_nvme_class_from_name(usearch_bytes_v
  */
 USEARCH_EXPORT void usearch_version(int* major, int* minor, int* patch);
 
-/** The version of the library as a static null-terminated string, like "3.0.0". */
+/** The version of the library as a static null-terminated string, a candidate's suffix included,
+ *  like "3.0.0" or "3.0.0-rc.1". */
 USEARCH_EXPORT char const* usearch_version_name(void);
 
 /**

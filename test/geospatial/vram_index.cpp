@@ -317,6 +317,18 @@ static std::size_t check_geospatial_vram_collection(u64_t seed, std::int32_t ord
                    vram_recall, ram_recall);
     failures += expect(vram_recall + 0.05 >= ram_recall);
 
+    // One round on the GPU keeps every entry under the octant rule and concludes a verdict.
+    usearch_refine_report_t report {};
+    usearch_geospatial_refine_t refine {};
+    refine.index = vram_index;
+    refine.executor = executor;
+    refine.outcome = &outcome;
+    refine.report = &report;
+    if (!failures) usearch_geospatial_refine(&refine);
+    failures += expect(!outcome.message);
+    failures += expect(report.verdict == usearch_refine_improved_k || report.verdict == usearch_refine_converged_k);
+    failures += expect(report.neighborhoods != 0 && report.opening.audited == count);
+
     usearch_geospatial_free(vram_index);
     usearch_geospatial_free(ram_index);
     usearch_executor_free(executor);
@@ -445,6 +457,28 @@ std::size_t check_geospatial_vram(settings_t const& settings, gpu_device_t const
                                                         observations_kind_t::cameras_k, 256, 128,
                                                         usearch_geospatial_relation_seen_k, 300, 256, &hills));
     return failures;
+}
+
+#elif USEARCH_ARCH_METAL_
+
+/** The Apple cell: no geospatial kernel serves Apple GPUs to the f64 contract, so placing an index
+ *  on one is refused with @c usearch_status_unsupported_k. */
+std::size_t check_geospatial_vram(settings_t const& settings, gpu_device_t const& device) {
+    if (device.vendor != gpu_vendor_t::apple_k || !settings.filter.selects("geospatial_vram")) return 0;
+    // The C interface names devices by their place in the listing, which `device` belongs to.
+    std::int32_t const devices[] = {static_cast<std::int32_t>(&device - test::gpu_devices().data())};
+    return report("geospatial_vram apple refused", [&] {
+        usearch_outcome_t outcome {};
+        usearch_geospatial_index_t index = nullptr;
+        usearch_geospatial_init_vram_t init {};
+        init.index = &index;
+        init.outcome = &outcome;
+        init.vram = {devices, 1};
+        usearch_geospatial_init_vram(&init);
+        std::size_t const refused = expect(outcome.status == usearch_status_unsupported_k) + expect(!index);
+        usearch_geospatial_free(index);
+        return refused;
+    }());
 }
 
 #else
