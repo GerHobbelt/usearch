@@ -204,7 +204,7 @@ public sealed unsafe class ShapesIndex : IDisposable
     /// <summary>Creates an empty, mutable shapes index in device memory. Calls
     /// <c>usearch_shapes_init_vram</c>.</summary>
     /// <param name="options">The scoring kind, the point quantization and the graph's bounds.</param>
-    /// <param name="devices">CUDA device ordinals to place one shard on apiece; empty derives one.</param>
+    /// <param name="devices">Device ordinals to place one shard on apiece; empty derives one.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
     /// <returns>The new index.</returns>
     public static ShapesIndex InitVram(
@@ -269,7 +269,7 @@ public sealed unsafe class ShapesIndex : IDisposable
     /// <summary>Copies a checkpoint into a new, mutable index in device memory. Calls
     /// <c>usearch_shapes_load_vram</c>.</summary>
     /// <param name="path">The checkpoint to read.</param>
-    /// <param name="devices">Where the parts land; empty derives one free device.</param>
+    /// <param name="devices">Where the parts land; empty takes device zero.</param>
     /// <param name="valuesPerKey">The upper bound on entries sharing one key; zero is unbounded.</param>
     /// <param name="executor">The workers the upload runs on; null uploads on the caller's thread.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
@@ -338,7 +338,7 @@ public sealed unsafe class ShapesIndex : IDisposable
     /// <summary>Copies a checkpoint from a buffer into a new, mutable index in device memory. Calls
     /// <c>usearch_shapes_load_vram_buffer</c>.</summary>
     /// <param name="buffer">The checkpoint's bytes.</param>
-    /// <param name="devices">Where the parts land; empty derives one free device.</param>
+    /// <param name="devices">Where the parts land; empty takes device zero.</param>
     /// <param name="valuesPerKey">The upper bound on entries sharing one key; zero is unbounded.</param>
     /// <param name="executor">The workers the upload runs on; null uploads on the caller's thread.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
@@ -542,7 +542,7 @@ public sealed unsafe class ShapesIndex : IDisposable
     /// <inheritdoc cref="ShapesIndexOn.Search{TScalar}"/>
     public Matches Search<TScalar>(
         TapeView<TScalar> queries, int wanted, Arena arena, ulong expansionFactor = 0,
-        Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
+        KeyPredicate? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
         Progress? progress = null)
         where TScalar : unmanaged =>
         new ShapesIndexOn(this, null).Search<TScalar>(
@@ -691,14 +691,14 @@ public readonly unsafe struct ShapesIndexOn
     /// <param name="wanted">The upper bound on matches per query.</param>
     /// <param name="arena">Where the run lands, rewound by the call.</param>
     /// <param name="expansionFactor">The breadth of the walk; zero derives it.</param>
-    /// <param name="predicate">The per-key admission predicate; null admits every key.</param>
+    /// <param name="predicate">The admission predicate; null admits every key.</param>
     /// <param name="stats">The traversal telemetry to fill, when the caller wants any.</param>
     /// <param name="traversal">A walk, the default, or an exact scan of every entry.</param>
     /// <param name="progress">Hears the call's advance and may cancel it; null runs it unwatched.</param>
     /// <returns>The run, one list per query, readable until the arena's next call.</returns>
     public Matches Search<TScalar>(
         TapeView<TScalar> queries, int wanted, Arena arena, ulong expansionFactor = 0,
-        Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
+        KeyPredicate? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
         Progress? progress = null)
         where TScalar : unmanaged =>
         Calls.Block(new ShapesSearchCall<TScalar>(
@@ -814,7 +814,7 @@ public readonly struct ShapesIndexDeferredOn
     /// <inheritdoc cref="ShapesIndexOn.Search{TScalar}"/>
     public Deferred<Matches> Search<TScalar>(
         TapeView<TScalar> queries, int wanted, Arena arena, ulong expansionFactor = 0,
-        Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
+        KeyPredicate? predicate = null, DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk,
         Progress? progress = null)
         where TScalar : unmanaged =>
         Calls.Defer(new ShapesSearchCall<TScalar>(
@@ -1241,7 +1241,7 @@ internal unsafe struct ShapesHealthCall(CallHandles handles) : ICall<DenseReacha
 /// <summary>A search; see <see cref="ShapesIndexOn.Search{TScalar}"/>.</summary>
 internal unsafe struct ShapesSearchCall<TScalar>(
     CallHandles handles, TapeView<TScalar> queries, int wanted, Arena arena, ulong expansionFactor,
-    Func<Key, bool>? predicate, DenseTraversalStats? stats, Traversal traversal, Progress? progress) : ICall<Matches>
+    KeyPredicate? predicate, DenseTraversalStats? stats, Traversal traversal, Progress? progress) : ICall<Matches>
     where TScalar : unmanaged
 {
     private MemoryHandle _elements;

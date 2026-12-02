@@ -40,6 +40,8 @@ extern fn usearch_mood_name(mood: Mood) [*:0]const u8;
 extern fn usearch_mood_from_name(name: BytesView, mood: *Mood) Status;
 extern fn usearch_phase_name(phase: Phase) [*:0]const u8;
 extern fn usearch_phase_from_name(name: BytesView, phase: *Phase) Status;
+extern fn usearch_nvme_class_name(nvme_class: NVMeClass) [*:0]const u8;
+extern fn usearch_nvme_class_from_name(name: BytesView, nvme_class: *NVMeClass) Status;
 extern fn usearch_load_path_name(load_path: usearch_load_path_t) [*:0]const u8;
 
 extern fn usearch_version_name() [*:0]const u8;
@@ -50,8 +52,6 @@ extern fn usearch_gpu_class_name(gpu_class: usearch_gpu_class_t) [*:0]const u8;
 const usearch_cpu_class_t = c_int;
 /// Mirrors `usearch_gpu_class_t`, whose zero as a ceiling means none.
 const usearch_gpu_class_t = c_int;
-/// Mirrors `usearch_nvme_class_t`, whose zero derives the devices' own class.
-const usearch_nvme_class_t = c_int;
 /// Mirrors `usearch_load_path_t`, whose zero names no load from a path.
 const usearch_load_path_t = c_int;
 extern fn usearch_capabilities_compiled() [*:0]const u8;
@@ -606,7 +606,8 @@ const usearch_ram_options_t = extern struct {
 
 /// The devices a VRAM-resident index places its shards in. Mirrors `usearch_vram_options_t`.
 const usearch_vram_options_t = extern struct {
-    /// CUDA device ordinals to place shards on; null derives one free device.
+    /// Device ordinals to place shards on; null puts an index on device zero and an executor on
+    /// every listed device of the first vendor with a known class.
     devices: ?[*]const i32 = null,
     /// Entries in `devices`; zero derives.
     devices_count: usize = 0,
@@ -705,7 +706,6 @@ const usearch_progress_t = extern struct {
 pub const abi = struct {
     pub const cpu_class_t = usearch_cpu_class_t;
     pub const gpu_class_t = usearch_gpu_class_t;
-    pub const nvme_class_t = usearch_nvme_class_t;
     pub const keys_view_t = usearch_keys_view_t;
     pub const rows_view_t = usearch_rows_view_t;
     pub const matches_view_t = usearch_matches_view_t;
@@ -859,6 +859,35 @@ pub const Mood = enum(c_int) {
     }
 };
 
+/// The I/O engine an NVMe executor submits through, newest first. Mirrors `usearch_nvme_class_t`.
+pub const NVMeClass = enum(c_int) {
+    /// Tries io_uring, then Linux AIO, then blocking reads. The default.
+    unknown = 0,
+    /// `pread` or `ReadFile` on the calling thread.
+    posix = 1,
+    /// Linux AIO over `io_submit` and `io_getevents`, with `O_DIRECT`.
+    linux_aio = 2,
+    /// io_uring reads on files and block devices.
+    linux_uring = 3,
+    /// io_uring NVMe passthrough on namespace character devices, such as `/dev/ng0n1`.
+    linux_uring_passthrough = 4,
+    /// The SPDK user-space driver, over namespaces named by transport identifiers.
+    linux_spdk = 5,
+    /// I/O Rings, on Windows 11 22H2 and newer.
+    windows_ioring = 6,
+
+    /// The canonical spelling, as `.posix` spells "posix". Calls `usearch_nvme_class_name`.
+    pub fn name(self: NVMeClass) [:0]const u8 {
+        return std.mem.span(usearch_nvme_class_name(self));
+    }
+
+    /// Reads a spelling back, or null when none matches. Calls `usearch_nvme_class_from_name`.
+    pub fn fromName(text: []const u8) ?NVMeClass {
+        var nvme_class: NVMeClass = undefined;
+        return if (usearch_nvme_class_from_name(.of(text), &nvme_class) == .success) nvme_class else null;
+    }
+};
+
 const usearch_executor_for_ram_t = extern struct {
     executor: *?*anyopaque,
     outcome: *Outcome,
@@ -881,7 +910,7 @@ const usearch_executor_for_nvme_t = extern struct {
     nvme: usearch_nvme_options_t,
     ram: usearch_ram_options_t = .{},
     threads: usize,
-    nvme_class: usearch_nvme_class_t = 0,
+    nvme_class: NVMeClass = .unknown,
     scratch_limit: usize = 0,
 };
 
@@ -925,10 +954,14 @@ pub const ExecutorForRamConfig = struct {
 
 /// Optional settings of `Executor.forVram`, mirroring `usearch_executor_for_vram_t`.
 pub const ExecutorForVramConfig = struct {
-    /// The devices of the indexes it will drive; empty derives one free device.
+    /// The devices of the indexes it will drive; empty drives every listed device of the first
+    /// vendor with a known class.
     devices: []const i32 = &.{},
-    /// The caller's CUDA streams, one per device in `devices` order, which answer `unsupported`
-    /// until they are wired; null uses the one non-blocking stream per device the executor opens.
+    /// The caller's streams to adopt, one per device in `devices` order, an `id<MTLCommandQueue>`
+    /// on Apple: a CUDA or HIP stream becomes the executor's, which destroys it when freed, and a
+    /// Metal queue is retained, the executor releasing its own reference while the caller keeps
+    /// theirs. A refused call leaves every stream the caller's; null opens one non-blocking stream
+    /// per device.
     streams: ?[]const ?*anyopaque = null,
     /// The ceiling on scratch bytes per device; zero lets scratch grow as geometry asks.
     scratch_limit: usize = 0,
@@ -940,8 +973,14 @@ pub const ExecutorForVramConfig = struct {
 pub const ExecutorForNvmeConfig = struct {
     /// The devices of the indexes it will drive; empty leaves every shard where its manifest points.
     paths: []const BytesView = &.{},
+    /// The newest class the threads dispatch as, intersected with what the machine runs; zero means
+    /// no ceiling.
+    cpu_class_ceiling: usearch_cpu_class_t = 0,
     /// Threads to spawn, one submission ring apiece; zero derives from the devices' queue capabilities.
     threads: usize = 0,
+    /// The I/O engine every ring submits through, opened exactly or refused; `.unknown` tries
+    /// io_uring, then AIO, then blocking reads.
+    nvme_class: NVMeClass = .unknown,
     /// The ceiling on each thread's scratch bytes; zero takes 1 GiB.
     scratch_limit: usize = 0,
     /// Where the call's final outcome, its static message included, is copied; null copies nothing.
@@ -990,17 +1029,21 @@ pub const Executor = struct {
         var arguments: usearch_executor_for_nvme_t = .{
             .executor = &handle,
             .outcome = &outcome,
-            .nvme = .of(config.paths),
+            .nvme = .{
+                .paths = config.paths.ptr,
+                .paths_count = config.paths.len,
+                .cpu_class_ceiling = config.cpu_class_ceiling,
+            },
             .threads = config.threads,
+            .nvme_class = config.nvme_class,
             .scratch_limit = config.scratch_limit,
         };
         usearch_executor_for_nvme(&arguments);
         return adopt(handle, outcome, config.diagnostics);
     }
 
-    /// Opens one non-blocking stream on every named device, created and destroyed with the
-    /// executor, all driven by whichever host thread submits; caller `streams` answer
-    /// `unsupported` until they are wired.
+    /// Opens or adopts one stream on every named device, all driven by whichever host thread
+    /// submits.
     /// Calls `usearch_executor_for_vram`.
     pub fn forVram(config: ExecutorForVramConfig) Error!Executor {
         // C reads one stream per device and has no count of its own to check them against.

@@ -470,6 +470,64 @@ public struct QueryMatches: RandomAccessCollection {
     }
 }
 
+// MARK: - Predicates
+
+/// Whether a predicate admits one candidate key or passes over it.
+public struct Admission: Hashable, Sendable {
+    /// The engine's own value.
+    let raw: usearch_admission_t
+
+    /// Skip the key; the walk still routes through it.
+    public static let reject = Admission(raw: usearch_reject_k)
+    /// Report the key among the matches.
+    public static let admit = Admission(raw: usearch_admit_k)
+
+    init(raw: usearch_admission_t) { self.raw = raw }
+}
+
+/// How costly one predicate call is, which decides how many keys each call carries.
+public struct PredicateCost: Hashable, Sendable {
+    /// The engine's own value.
+    let raw: usearch_predicate_cost_t
+
+    /// Asked as candidates arrive, a few keys a call, with nothing buffered.
+    public static let cheap = PredicateCost(raw: usearch_predicate_cost_cheap_k)
+    /// Asked once per traversal round or scan run about every candidate it gathered, for handlers
+    /// that pay per call, such as a lookup in an external database.
+    public static let expensive = PredicateCost(raw: usearch_predicate_cost_expensive_k)
+
+    init(raw: usearch_predicate_cost_t) { self.raw = raw }
+}
+
+/// Which candidate keys a search may report. Non-matching entries still route the traversal, so
+/// recall does not collapse at low selectivity.
+///
+/// The handler runs on the executor's threads together, so it must be safe for concurrent use.
+public struct Predicate: Sendable {
+    /// The handler, in the shape its trampoline reads.
+    enum Body: Sendable {
+        case each(@Sendable (Key) -> Bool)
+        case batch(@Sendable (UnsafeBufferPointer<Key>, UnsafeMutableBufferPointer<Admission>) -> Void)
+    }
+
+    let body: Body
+    let cost: PredicateCost
+
+    /// Answers one key at a time, asked as candidates are scored.
+    public static func each(_ admits: @escaping @Sendable (Key) -> Bool) -> Predicate {
+        Predicate(body: .each(admits), cost: .cheap)
+    }
+
+    /// Answers a batch at a time, every admission starting as `.reject`, asked once per round
+    /// unless told it is `.cheap`. Both buffers live only until it returns.
+    public static func batch(
+        cost: PredicateCost = .expensive,
+        _ admits: @escaping @Sendable (UnsafeBufferPointer<Key>, UnsafeMutableBufferPointer<Admission>) -> Void
+    ) -> Predicate {
+        Predicate(body: .batch(admits), cost: cost)
+    }
+}
+
 // MARK: - Progress
 
 /// Whether the operation a progress handler is watching continues or unwinds.
@@ -868,6 +926,57 @@ public struct GPUClass: Hashable, Sendable, CustomStringConvertible {
     init(raw: usearch_gpu_class_t) { self.raw = raw }
 }
 
+/// An I/O engine an NVMe executor submits through, newest first; one pinned there tries it and
+/// degrades down the ladder the media admit.
+public struct NVMeClass: Hashable, Sendable, CustomStringConvertible {
+    /// The engine's own value.
+    let raw: usearch_nvme_class_t
+
+    /// `pread` or `ReadFile` on the calling thread.
+    public static let posix = NVMeClass(raw: usearch_nvme_class_posix_k)
+    /// Linux AIO over `io_submit` and `io_getevents`, with `O_DIRECT`.
+    public static let linuxAIO = NVMeClass(raw: usearch_nvme_class_linux_aio_k)
+    /// io_uring reads on files and block devices.
+    public static let linuxUring = NVMeClass(raw: usearch_nvme_class_linux_uring_k)
+    /// io_uring NVMe passthrough on namespace character devices, such as `/dev/ng0n1`.
+    public static let linuxUringPassthrough = NVMeClass(raw: usearch_nvme_class_linux_uring_passthrough_k)
+    /// The SPDK user-space driver, over namespaces named by transport identifiers.
+    public static let linuxSPDK = NVMeClass(raw: usearch_nvme_class_linux_spdk_k)
+    /// I/O Rings, on Windows 11 22H2 and newer.
+    public static let windowsIORing = NVMeClass(raw: usearch_nvme_class_windows_ioring_k)
+
+    /// The class as the library spells it.
+    public var description: String { String(cString: usearch_nvme_class_name(raw)) }
+
+    /// Reads a spelling back, and nil for one no class holds.
+    public init?(name: String) {
+        guard let raw = parsed(name, usearch_nvme_class_from_name, usearch_nvme_class_unknown_k),
+            raw != usearch_nvme_class_unknown_k
+        else { return nil }
+        self.raw = raw
+    }
+
+    init(raw: usearch_nvme_class_t) { self.raw = raw }
+}
+
+/// How a load from a path read the parts onto the devices, as a description reports it.
+public struct LoadPath: Hashable, Sendable, CustomStringConvertible {
+    /// The engine's own value.
+    let raw: usearch_load_path_t
+
+    /// Never loaded from a path, or an index on RAM or NVMe.
+    public static let none = LoadPath(raw: usearch_load_path_none_k)
+    /// Through host memory, since some part's file took no cuFile registration.
+    public static let hostCopy = LoadPath(raw: usearch_load_path_host_copy_k)
+    /// Every part straight onto the device through cuFile.
+    public static let cufile = LoadPath(raw: usearch_load_path_cufile_k)
+
+    /// The load path as the library spells it.
+    public var description: String { String(cString: usearch_load_path_name(raw)) }
+
+    init(raw: usearch_load_path_t) { self.raw = raw }
+}
+
 // MARK: - Executors
 
 /// Where an executor computes, and with it where the arenas it makes keep their memory.
@@ -995,11 +1104,14 @@ public final class Executor: @unchecked Sendable {
     /// Creates an executor of host threads for NVMe-resident indexes, one submission ring apiece,
     /// across the compute domains local to the devices `paths` names.
     ///
-    /// Zero `threads` derives from those devices' queue capabilities.
+    /// Zero `threads` derives from those devices' queue capabilities. Every ring submits through
+    /// `nvmeClass`, opened exactly or refused, while nil tries io_uring, then AIO, then blocking
+    /// reads.
     public static func forNvme(
         paths: [String] = [],
         cpuClassCeiling: CPUClass? = nil,
-        threads: Int = 0
+        threads: Int = 0,
+        nvmeClass: NVMeClass? = nil
     ) throws(USearchError) -> Executor {
         let callState = CallState()
         let executor = callState.slots(usearch_executor_t?.none)
@@ -1010,7 +1122,7 @@ public final class Executor: @unchecked Sendable {
                 nvme: nvme,
                 ram: usearch_ram_options_t(),
                 threads: threads,
-                nvme_class: usearch_nvme_class_unknown_k,
+                nvme_class: nvmeClass?.raw ?? usearch_nvme_class_unknown_k,
                 scratch_limit: 0
             )
             usearch_executor_for_nvme(&arguments)
@@ -1019,14 +1131,16 @@ public final class Executor: @unchecked Sendable {
         return Executor(raw: try created(executor))
     }
 
-    /// Opens one non-blocking stream on every named device, created and destroyed with the
-    /// executor, all of them driven by the one host thread that calls the verbs - which is why this
-    /// factory takes no thread count.
+    /// Opens or adopts one stream on every named device, all of them driven by the one host thread
+    /// that calls the verbs - which is why this factory takes no thread count.
     ///
-    /// `streams` is declared for the caller's CUDA streams, one per device in `devices` order,
-    /// which answer `unsupported`, since the executor drives only its own; nil uses the executor's
-    /// own. A zero `scratchLimit` lets per-device scratch grow as geometry asks. A
-    /// `gpuClassCeiling` no named device loads is refused with `unsupported`; nil means no ceiling.
+    /// `streams` adopts the caller's streams, one per device in `devices` order, an
+    /// `id<MTLCommandQueue>` on Apple: a CUDA or HIP stream becomes the executor's, which destroys
+    /// it when freed, and a Metal queue is retained, the executor releasing its own reference while
+    /// the caller keeps theirs. A refused call leaves every stream the caller's, and nil opens one
+    /// non-blocking stream per device, destroyed with the executor. A zero `scratchLimit` lets
+    /// per-device scratch grow as geometry asks. A `gpuClassCeiling` no named device loads is
+    /// refused with `unsupported`; nil means no ceiling.
     public static func forVram(
         devices: [Int32] = [],
         gpuClassCeiling: GPUClass? = nil,
@@ -1159,7 +1273,10 @@ struct ArenaWrite {
     func read<Value, Failure: Swift.Error>(_ body: () throws(Failure) -> Value) throws(Failure) -> Value {
         precondition(usearch_arena_export_open(arena.raw) == usearch_status_success_k, "a call holds the arena")
         defer { usearch_arena_export_close(arena.raw) }
-        precondition(usearch_arena_generation(arena.raw) == generation, "the arena was rewound since this view was written")
+        precondition(
+            usearch_arena_generation(arena.raw) == generation,
+            "the arena was rewound since this view was written"
+        )
         precondition(arena.hostAccess == .readable, hostRefusal)
         return try body()
     }
@@ -1193,7 +1310,11 @@ public struct ArenaDescription: Sendable {
 
     /// A description built by hand, as a test of a host read uses.
     public init(
-        residency: Residency, device: Int32?, vendor: GpuVendor, vendorOrdinal: Int32?, hostAccess: HostAccess
+        residency: Residency,
+        device: Int32?,
+        vendor: GpuVendor,
+        vendorOrdinal: Int32?,
+        hostAccess: HostAccess
     ) {
         self.residency = residency
         self.device = device

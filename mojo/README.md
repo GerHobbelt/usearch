@@ -18,9 +18,12 @@ usearch_mojo = { git = "https://github.com/unum-cloud/USearch", subdirectory = "
 ```
 
 From a checkout, `pixi run test` builds the engine through the tree's own CMake and runs `mojo/test.mojo` against it.
+Building the engine needs a C++23 compiler: GCC 15, Clang 22 with libstdc++ 15 or libc++ 22, or Xcode 26, and CMake 4.3.
 On Linux the environment pins a glibc 2.34 sysroot, which the MAX runtime `mojo build` links against needs.
 
 ## Quickstart
+
+Open the library, build an angular `bf16` index in RAM, insert two vectors, and search for the first of them on an executor:
 
 ```mojo
 from usearch import Arena, DenseIndex, DenseMetric, DenseOptions, Executor, Key, Library, RowsView, ScalarKind
@@ -106,8 +109,11 @@ There is a constructor per C one, each taking every argument its own hardware ha
 var threads = Executor.for_ram(library, RamOptions.on(domains), threads=8)  # zero takes 7/8 of the cores
 var streams = Executor.for_vram(library, VramOptions.on(devices))             # one host thread, a stream per device
 var rings = Executor.for_nvme(library, threads=4)                             # one submission ring per thread
+var uring = Executor.for_nvme(library, threads=4, nvme_class=NVMeClass.LINUX_URING)  # io_uring or refused
 threads.drain(Mood.SPINNING)                                                # waits out the holding call, then keeps spinning
 ```
+
+`for_nvme` takes an `NVMeClass` to submit through, opened exactly or refused, while `NVMeClass.UNKNOWN` tries io_uring, then AIO, then blocking reads, and its `NvmeOptions` carry the `cpu_class_ceiling` its threads dispatch under.
 
 One call holds an executor at a time, while index handles stay freely concurrent, so threads that genuinely overlap take one executor apiece.
 A second call finding the executor held finishes at once with `Status.CONTENDED`, and nothing queues.
@@ -431,6 +437,8 @@ With `head_count=8`, row `t * 8 + h` of the queries is head `h` of token `t`, an
 A `carry` of one `DenseSoftmaxState` per query row, which you own, folds this branch into another over the same queries, such as a recent window kept out of the index; a shorter one is refused, since the C structure holds no count for it.
 
 ### Introspection
+
+Describe an index's size, memory and dispatched class, count a key, audit how much of the graph a search reaches, and print the library's version and kernels:
 
 ```mojo
 var description = index.describe()

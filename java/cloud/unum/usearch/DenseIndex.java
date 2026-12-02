@@ -22,7 +22,9 @@ import java.util.function.ToLongFunction;
 import org.jspecify.annotations.Nullable;
 
 import cloud.unum.usearch.DenseCalls.Request;
+import cloud.unum.usearch.Types.Admitter;
 import cloud.unum.usearch.Types.Arena;
+import cloud.unum.usearch.Types.BatchPredicate;
 import cloud.unum.usearch.Types.CPUClass;
 import cloud.unum.usearch.Types.Call;
 import cloud.unum.usearch.Types.Deferred;
@@ -33,6 +35,7 @@ import cloud.unum.usearch.Types.Key;
 import cloud.unum.usearch.Types.Matches;
 import cloud.unum.usearch.Types.Monolith;
 import cloud.unum.usearch.Types.PhaseProgress;
+import cloud.unum.usearch.Types.PredicateCost;
 import cloud.unum.usearch.Types.Progress;
 import cloud.unum.usearch.Types.RowsView;
 import cloud.unum.usearch.Types.Scalar;
@@ -739,7 +742,7 @@ public final class DenseIndex implements AutoCloseable {
             return this;
         }
 
-        /** CUDA ordinals of a VRAM placement, one shard per device at least. */
+        /** Device ordinals of a VRAM placement, one shard per device at least. */
         public DenseReshardConfig devices(int[] devices) {
             this.devices = devices;
             return this;
@@ -870,7 +873,7 @@ public final class DenseIndex implements AutoCloseable {
         Traversal traversal = Traversal.WALK;
 
         @Nullable
-        Predicate<Key> predicate;
+        Admitter predicate;
 
         @Nullable
         Progress progress;
@@ -903,7 +906,18 @@ public final class DenseIndex implements AutoCloseable {
          * must not throw, as an exception escaping it terminates the process.
          */
         public DenseSearchConfig predicate(Predicate<Key> predicate) {
-            this.predicate = predicate;
+            this.predicate = Admitter.of(predicate);
+            return this;
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time once per round. */
+        public DenseSearchConfig predicate(BatchPredicate predicate) {
+            return predicate(predicate, PredicateCost.EXPENSIVE);
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time as {@code cost} decides. */
+        public DenseSearchConfig predicate(BatchPredicate predicate, PredicateCost cost) {
+            this.predicate = Admitter.of(predicate, cost);
             return this;
         }
 
@@ -930,7 +944,7 @@ public final class DenseIndex implements AutoCloseable {
         long expansionFactor;
 
         @Nullable
-        Predicate<Key> predicate;
+        Admitter predicate;
 
         @Nullable
         Progress progress;
@@ -957,7 +971,18 @@ public final class DenseIndex implements AutoCloseable {
          * must not throw, as an exception escaping it terminates the process.
          */
         public DenseMaxsimConfig predicate(Predicate<Key> predicate) {
-            this.predicate = predicate;
+            this.predicate = Admitter.of(predicate);
+            return this;
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time once per round. */
+        public DenseMaxsimConfig predicate(BatchPredicate predicate) {
+            return predicate(predicate, PredicateCost.EXPENSIVE);
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time as {@code cost} decides. */
+        public DenseMaxsimConfig predicate(BatchPredicate predicate, PredicateCost cost) {
+            this.predicate = Admitter.of(predicate, cost);
             return this;
         }
 
@@ -984,7 +1009,7 @@ public final class DenseIndex implements AutoCloseable {
         long expansionFactor;
 
         @Nullable
-        Predicate<Key> predicate;
+        Admitter predicate;
 
         @Nullable
         Progress progress;
@@ -1012,7 +1037,18 @@ public final class DenseIndex implements AutoCloseable {
          * must not throw, as an exception escaping it terminates the process.
          */
         public DenseMultiplyConfig predicate(Predicate<Key> predicate) {
-            this.predicate = predicate;
+            this.predicate = Admitter.of(predicate);
+            return this;
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time once per round. */
+        public DenseMultiplyConfig predicate(BatchPredicate predicate) {
+            return predicate(predicate, PredicateCost.EXPENSIVE);
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time as {@code cost} decides. */
+        public DenseMultiplyConfig predicate(BatchPredicate predicate, PredicateCost cost) {
+            this.predicate = Admitter.of(predicate, cost);
             return this;
         }
 
@@ -1042,7 +1078,7 @@ public final class DenseIndex implements AutoCloseable {
         float scoreScale;
 
         @Nullable
-        Predicate<Key> predicate;
+        Admitter predicate;
 
         @Nullable
         Progress progress;
@@ -1092,7 +1128,18 @@ public final class DenseIndex implements AutoCloseable {
          * must not throw, as an exception escaping it terminates the process.
          */
         public DenseAttendConfig predicate(Predicate<Key> predicate) {
-            this.predicate = predicate;
+            this.predicate = Admitter.of(predicate);
+            return this;
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time once per round. */
+        public DenseAttendConfig predicate(BatchPredicate predicate) {
+            return predicate(predicate, PredicateCost.EXPENSIVE);
+        }
+
+        /** Which candidate keys the walk may report, asked a batch at a time as {@code cost} decides. */
+        public DenseAttendConfig predicate(BatchPredicate predicate, PredicateCost cost) {
+            this.predicate = Admitter.of(predicate, cost);
             return this;
         }
 
@@ -2491,7 +2538,7 @@ public final class DenseIndex implements AutoCloseable {
      * Creates an empty, mutable index in device memory, one shard per device named. Calls
      * {@code usearch_dense_init_vram}.
      *
-     * @param devices CUDA device ordinals to place shards on; an empty list derives one free device.
+     * @param devices Device ordinals to place shards on; an empty list takes device zero.
      * @throws USearchException UNKNOWN_KIND on a metric this build cannot name, and DEVICE when no
      *     device answers.
      */
@@ -2561,7 +2608,7 @@ public final class DenseIndex implements AutoCloseable {
      *
      * @param executor the executor the upload runs on, or {@code null} for each device's default
      *     stream.
-     * @param devices CUDA device ordinals to place the parts on; an empty list derives one free device.
+     * @param devices Device ordinals to place the parts on; an empty list takes device zero.
      * @param gpuClassCeiling the newest class dispatch may pick, capped below the best class every
      *     named device loads; a ceiling no named device loads is refused as UNSUPPORTED; {@code
      *     null} means no ceiling.
@@ -2619,8 +2666,8 @@ public final class DenseIndex implements AutoCloseable {
     }
 
     /**
-     * Uploads a monolith from a buffer into a new index in device memory on the default stream of one
-     * free device, with no bound on entries per key.
+     * Uploads a monolith from a buffer into a new index in device memory on the default stream of device
+     * zero, with no bound on entries per key.
      *
      * @throws USearchException the statuses
      *     {@link #loadVramBuffer(MemorySegment, Executor, int[], GPUClass, long, Progress)} names.

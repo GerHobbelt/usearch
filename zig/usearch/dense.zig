@@ -346,7 +346,7 @@ pub const DenseLoadRamConfig = struct {
 pub const DenseLoadVramConfig = struct {
     /// The executor the upload runs on; null runs on the calling thread and the default stream.
     executor: ?Executor = null,
-    /// The devices to place the parts on; empty derives one free device.
+    /// The devices to place the parts on; empty takes device zero.
     devices: []const i32 = &.{},
     /// Upper bound on entries sharing one key, which no checkpoint records; zero is unbounded.
     values_per_key: usize = 0,
@@ -470,7 +470,7 @@ pub const DenseSearchConfig = struct {
 pub const DenseReshardConfig = struct {
     /// NUMA node IDs of a RAM placement recut in place.
     memory_domains: ?[]const i32 = null,
-    /// CUDA ordinals of a VRAM placement recut in place.
+    /// Device ordinals of a VRAM placement recut in place.
     devices: ?[]const i32 = null,
     /// Drives of an NVMe placement recut in place.
     paths: ?[]const BytesView = null,
@@ -1088,7 +1088,7 @@ pub const DenseIndex = extern struct {
     }
 
     /// Creates an empty, mutable index in device memory, one shard per device and never a replica;
-    /// empty derives one free device. Calls `usearch_dense_init_vram`.
+    /// empty takes device zero. Calls `usearch_dense_init_vram`.
     pub fn initVram(options: DenseOptions, devices: []const i32) Error!DenseIndex {
         var handle: ?*anyopaque = null;
         var outcome: Outcome = .{};
@@ -2422,6 +2422,9 @@ test "a batch crosses the ABI and comes back as views over the arena it lands in
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, checkpoint) catch {};
     var drives = try Executor.forNvme(.{ .threads = 1 });
     defer drives.deinit();
+    var blocking = try Executor.forNvme(.{ .threads = 1, .nvme_class = .posix });
+    blocking.deinit();
+    try std.testing.expectError(Error.InvalidArgument, Executor.forNvme(.{ .cpu_class_ceiling = 11 }));
     var keyed = try DenseIndex.viewNvme(checkpoint, .{ .executor = drives, .key_table_domains = &.{} });
     defer keyed.deinit();
     try std.testing.expectEqual(@as(usize, 1), try keyed.on(drives).count(keys[0]));

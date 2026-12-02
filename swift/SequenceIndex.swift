@@ -164,6 +164,8 @@ public struct SequenceIndexDescription: Sendable {
     }
     /// The live shards, each a graph of its own.
     public var shardsCount: Int { raw.shards_count }
+    /// How the last load from a path read the parts onto the devices.
+    public var loadPath: LoadPath { LoadPath(raw: raw.load_path) }
 }
 
 /// The entries one key holds, and the extent of their bytes.
@@ -268,7 +270,7 @@ public final class SequenceIndex: @unchecked Sendable {
         return try adopted(index, callState)
     }
 
-    /// Initializes an empty, mutable index in device memory; an empty list derives one free device.
+    /// Initializes an empty, mutable index in device memory; an empty list takes device zero.
     public static func initVram(
         _ options: SequenceOptions = SequenceOptions(),
         devices: [Int32] = []

@@ -321,7 +321,7 @@ public sealed unsafe class GeospatialIndex : IDisposable
     /// <summary>Creates an empty, mutable geospatial index in device memory. Calls
     /// <c>usearch_geospatial_init_vram</c>.</summary>
     /// <param name="options">The terrain and the graph's bounds.</param>
-    /// <param name="devices">CUDA device ordinals to place one shard on apiece; empty derives one.</param>
+    /// <param name="devices">Device ordinals to place one shard on apiece; empty derives one.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
     /// <returns>The new index.</returns>
     public static GeospatialIndex InitVram(
@@ -388,7 +388,7 @@ public sealed unsafe class GeospatialIndex : IDisposable
     /// <c>usearch_geospatial_load_vram</c>.</summary>
     /// <param name="path">The checkpoint to read.</param>
     /// <param name="terrain">The terrain lines of sight are tested over, which no checkpoint holds.</param>
-    /// <param name="devices">Where the parts land; empty derives one free device.</param>
+    /// <param name="devices">Where the parts land; empty takes device zero.</param>
     /// <param name="valuesPerKey">The upper bound on entries sharing one key; zero is unbounded.</param>
     /// <param name="executor">The workers the upload runs on; null uploads on the caller's thread.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
@@ -459,7 +459,7 @@ public sealed unsafe class GeospatialIndex : IDisposable
     /// <c>usearch_geospatial_load_vram_buffer</c>.</summary>
     /// <param name="buffer">The checkpoint's bytes.</param>
     /// <param name="terrain">The terrain lines of sight are tested over, which no checkpoint holds.</param>
-    /// <param name="devices">Where the parts land; empty derives one free device.</param>
+    /// <param name="devices">Where the parts land; empty takes device zero.</param>
     /// <param name="valuesPerKey">The upper bound on entries sharing one key; zero is unbounded.</param>
     /// <param name="executor">The workers the upload runs on; null uploads on the caller's thread.</param>
     /// <param name="gpuClassCeiling">The newest class dispatch may pick; null means no ceiling.</param>
@@ -668,7 +668,7 @@ public sealed unsafe class GeospatialIndex : IDisposable
     public Matches Search(
         ReadOnlyMemory<GeospatialObservation> queries, int wanted, Arena arena,
         GeospatialRelation relation = GeospatialRelation.Near, GeospatialTolerance tolerance = default,
-        ulong expansionFactor = 0, Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null,
+        ulong expansionFactor = 0, KeyPredicate? predicate = null, DenseTraversalStats? stats = null,
         Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         new GeospatialIndexOn(this, null).Search(
             queries, wanted, arena, relation, tolerance, expansionFactor, predicate, stats, traversal, progress);
@@ -676,7 +676,7 @@ public sealed unsafe class GeospatialIndex : IDisposable
     /// <inheritdoc cref="GeospatialIndexOn.Within"/>
     public DenseProducts Within(
         ReadOnlyMemory<GeospatialObservation> queries, Arena arena, GeospatialTolerance tolerance,
-        GeospatialRelation relation = GeospatialRelation.Near, Func<Key, bool>? predicate = null,
+        GeospatialRelation relation = GeospatialRelation.Near, KeyPredicate? predicate = null,
         DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         new GeospatialIndexOn(this, null).Within(
             queries, arena, tolerance, relation, predicate, stats, traversal, progress);
@@ -821,7 +821,7 @@ public readonly unsafe struct GeospatialIndexOn
     /// <param name="relation">Which entries a query admits.</param>
     /// <param name="tolerance">The radius and time widening; a zero radius ranks by distance alone.</param>
     /// <param name="expansionFactor">The breadth of the walk; zero derives it.</param>
-    /// <param name="predicate">The per-key admission predicate; null admits every key.</param>
+    /// <param name="predicate">The admission predicate; null admits every key.</param>
     /// <param name="stats">The traversal telemetry to fill, when the caller wants any.</param>
     /// <param name="traversal">A walk, the default, or an exact scan of every entry.</param>
     /// <param name="progress">Hears the call's advance and may cancel it; null runs it unwatched.</param>
@@ -829,7 +829,7 @@ public readonly unsafe struct GeospatialIndexOn
     public Matches Search(
         ReadOnlyMemory<GeospatialObservation> queries, int wanted, Arena arena,
         GeospatialRelation relation = GeospatialRelation.Near, GeospatialTolerance tolerance = default,
-        ulong expansionFactor = 0, Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null,
+        ulong expansionFactor = 0, KeyPredicate? predicate = null, DenseTraversalStats? stats = null,
         Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         Calls.Block(new GeospatialSearchCall(
             this.Handles, queries, wanted, arena, relation, tolerance, expansionFactor, predicate, stats, traversal,
@@ -842,14 +842,14 @@ public readonly unsafe struct GeospatialIndexOn
     /// <param name="arena">Where the run lands, rewound by the call.</param>
     /// <param name="tolerance">The radius, which must be positive, and the time widening.</param>
     /// <param name="relation">Which entries a query admits.</param>
-    /// <param name="predicate">The per-key admission predicate; null admits every key.</param>
+    /// <param name="predicate">The admission predicate; null admits every key.</param>
     /// <param name="stats">The traversal telemetry to fill, when the caller wants any.</param>
     /// <param name="traversal">A complete walk, the default, or an exact scan of every entry.</param>
     /// <param name="progress">Hears the call's advance and may cancel it; null runs it unwatched.</param>
     /// <returns>The keys and chord metres of every query, readable until the arena's next call.</returns>
     public DenseProducts Within(
         ReadOnlyMemory<GeospatialObservation> queries, Arena arena, GeospatialTolerance tolerance,
-        GeospatialRelation relation = GeospatialRelation.Near, Func<Key, bool>? predicate = null,
+        GeospatialRelation relation = GeospatialRelation.Near, KeyPredicate? predicate = null,
         DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         Calls.Block(new GeospatialWithinCall(
             this.Handles, queries, arena, relation, tolerance, predicate, stats, traversal, progress)).Result;
@@ -964,7 +964,7 @@ public readonly struct GeospatialIndexDeferredOn
     public Deferred<Matches> Search(
         ReadOnlyMemory<GeospatialObservation> queries, int wanted, Arena arena,
         GeospatialRelation relation = GeospatialRelation.Near, GeospatialTolerance tolerance = default,
-        ulong expansionFactor = 0, Func<Key, bool>? predicate = null, DenseTraversalStats? stats = null,
+        ulong expansionFactor = 0, KeyPredicate? predicate = null, DenseTraversalStats? stats = null,
         Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         Calls.Defer(new GeospatialSearchCall(
             this.Handles, queries, wanted, arena, relation, tolerance, expansionFactor, predicate, stats, traversal,
@@ -973,7 +973,7 @@ public readonly struct GeospatialIndexDeferredOn
     /// <inheritdoc cref="GeospatialIndexOn.Within"/>
     public Deferred<DenseProducts> Within(
         ReadOnlyMemory<GeospatialObservation> queries, Arena arena, GeospatialTolerance tolerance,
-        GeospatialRelation relation = GeospatialRelation.Near, Func<Key, bool>? predicate = null,
+        GeospatialRelation relation = GeospatialRelation.Near, KeyPredicate? predicate = null,
         DenseTraversalStats? stats = null, Traversal traversal = Traversal.Walk, Progress? progress = null) =>
         Calls.Defer(new GeospatialWithinCall(
             this.Handles, queries, arena, relation, tolerance, predicate, stats, traversal, progress));
@@ -1306,7 +1306,7 @@ internal unsafe struct GeospatialInsertCall(
 /// <summary>A ranked search; see <see cref="GeospatialIndexOn.Search"/>.</summary>
 internal unsafe struct GeospatialSearchCall(
     CallHandles handles, ReadOnlyMemory<GeospatialObservation> queries, int wanted, Arena arena,
-    GeospatialRelation relation, GeospatialTolerance tolerance, ulong expansionFactor, Func<Key, bool>? predicate,
+    GeospatialRelation relation, GeospatialTolerance tolerance, ulong expansionFactor, KeyPredicate? predicate,
     DenseTraversalStats? stats, Traversal traversal, Progress? progress) : ICall<Matches>
 {
     private MemoryHandle _queries;
@@ -1352,7 +1352,7 @@ internal unsafe struct GeospatialSearchCall(
 /// <summary>A containment report; see <see cref="GeospatialIndexOn.Within"/>.</summary>
 internal unsafe struct GeospatialWithinCall(
     CallHandles handles, ReadOnlyMemory<GeospatialObservation> queries, Arena arena, GeospatialRelation relation,
-    GeospatialTolerance tolerance, Func<Key, bool>? predicate, DenseTraversalStats? stats, Traversal traversal,
+    GeospatialTolerance tolerance, KeyPredicate? predicate, DenseTraversalStats? stats, Traversal traversal,
     Progress? progress) : ICall<DenseProducts>
 {
     private MemoryHandle _queries;
